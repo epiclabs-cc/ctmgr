@@ -28,8 +28,8 @@ var versionCmd = &cobra.Command{
 	Use:   "version",
 	Short: "Print the ctmgr version",
 	RunE: func(c *cobra.Command, _ []string) error {
-		fmt.Fprintf(c.OutOrStdout(), "ctmgr version %s\n", rootCmd.Version)
-		return nil
+		_, err := fmt.Fprintf(c.OutOrStdout(), "ctmgr version %s\n", rootCmd.Version)
+		return err
 	},
 }
 

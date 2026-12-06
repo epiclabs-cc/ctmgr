@@ -66,10 +66,10 @@ func runChecks(ctx context.Context, cfg config.Config, r ssh.Runner, out io.Writ
 	checks := core.HostCheck(ctx, r, cfg)
 	for _, c := range checks {
 		if c.OK {
-			fmt.Fprintf(out, "✓ %s\n", c.Name)
+			_, _ = fmt.Fprintf(out, "✓ %s\n", c.Name)
 			continue
 		}
-		fmt.Fprintf(out, "✗ %s: %s\n", c.Name, c.Detail)
+		_, _ = fmt.Fprintf(out, "✗ %s: %s\n", c.Name, c.Detail)
 	}
 	if code := core.ExitCode(checks); code != 0 {
 		return ExitError{Code: code}
