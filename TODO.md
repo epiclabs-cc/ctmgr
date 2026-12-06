@@ -32,6 +32,6 @@
 - [ ] Drift warning if running tag ≠ configured tag at upgrade time
 
 ## M5 — Hardening & release
-- [ ] Docker SSH+DinD integration harness in CI
+- [ ] Docker SSH+DinD integration harness in CI; include SSH keepalive (deferred from M1 review M2)
 - [ ] Error-handling & SSH security review (code-reviewer pass)
 - [ ] GoReleaser + tagged v0.1.0 release, README/docs polish
