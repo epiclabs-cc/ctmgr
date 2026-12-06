@@ -145,6 +145,28 @@ func TestHostCheckTransportErrorOnWhoami(t *testing.T) {
 	}
 }
 
+func TestHostCheckWhoamiNonZeroExit(t *testing.T) {
+	// A missing whoami (or missing shell) reports a non-zero exit, sometimes
+	// still printing something on stdout. The check must FAIL on the exit
+	// code — never compare the stdout against the configured user (review L1).
+	f := allPass(newFakeRunner()).expect("whoami", result(127, "root\n", "sh: whoami: command not found"))
+	checks := runChecks(t, f)
+
+	c := findCheck(t, checks, "whoami")
+	if c.OK {
+		t.Error("whoami OK=true on exit 127 with stdout, want false")
+	}
+	if !strings.Contains(c.Detail, "whoami") || !strings.Contains(c.Detail, "exit code 127") {
+		t.Errorf("Detail = %q, want the command and its exit code", c.Detail)
+	}
+	if !strings.Contains(c.Detail, "command not found") {
+		t.Errorf("Detail = %q, want the remote stderr tail", c.Detail)
+	}
+	if got := ExitCode(checks); got != 1 {
+		t.Errorf("ExitCode = %d, want 1", got)
+	}
+}
+
 func TestHostCheckDockerCLIMissing(t *testing.T) {
 	f := allPass(newFakeRunner()).expect("command -v docker", result(1, "", ""))
 	checks := runChecks(t, f)

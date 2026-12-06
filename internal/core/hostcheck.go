@@ -31,16 +31,27 @@ type CheckResult struct {
 //  3. docker compose version — compose plugin installed?
 //  4. [ -d <stacks_dir> ] — stacks dir present (warning only)?
 //
+// host check results are advisory: every probe's output and exit code comes from
+// the remote host, so a compromised remote can make every check report OK. The
+// security boundary is the SSH channel itself, not these probes.
+//
 // It never returns an error: every outcome is expressed as a CheckResult so
 // callers can print all findings before exiting.
 func HostCheck(ctx context.Context, r ssh.Runner, cfg config.Config) []CheckResult {
 	checks := make([]CheckResult, 0, 4)
 
-	// 1. whoami — we must be connected as the configured user.
+	// 1. whoami — we must be connected as the configured user. The exit code
+	// is checked BEFORE the stdout comparison: a missing command or missing
+	// shell reports a non-zero exit (possibly with an explanatory stderr and
+	// nothing useful on stdout), and comparing stdout alone would report a
+	// bogus `connected as ""` instead of the real failure.
 	res, err := r.Run(ctx, "whoami")
 	switch {
 	case err != nil:
 		checks = append(checks, fail("whoami", fmt.Sprintf("whoami failed: %v", err)))
+	case res.ExitCode != 0:
+		checks = append(checks, fail("whoami",
+			withStderr(fmt.Sprintf("remote command %q failed with exit code %d", "whoami", res.ExitCode), res)))
 	case strings.TrimSpace(res.Stdout) == cfg.Host.User:
 		checks = append(checks, pass("whoami"))
 	default:
