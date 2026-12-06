@@ -5,11 +5,13 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/pem"
+	"errors"
 	"net"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/knownhosts"
@@ -141,6 +143,99 @@ func TestHostKeyCallbackMissingKnownHostsFile(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "ssh-keyscan") {
 		t.Errorf("error %q lacks the ssh-keyscan hint", err)
+	}
+}
+
+// plaintextKey writes an unencrypted throwaway ed25519 private key to disk
+// and returns its path, for tests that exercise Connect past key parsing.
+func plaintextKey(t *testing.T) string {
+	t.Helper()
+	_, priv := newKey(t)
+	block, err := ssh.MarshalPrivateKey(priv, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "id_ed25519")
+	if err := os.WriteFile(path, pem.EncodeToMemory(block), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// hostConfig returns a HostConfig with a valid key and known_hosts file, so
+// Connect proceeds all the way to dialing.
+func hostConfig(t *testing.T, address string) config.HostConfig {
+	return config.HostConfig{
+		Address:    address,
+		User:       "ctmgr",
+		Key:        plaintextKey(t),
+		KnownHosts: emptyKnownHosts(t),
+	}
+}
+
+func TestConnectExpiredContextFailsFast(t *testing.T) {
+	hc := hostConfig(t, "host.example.com")
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	start := time.Now()
+	_, err := Connect(ctx, hc)
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Errorf("Connect on an expired context took %v, want fail-fast", elapsed)
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Connect = %v, want an error wrapping context.Canceled", err)
+	}
+	if !strings.Contains(err.Error(), "ssh: connect to host.example.com") {
+		t.Errorf("error %q does not name the host", err)
+	}
+}
+
+func TestConnectExpiredDeadlineFailsFast(t *testing.T) {
+	hc := hostConfig(t, "host.example.com")
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+
+	_, err := Connect(ctx, hc)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Connect = %v, want an error wrapping context.DeadlineExceeded", err)
+	}
+}
+
+func TestConnectUnreachableAddressFailsPromptly(t *testing.T) {
+	// Port 1 on loopback is closed: the TCP dial is refused immediately,
+	// with no external network involved.
+	hc := hostConfig(t, "127.0.0.1:1")
+	start := time.Now()
+	_, err := Connect(context.Background(), hc)
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Errorf("Connect to a refused address took %v, want prompt failure", elapsed)
+	}
+	if err == nil || !strings.Contains(err.Error(), "cannot connect to ctmgr@127.0.0.1:1") {
+		t.Fatalf("Connect = %v, want the actionable connect failure", err)
+	}
+}
+
+func TestConnectContextDeadlineBoundsHandshake(t *testing.T) {
+	// A context deadline must also bound the (TLS-less) SSH handshake, not
+	// only the TCP dial: a dialer to an unroutable address under a short
+	// deadline must give up at the deadline, not hang.
+	hc := hostConfig(t, "10.255.255.1:22")
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	_, err := Connect(ctx, hc)
+	if err == nil {
+		t.Fatal("Connect succeeded on an unroutable address, want error")
+	}
+	// The dial must give up at (or well before) the deadline — a Connect that
+	// ignored ctx would take the full 10s default and then some.
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Errorf("Connect took %v, want the 300ms deadline to bound it", elapsed)
+	}
+	if !strings.Contains(err.Error(), "cannot connect to ctmgr@10.255.255.1:22") {
+		t.Errorf("error %q is not the actionable connect failure", err)
 	}
 }
 

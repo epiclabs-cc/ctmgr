@@ -51,21 +51,40 @@ func Connect(ctx context.Context, hc config.HostConfig) (*Client, error) {
 	}
 
 	host, port := hostPort(hc.Address)
-	timeout := connectTimeout
-	if dl, ok := ctx.Deadline(); ok {
-		timeout = time.Until(dl)
+	addr := net.JoinHostPort(host, port)
+
+	// Fail fast on an already-expired context: handing the dialer an expired
+	// deadline would surface as a negative (i.e. unlimited) timeout instead
+	// of the immediate cancellation the caller asked for (CWE-400).
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("ssh: connect to %s: %w", hc.Address, err)
 	}
 
-	client, err := ssh.Dial("tcp", net.JoinHostPort(host, port), &ssh.ClientConfig{
-		User:            hc.User,
-		Auth:            []ssh.AuthMethod{ssh.PublicKeys(signer)},
-		HostKeyCallback: cb,
-		Timeout:         timeout,
-	})
+	// Dial with DialContext so cancellation mid-dial aborts immediately, and
+	// bound the whole SSH handshake (KEX + auth) by the context deadline:
+	// ssh.Dial's Timeout only bounds the TCP dial, so a stalled handshake
+	// would otherwise hang forever.
+	d := &net.Dialer{Timeout: connectTimeout}
+	conn, err := d.DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return nil, fmt.Errorf("ssh: cannot connect to %s@%s:%s: %w", hc.User, host, port, err)
 	}
-	return &Client{client: client}, nil
+	if dl, ok := ctx.Deadline(); ok {
+		_ = conn.SetDeadline(dl)
+	}
+	cconn, chans, reqs, err := ssh.NewClientConn(conn, addr, &ssh.ClientConfig{
+		User:            hc.User,
+		Auth:            []ssh.AuthMethod{ssh.PublicKeys(signer)},
+		HostKeyCallback: cb,
+	})
+	if err != nil {
+		_ = conn.Close()
+		return nil, fmt.Errorf("ssh: cannot connect to %s@%s:%s: %w", hc.User, host, port, err)
+	}
+	// Handshake done: clear the deadline so normal command traffic is not
+	// cut off by it.
+	_ = conn.SetDeadline(time.Time{})
+	return &Client{client: ssh.NewClient(cconn, chans, reqs)}, nil
 }
 
 // Run executes cmd on the remote host, capturing stdout, stderr, and the
