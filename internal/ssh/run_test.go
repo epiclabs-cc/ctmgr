@@ -1,0 +1,422 @@
+package ssh
+
+import (
+	"context"
+	"crypto/ed25519"
+	"errors"
+	"io"
+	"net"
+	"runtime"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"golang.org/x/crypto/ssh"
+)
+
+// fakeSession is a controllable session for Run's tests: the test decides
+// what Start/Wait/Close return and when Wait unblocks, with no network.
+type fakeSession struct {
+	onStart   func()        // optional hook, run when Start is called
+	startErr  error         // what Start returns
+	waitErr   error         // what Wait returns once its gate opens
+	waitGate  chan struct{} // non-nil: Wait blocks until this channel is closed
+	closeGate bool          // true: Wait blocks until Close is called
+	stdoutW   io.Writer     // the writer Run registered
+	stderrW   io.Writer     // the writer Run registered
+	closed    chan struct{} // closed by Close, exactly once
+}
+
+func newFakeSession() *fakeSession {
+	return &fakeSession{closed: make(chan struct{})}
+}
+
+func (f *fakeSession) Stdout(w io.Writer) { f.stdoutW = w }
+func (f *fakeSession) Stderr(w io.Writer) { f.stderrW = w }
+
+func (f *fakeSession) Start(string) error {
+	if f.onStart != nil {
+		f.onStart()
+	}
+	return f.startErr
+}
+
+func (f *fakeSession) Wait() error {
+	switch {
+	case f.waitGate != nil:
+		<-f.waitGate
+	case f.closeGate:
+		<-f.closed
+	}
+	return f.waitErr
+}
+
+func (f *fakeSession) Close() error {
+	select {
+	case <-f.closed:
+	default:
+		close(f.closed)
+	}
+	return nil
+}
+
+// clientWith builds a Client whose Run uses the fake session instead of the
+// x/crypto path.
+func clientWith(f *fakeSession) *Client {
+	return &Client{newSession: func() (session, error) { return f, nil }}
+}
+
+// runOut carries a Run outcome from the goroutine that ran it.
+type runOut struct {
+	res Result
+	err error
+}
+
+// settleGoroutines waits until the goroutine count drops back to baseline,
+// so late-exiting worker goroutines don't look like leaks.
+func settleGoroutines(t *testing.T, before int) {
+	t.Helper()
+	for i := 0; i < 200; i++ {
+		if runtime.NumGoroutine() <= before {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Errorf("goroutines did not settle: before %d, still %d", before, runtime.NumGoroutine())
+}
+
+func TestRunMapsExitErrorToExitCode(t *testing.T) {
+	// An *ssh.ExitError is a Result (with ExitCode), not a Go error. The
+	// fake can only build a zero status — ssh.ExitError embeds ssh.Waitmsg,
+	// whose fields are unexported — so the nonzero mapping is covered
+	// end-to-end by TestRunMapsRealExitStatus.
+	f := newFakeSession()
+	f.waitErr = &ssh.ExitError{}
+
+	res, err := clientWith(f).Run(context.Background(), "true")
+	if err != nil {
+		t.Fatalf("Run = %v, want the ExitError mapped to a Result", err)
+	}
+	if res.ExitCode != 0 {
+		t.Errorf("ExitCode = %d, want 0 (from ee.ExitStatus())", res.ExitCode)
+	}
+}
+
+func TestRunTransportErrorIncludesCommandAndStderr(t *testing.T) {
+	f := newFakeSession()
+	gate := make(chan struct{})
+	f.waitGate = gate
+	f.waitErr = errors.New("connection lost")
+	started := make(chan struct{})
+	f.onStart = func() { close(started) }
+
+	ch := make(chan runOut, 1)
+	go func() {
+		res, err := clientWith(f).Run(context.Background(), "docker compose ps")
+		ch <- runOut{res, err}
+	}()
+	<-started
+	_, _ = io.WriteString(f.stderrW, "boom\n")
+	close(gate)
+
+	o := <-ch
+	if o.err == nil {
+		t.Fatal("Run = nil error, want a transport failure")
+	}
+	if !strings.Contains(o.err.Error(), `command "docker compose ps"`) || !strings.Contains(o.err.Error(), "connection lost") {
+		t.Errorf("error %q lacks the command and the cause", o.err)
+	}
+	if !strings.Contains(o.err.Error(), "boom") {
+		t.Errorf("error %q lacks the stderr tail", o.err)
+	}
+	if o.res.ExitCode != 0 {
+		t.Errorf("ExitCode = %d, want 0 on a transport error", o.res.ExitCode)
+	}
+}
+
+func TestRunExitMissingError(t *testing.T) {
+	f := newFakeSession()
+	f.waitErr = &ssh.ExitMissingError{}
+
+	res, err := clientWith(f).Run(context.Background(), "sleep 5")
+	if err == nil {
+		t.Fatal("Run = nil error, want an exit-missing failure")
+	}
+	if !strings.Contains(err.Error(), "without an exit status") || !strings.Contains(err.Error(), `"sleep 5"`) {
+		t.Errorf("error %q lacks the exit-missing context", err)
+	}
+	if (res != Result{}) {
+		t.Errorf("res = %+v, want a Result with only stdout/stderr fields", res)
+	}
+}
+
+func TestRunCancelReturnsWrappedContextError(t *testing.T) {
+	// Cancel while the command is still running: the Wait goroutine unblocks
+	// only via our Close, so Wait's error is an artifact of the abort — the
+	// wrapped ctx error must be returned, with an empty Result.
+	f := newFakeSession()
+	f.closeGate = true
+	f.waitErr = errors.New("session aborted by close")
+	started := make(chan struct{})
+	f.onStart = func() { close(started) }
+
+	ch := make(chan runOut, 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		res, err := clientWith(f).Run(ctx, "sleep 60")
+		ch <- runOut{res, err}
+	}()
+	<-started
+	cancel()
+
+	o := <-ch
+	if !errors.Is(o.err, context.Canceled) {
+		t.Fatalf("Run = %v, want an error wrapping context.Canceled", o.err)
+	}
+	if want := `ssh: "sleep 60": context canceled`; o.err.Error() != want {
+		t.Errorf("error = %q, want %q", o.err, want)
+	}
+	if (o.res != Result{}) {
+		t.Errorf("res = %+v, want empty", o.res)
+	}
+}
+
+func TestRunNoGoroutineLeak(t *testing.T) {
+	t.Run("completion", func(t *testing.T) {
+		before := runtime.NumGoroutine()
+		f := newFakeSession() // Wait returns nil immediately
+		if _, err := clientWith(f).Run(context.Background(), "true"); err != nil {
+			t.Fatal(err)
+		}
+		settleGoroutines(t, before)
+	})
+	t.Run("cancellation", func(t *testing.T) {
+		before := runtime.NumGoroutine()
+		f := newFakeSession()
+		f.closeGate = true
+		f.waitErr = errors.New("session aborted by close")
+		started := make(chan struct{})
+		f.onStart = func() { close(started) }
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		done := make(chan struct{})
+		go func() {
+			_, _ = clientWith(f).Run(ctx, "sleep 60")
+			close(done)
+		}()
+		<-started
+		cancel()
+		<-done
+		settleGoroutines(t, before)
+	})
+}
+
+func TestRunPrefersCompletedResultOverCancel(t *testing.T) {
+	// The command finishes at the same instant ctx is canceled: the
+	// completed result must win, deterministically, on every run.
+	const iterations = 20
+	for i := 0; i < iterations; i++ {
+		f := newFakeSession()
+		gate := make(chan struct{})
+		f.waitGate = gate // Wait unblocks only when the test releases it
+		started := make(chan struct{})
+		f.onStart = func() { close(started) }
+
+		ch := make(chan runOut, 1)
+		ctx, cancel := context.WithCancel(context.Background())
+		go func() {
+			res, err := clientWith(f).Run(ctx, "true")
+			ch <- runOut{res, err}
+		}()
+		<-started // Run is past Start; the Wait goroutine is blocked
+		cancel()
+		// The command completes a hair after the cancellation was observed.
+		_, _ = io.WriteString(f.stdoutW, "all done")
+		close(gate)
+
+		o := <-ch
+		if o.err != nil {
+			t.Fatalf("iteration %d: Run = %v, want the completed result", i, o.err)
+		}
+		if o.res.Stdout != "all done" {
+			t.Errorf("iteration %d: Stdout = %q, want %q", i, o.res.Stdout, "all done")
+		}
+	}
+}
+
+// ---- buffered in-memory duplex conn (test-only) ----
+
+// bufQueue is one direction of a bufferedPipePair: a mutex-protected queue
+// of written chunks. Write appends and never blocks; Read blocks until data
+// is available or the queue is closed (then io.EOF).
+type bufQueue struct {
+	mu     sync.Mutex
+	cond   *sync.Cond
+	buf    []byte
+	closed bool
+}
+
+func newBufQueue() *bufQueue {
+	q := &bufQueue{}
+	q.cond = sync.NewCond(&q.mu)
+	return q
+}
+
+func (q *bufQueue) write(p []byte) (int, error) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.closed {
+		return 0, errors.New("buffered pipe: write on closed end")
+	}
+	q.buf = append(q.buf, p...)
+	q.cond.Broadcast()
+	return len(p), nil
+}
+
+func (q *bufQueue) read(p []byte) (int, error) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for len(q.buf) == 0 && !q.closed {
+		q.cond.Wait()
+	}
+	if len(q.buf) == 0 {
+		return 0, io.EOF
+	}
+	n := copy(p, q.buf)
+	q.buf = q.buf[n:]
+	return n, nil
+}
+
+func (q *bufQueue) closeWriter() {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.closed = true
+	q.cond.Broadcast()
+}
+
+// bufferedConn is one end of a bufferedPipePair, net.Conn-compatible for
+// everything the SSH handshake touches. Deadline methods are no-ops: the
+// handshake under test never depends on one firing.
+type bufferedConn struct {
+	in, out *bufQueue // in: written by the peer; out: read by the peer
+}
+
+func (c *bufferedConn) Read(p []byte) (int, error)  { return c.in.read(p) }
+func (c *bufferedConn) Write(p []byte) (int, error) { return c.out.write(p) }
+
+func (c *bufferedConn) Close() error {
+	// Close our write side: the peer's next Read returns io.EOF, and our own
+	// subsequent writes fail (SSH teardown tolerates both).
+	c.out.closeWriter()
+	return nil
+}
+
+func (c *bufferedConn) LocalAddr() net.Addr              { return bufferedAddr{} }
+func (c *bufferedConn) RemoteAddr() net.Addr             { return bufferedAddr{} }
+func (c *bufferedConn) SetDeadline(time.Time) error      { return nil }
+func (c *bufferedConn) SetReadDeadline(time.Time) error  { return nil }
+func (c *bufferedConn) SetWriteDeadline(time.Time) error { return nil }
+
+type bufferedAddr struct{}
+
+func (bufferedAddr) Network() string { return "buffered" }
+func (bufferedAddr) String() string  { return "buffered" }
+
+// bufferedPipePair returns two net.Conn-compatible ends wired through
+// unbounded in-memory buffers. Unlike net.Pipe — whose synchronous
+// write-to-read handoff deadlocks when both ends of the SSH version
+// exchange write before reading — a Write here never blocks on the peer.
+func bufferedPipePair() (client, server net.Conn) {
+	c2s := newBufQueue() // client writes, server reads
+	s2c := newBufQueue() // server writes, client reads
+	return &bufferedConn{in: s2c, out: c2s}, &bufferedConn{in: c2s, out: s2c}
+}
+
+// serveExitStatus runs a minimal real x/crypto SSH server over conn: it
+// accepts one session, approves exec, sends exit-status 7, and closes the
+// channel. Errors before the channel loop are reported via errCh; after
+// that, client-side assertions catch any misbehavior.
+func serveExitStatus(conn net.Conn, priv ed25519.PrivateKey, errCh chan<- error) {
+	defer conn.Close()
+	signer, err := ssh.NewSignerFromKey(priv)
+	if err != nil {
+		errCh <- err
+		return
+	}
+	scfg := &ssh.ServerConfig{NoClientAuth: true}
+	scfg.AddHostKey(signer)
+	sconn, chans, reqs, err := ssh.NewServerConn(conn, scfg)
+	if err != nil {
+		errCh <- err
+		return
+	}
+	defer sconn.Close()
+	go ssh.DiscardRequests(reqs)
+	for newCh := range chans {
+		if newCh.ChannelType() != "session" {
+			_ = newCh.Reject(ssh.UnknownChannelType, "unsupported")
+			continue
+		}
+		ch, chReqs, err := newCh.Accept()
+		if err != nil {
+			errCh <- err
+			return
+		}
+		go func() {
+			for req := range chReqs {
+				if req.Type != "exec" {
+					_ = req.Reply(false, nil)
+					continue
+				}
+				_ = req.Reply(true, nil)
+				_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{7}))
+				_ = ch.Close()
+			}
+		}()
+	}
+	errCh <- nil
+}
+
+// TestRunMapsRealExitStatus exercises Run against a REAL x/crypto session —
+// client and server both in-process over an in-memory buffered pipe, no
+// network involved. It
+// pins the nonzero exit mapping that fakes cannot reach: ssh.ExitError
+// embeds ssh.Waitmsg, whose fields are unexported, so a genuine *ssh.ExitError
+// with exit status 7 is the only way to assert Result.ExitCode == 7.
+func TestRunMapsRealExitStatus(t *testing.T) {
+	_, priv := newKey(t)
+	serverConn, clientConn := bufferedPipePair()
+
+	errCh := make(chan error, 1)
+	go serveExitStatus(serverConn, priv, errCh)
+
+	cconn, chans, reqs, err := ssh.NewClientConn(clientConn, "127.0.0.1:22", &ssh.ClientConfig{
+		User:            "ctmgr",
+		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+	})
+	if err != nil {
+		t.Fatalf("client handshake: %v", err)
+	}
+	c := &Client{client: ssh.NewClient(cconn, chans, reqs)}
+
+	res, err := c.Run(context.Background(), "exit 7")
+	if err != nil {
+		t.Fatalf("Run = %v, want the exit error mapped to a Result", err)
+	}
+	if res.ExitCode != 7 {
+		t.Errorf("ExitCode = %d, want 7", res.ExitCode)
+	}
+	if err := c.Close(); err != nil {
+		t.Errorf("client Close: %v", err)
+	}
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Errorf("server side: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Error("server did not finish tearing down")
+	}
+}

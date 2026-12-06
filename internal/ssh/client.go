@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"strings"
@@ -23,7 +24,32 @@ const connectTimeout = 10 * time.Second
 // command invocation chain dials once) over which commands are executed.
 type Client struct {
 	client *ssh.Client
+	// newSession opens a session for Run. Nil selects the real x/crypto
+	// path; tests inject a fake here so Run's concurrency-sensitive logic
+	// can be exercised offline (ADR-0008).
+	newSession func() (session, error)
 }
+
+// session is the slice of *ssh.Session that Run needs, expressed as methods
+// so unit tests can fake the remote side without a network. Stdout and
+// Stderr are setters because *ssh.Session exposes them as fields; the
+// adapter below bridges the two.
+type session interface {
+	Stdout(w io.Writer)
+	Stderr(w io.Writer)
+	Start(cmd string) error
+	Wait() error
+	Close() error
+}
+
+// sshSession adapts a real *ssh.Session to the session seam.
+type sshSession struct{ s *ssh.Session }
+
+func (a sshSession) Stdout(w io.Writer)     { a.s.Stdout = w }
+func (a sshSession) Stderr(w io.Writer)     { a.s.Stderr = w }
+func (a sshSession) Start(cmd string) error { return a.s.Start(cmd) }
+func (a sshSession) Wait() error            { return a.s.Wait() }
+func (a sshSession) Close() error           { return a.s.Close() }
 
 // compile-time check that Client satisfies Runner.
 var _ Runner = (*Client)(nil)
@@ -91,45 +117,96 @@ func Connect(ctx context.Context, hc config.HostConfig) (*Client, error) {
 // exit code. A non-zero exit code is a Result (with the ExitError mapped to
 // ExitCode), not a Go error; transport/session failures return errors that
 // include the failing command and stderr output (ADR-0002). If ctx is
-// canceled, the session is closed and the ctx error returned.
+// canceled, the session is closed and the ctx error returned — unless the
+// command already finished at cancel time, whose result then wins.
 func (c *Client) Run(ctx context.Context, cmd string) (Result, error) {
 	if err := ctx.Err(); err != nil {
 		return Result{}, err
 	}
-	sess, err := c.client.NewSession()
+	newSession := c.newSession
+	if newSession == nil {
+		newSession = func() (session, error) {
+			s, err := c.client.NewSession()
+			if err != nil {
+				return nil, err
+			}
+			return sshSession{s}, nil
+		}
+	}
+	sess, err := newSession()
 	if err != nil {
 		return Result{}, fmt.Errorf("ssh: open session for %q: %w", cmd, err)
 	}
 
 	var stdout, stderr bytes.Buffer
-	sess.Stdout = &stdout
-	sess.Stderr = &stderr
+	sess.Stdout(&stdout)
+	sess.Stderr(&stderr)
+	if err := sess.Start(cmd); err != nil {
+		_ = sess.Close()
+		return Result{}, fmt.Errorf("ssh: start %q: %w", cmd, err)
+	}
 
-	done := make(chan struct{})
-	waitErr := make(chan error, 1)
-	go func() { waitErr <- sess.Run(cmd); close(done) }()
+	// Buffered: the Wait goroutine always completes its send (even on the
+	// cancellation path, once the session is closed), so it never leaks.
+	done := make(chan error, 1)
+	go func() { done <- sess.Wait() }()
 
 	select {
-	case err := <-waitErr:
-		if err == nil {
-			return Result{Stdout: stdout.String(), Stderr: stderr.String()}, nil
-		}
-		var ee *ssh.ExitError
-		if errors.As(err, &ee) {
-			return Result{Stdout: stdout.String(), Stderr: stderr.String(), ExitCode: ee.ExitStatus()}, nil
-		}
-		var eme *ssh.ExitMissingError
-		if errors.As(err, &eme) {
-			return Result{Stdout: stdout.String(), Stderr: stderr.String()},
-				fmt.Errorf("ssh: command %q terminated without an exit status: %w", cmd, err)
-		}
-		return Result{Stdout: stdout.String(), Stderr: stderr.String()},
-			fmt.Errorf("ssh: command %q failed: %w; stderr: %s", cmd, err, strings.TrimSpace(stderr.String()))
+	case err := <-done:
+		return commandResult(cmd, stdout.String(), stderr.String(), err)
 	case <-ctx.Done():
+		// Prefer a result that already finished over the cancellation: at
+		// cancel time the command may have completed a hair earlier, and its
+		// outcome beats "context canceled" (review L2).
+		select {
+		case err := <-done:
+			return commandResult(cmd, stdout.String(), stderr.String(), err)
+		default:
+		}
 		_ = sess.Close()
-		<-done // reap the Wait goroutine
-		return Result{}, ctx.Err()
+		// Reap the Wait goroutine: after Close it always returns.
+		err := <-done
+		// Second chance: the command may genuinely have finished between the
+		// cancellation and the close — that is, Wait returned nil (exit 0) or
+		// an exit status it had already received. Anything else (typically the
+		// *ssh.ExitMissingError caused by our own Close) means the command
+		// did NOT finish, so the cancellation stands, wrapped with the
+		// command for context.
+		if err == nil || isExitStatus(err) {
+			return commandResult(cmd, stdout.String(), stderr.String(), err)
+		}
+		return Result{}, fmt.Errorf("ssh: %q: %w", cmd, ctx.Err())
 	}
+}
+
+// isExitStatus reports whether err is (or wraps) an *ssh.ExitError — i.e.
+// the remote command ran to completion and its exit status was delivered.
+// It decides, on the cancellation path, whether a completed result should
+// win over the cancellation.
+func isExitStatus(err error) bool {
+	var ee *ssh.ExitError
+	return errors.As(err, &ee)
+}
+
+// commandResult maps a finished Wait error to a Result (ADR-0002): nil is
+// success; *ssh.ExitError maps to ExitCode (a non-zero exit is a Result, not
+// a Go error); anything else is a failure whose error carries the command
+// and the remote stderr.
+func commandResult(cmd, stdout, stderr string, err error) (Result, error) {
+	if err == nil {
+		return Result{Stdout: stdout, Stderr: stderr}, nil
+	}
+	var ee *ssh.ExitError
+	if errors.As(err, &ee) {
+		return Result{Stdout: stdout, Stderr: stderr, ExitCode: ee.ExitStatus()}, nil
+	}
+	var eme *ssh.ExitMissingError
+	if errors.As(err, &eme) {
+		return Result{Stdout: stdout, Stderr: stderr},
+			fmt.Errorf("ssh: command %q terminated without an exit status: %w", cmd, err)
+	}
+	return Result{Stdout: stdout, Stderr: stderr},
+		fmt.Errorf("ssh: command %q failed: %w; stderr: %s", cmd, err, strings.TrimSpace(stderr))
 }
 
 // Close closes the underlying SSH connection.
