@@ -123,6 +123,8 @@ func (c *Config) normalizeAndValidate(path string) error {
 
 	if c.StacksDir == "" {
 		c.StacksDir = DefaultStacksDir
+	} else if err := validateStacksDir(c.StacksDir); err != nil {
+		return err
 	}
 	return nil
 }
@@ -147,6 +149,33 @@ func validateAddress(addr string) error {
 	port, err := strconv.Atoi(portStr)
 	if err != nil || port < 1 || port > 65535 {
 		return fmt.Errorf("host.address %q has invalid port %q; port must be a number between 1 and 65535", addr, portStr)
+	}
+	return nil
+}
+
+// stacksDirPolicy is the actionable fix text appended to every stacks_dir
+// validation error: it states the allowlist and how relative paths resolve.
+const stacksDirPolicy = "stacks_dir may contain only letters, digits, dot, underscore, slash; relative paths resolve against the remote user's home directory"
+
+// validateStacksDir keeps stacks_dir inside a positively allowlisted charset
+// ([A-Za-z0-9._/-]+, no leading "-") so it can never smuggle shell syntax
+// into the remote [ -d ... ] probe (CWE-78). ssh.QuotePOSIX is the second
+// layer; this allowlist is the first — hostile values never get that far.
+func validateStacksDir(dir string) error {
+	if strings.TrimSpace(dir) == "" {
+		return fmt.Errorf("stacks_dir is empty; set the directory that holds the compose stacks (e.g. %q); %s", DefaultStacksDir, stacksDirPolicy)
+	}
+	if strings.HasPrefix(dir, "-") {
+		return fmt.Errorf("stacks_dir %q must not start with \"-\" (a remote shell would read it as an option); %s", dir, stacksDirPolicy)
+	}
+	for _, r := range dir {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9',
+			r == '.', r == '_', r == '/', r == '-':
+			continue
+		default:
+			return fmt.Errorf("stacks_dir %q contains %q; %s", dir, string(r), stacksDirPolicy)
+		}
 	}
 	return nil
 }

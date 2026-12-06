@@ -336,6 +336,58 @@ func TestExpandPath(t *testing.T) {
 	}
 }
 
+func TestValidateStacksDir(t *testing.T) {
+	valid := []string{"containers", "/srv/containers", "my_stacks.v2/sub", "a", "srv/Stacks-1.0", "stacks/sub/dir"}
+	for _, dir := range valid {
+		if err := validateStacksDir(dir); err != nil {
+			t.Errorf("validateStacksDir(%q) = %v, want nil", dir, err)
+		}
+	}
+	invalid := []string{
+		"x ]; touch /tmp/pwn #", // classic injection payload
+		"$(evil)",
+		"-relative",
+		"`backticks`",
+		"$HOME",
+		"a;b",
+		"my dir",    // space is not allowlisted
+		"dir\nline", // newline
+		"   ",       // empty after trimming
+		"\t",
+	}
+	for _, dir := range invalid {
+		err := validateStacksDir(dir)
+		if err == nil {
+			t.Errorf("validateStacksDir(%q) succeeded, want error", dir)
+			continue
+		}
+		if !strings.Contains(err.Error(), "stacks_dir may contain only letters, digits, dot, underscore, slash") {
+			t.Errorf("error %q lacks the allowlist policy", err)
+		}
+	}
+}
+
+func TestValidateStacksDirEmptyAfterTrimming(t *testing.T) {
+	err := validateStacksDir("   ")
+	if err == nil {
+		t.Fatal("validateStacksDir(whitespace) succeeded, want error")
+	}
+	if !strings.Contains(err.Error(), "empty") {
+		t.Errorf("error %q does not call out the empty value", err)
+	}
+}
+
+func TestLoadRejectsHostileStacksDir(t *testing.T) {
+	body, _, _ := fixPaths(t, "host:\n  address: h\n  user: u\n  key: @KEY@\n  known_hosts: @KH@\nstacks_dir: \"$(evil)\"\n")
+	_, err := Load(writeConfig(t, body))
+	if err == nil {
+		t.Fatal("Load accepted a hostile stacks_dir, want error")
+	}
+	if !strings.Contains(err.Error(), "stacks_dir") || !strings.Contains(err.Error(), "letters, digits, dot, underscore, slash") {
+		t.Errorf("error %q is not the actionable stacks_dir error", err)
+	}
+}
+
 func TestValidateAddress(t *testing.T) {
 	valid := []string{"host.example.com", "10.0.0.1", "host.example.com:2222", "localhost:1", "localhost:65535"}
 	for _, addr := range valid {

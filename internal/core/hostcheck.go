@@ -72,8 +72,10 @@ func HostCheck(ctx context.Context, r ssh.Runner, cfg config.Config) []CheckResu
 	}
 
 	// 4. stacks dir — a warning, not a failure: M2 stack discovery needs it,
-	// but nothing in M1 does.
-	res, err = r.Run(ctx, fmt.Sprintf("[ -d %s ]", cfg.StacksDir))
+	// but nothing in M1 does. The dir is single-quoted so it can never
+	// smuggle shell syntax into the remote command (CWE-78); config
+	// validation allowlists its characters as a second layer.
+	res, err = r.Run(ctx, fmt.Sprintf("[ -d %s ]", ssh.QuotePOSIX(cfg.StacksDir)))
 	switch {
 	case err != nil:
 		checks = append(checks, fail("stacks dir", fmt.Sprintf("stacks dir probe failed: %v", err)))

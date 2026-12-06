@@ -63,7 +63,7 @@ func allPass(f *fakeRunner) *fakeRunner {
 		expect("whoami", result(0, "ctmgr\n", "")).
 		expect("command -v docker", result(0, "/usr/bin/docker\n", "")).
 		expect("docker compose version", result(0, "Docker Compose version v2.29.1\n", "")).
-		expect("[ -d containers ]", result(0, "", ""))
+		expect("[ -d 'containers' ]", result(0, "", ""))
 }
 
 func runChecks(t *testing.T, f *fakeRunner) []CheckResult {
@@ -102,7 +102,7 @@ func TestHostCheckAllPass(t *testing.T) {
 	}
 
 	// Order and arguments as expected.
-	want := []string{"whoami", "command -v docker", "docker compose version", "[ -d containers ]"}
+	want := []string{"whoami", "command -v docker", "docker compose version", "[ -d 'containers' ]"}
 	if len(f.ran) != len(want) {
 		t.Fatalf("ran %v, want %v", f.ran, want)
 	}
@@ -194,7 +194,7 @@ func TestHostCheckComposeFailsLooseOnStderr(t *testing.T) {
 }
 
 func TestHostCheckStacksDirWarn(t *testing.T) {
-	f := allPass(newFakeRunner()).expect("[ -d containers ]", result(1, "", ""))
+	f := allPass(newFakeRunner()).expect("[ -d 'containers' ]", result(1, "", ""))
 	checks := runChecks(t, f)
 
 	c := findCheck(t, checks, "stacks dir")
@@ -216,8 +216,8 @@ func TestHostCheckStacksDirWarn(t *testing.T) {
 
 func TestHostCheckCustomStacksDir(t *testing.T) {
 	f := allPass(newFakeRunner()).
-		expect("[ -d services ]", result(1, "", "")).
-		expect("[ -d containers ]", result(1, "", "")) // must NOT be used
+		expect("[ -d 'services' ]", result(1, "", "")).
+		expect("[ -d 'containers' ]", result(1, "", "")) // must NOT be used
 	cfg := testCfg()
 	cfg.StacksDir = "services"
 	checks := HostCheck(context.Background(), f, cfg)
@@ -225,6 +225,44 @@ func TestHostCheckCustomStacksDir(t *testing.T) {
 	c := findCheck(t, checks, "stacks dir")
 	if c.Detail != "stacks dir services not found (stack discovery needs it)" {
 		t.Errorf("Detail = %q, want the custom dir named", c.Detail)
+	}
+}
+
+func TestHostCheckQuotesStacksDir(t *testing.T) {
+	// HostCheck must never interpolate stacks_dir raw into the remote
+	// command (CWE-78): the argument must arrive single-quoted, whatever the
+	// value (config validation allowlists it, but HostCheck defends itself).
+	f := allPass(newFakeRunner())
+	cfg := testCfg()
+	cfg.StacksDir = "my stacks" // would be rejected by config; HostCheck is tested in isolation
+	f.expect("[ -d 'my stacks' ]", result(0, "", ""))
+	checks := HostCheck(context.Background(), f, cfg)
+
+	c := findCheck(t, checks, "stacks dir")
+	if !c.OK {
+		t.Errorf("stacks dir OK=false, detail=%q", c.Detail)
+	}
+	if got := strings.Join(f.ran[len(f.ran)-1:], ""); got != "[ -d 'my stacks' ]" {
+		t.Errorf("last command = %q, want the quoted argument", got)
+	}
+}
+
+func TestHostCheckQuotesStacksDirWithSingleQuote(t *testing.T) {
+	// An embedded single quote must be escaped, not just wrapped: the
+	// quoted-in form must reach the runner byte-for-byte.
+	f := allPass(newFakeRunner())
+	cfg := testCfg()
+	cfg.StacksDir = `a'b$(evil)` // bypasses config validation on purpose
+	want := `[ -d 'a'\''b$(evil)' ]`
+	f.expect(want, result(0, "", ""))
+	checks := HostCheck(context.Background(), f, cfg)
+
+	c := findCheck(t, checks, "stacks dir")
+	if !c.OK {
+		t.Errorf("stacks dir OK=false, detail=%q", c.Detail)
+	}
+	if got := f.ran[len(f.ran)-1]; got != want {
+		t.Errorf("command = %q, want %q", got, want)
 	}
 }
 
