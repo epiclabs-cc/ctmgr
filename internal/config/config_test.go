@@ -1,0 +1,352 @@
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// writeConfig writes a config file with the given YAML body and returns its
+// path.
+func writeConfig(t *testing.T, body string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// fixPaths rewrites placeholders in the YAML body to real temp-file paths.
+func fixPaths(t *testing.T, body string) (string, string, string) {
+	t.Helper()
+	dir := t.TempDir()
+	key := filepath.Join(dir, "id_ed25519")
+	kh := filepath.Join(dir, "known_hosts")
+	for _, p := range []string{key, kh} {
+		if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	body = strings.ReplaceAll(body, "@KEY@", key)
+	body = strings.ReplaceAll(body, "@KH@", kh)
+	return body, key, kh
+}
+
+const validYAML = `
+host:
+  address: host.example.com
+  user: ctmgr
+  key: @KEY@
+  known_hosts: @KH@
+stacks_dir: services
+`
+
+func TestLoadValidMinimal(t *testing.T) {
+	body, key, kh := fixPaths(t, "host:\n  address: host.example.com\n  user: ctmgr\n  key: @KEY@\n  known_hosts: @KH@\n")
+	cfg, err := Load(writeConfig(t, body))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Host.Address != "host.example.com" {
+		t.Errorf("Address = %q", cfg.Host.Address)
+	}
+	if cfg.Host.User != "ctmgr" {
+		t.Errorf("User = %q, want %q", cfg.Host.User, "ctmgr")
+	}
+	if cfg.Host.Key != key {
+		t.Errorf("Key = %q, want %q", cfg.Host.Key, key)
+	}
+	if cfg.Host.KnownHosts != kh {
+		t.Errorf("KnownHosts = %q, want %q", cfg.Host.KnownHosts, kh)
+	}
+	if cfg.StacksDir != DefaultStacksDir {
+		t.Errorf("StacksDir = %q, want default %q", cfg.StacksDir, DefaultStacksDir)
+	}
+}
+
+func TestLoadMinimalDefaultsStacksDir(t *testing.T) {
+	body, _, _ := fixPaths(t, "host:\n  address: host.example.com\n  user: ctmgr\n  key: @KEY@\n  known_hosts: @KH@\n")
+	cfg, err := Load(writeConfig(t, body))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.StacksDir != DefaultStacksDir {
+		t.Errorf("StacksDir = %q, want default %q", cfg.StacksDir, DefaultStacksDir)
+	}
+}
+
+func TestLoadAddressWithPort(t *testing.T) {
+	body, _, _ := fixPaths(t, "host:\n  address: host.example.com:2222\n  user: ctmgr\n  key: @KEY@\n  known_hosts: @KH@\n")
+	cfg, err := Load(writeConfig(t, body))
+	if err != nil {
+		t.Fatalf("Load(valid host:port): %v", err)
+	}
+	if cfg.Host.Address != "host.example.com:2222" {
+		t.Errorf("Address = %q", cfg.Host.Address)
+	}
+}
+
+func TestLoadMissingFields(t *testing.T) {
+	tests := []struct {
+		name   string
+		body   string
+		fields []string // substrings the error must contain
+	}{
+		{
+			name:   "missing address",
+			body:   "host:\n  user: ctmgr\n  key: @KEY@\n  known_hosts: @KH@\n",
+			fields: []string{"host.address"},
+		},
+		{
+			name:   "missing user",
+			body:   "host:\n  address: h\n  key: @KEY@\n  known_hosts: @KH@\n",
+			fields: []string{"host.user"},
+		},
+		{
+			name:   "missing key",
+			body:   "host:\n  address: h\n  user: ctmgr\n  known_hosts: @KH@\n",
+			fields: []string{"host.key"},
+		},
+		{
+			name:   "missing known_hosts",
+			body:   "host:\n  address: h\n  user: ctmgr\n  key: @KEY@\n",
+			fields: []string{"host.known_hosts", "ssh-keyscan"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			body, _, _ := fixPaths(t, tt.body)
+			_, err := Load(writeConfig(t, body))
+			if err == nil {
+				t.Fatal("Load succeeded, want error")
+			}
+			for _, want := range tt.fields {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("error %q does not mention %q", err, want)
+				}
+			}
+		})
+	}
+}
+
+func TestLoadBadPort(t *testing.T) {
+	tests := []string{"host.example.com:0", "host.example.com:65536", "host.example.com:notaport"}
+	for _, addr := range tests {
+		t.Run(addr, func(t *testing.T) {
+			body, _, _ := fixPaths(t, "host:\n  address: "+addr+"\n  user: ctmgr\n  key: @KEY@\n  known_hosts: @KH@\n")
+			_, err := Load(writeConfig(t, body))
+			if err == nil {
+				t.Fatal("Load succeeded, want error")
+			}
+			if !strings.Contains(err.Error(), "host.address") || !strings.Contains(err.Error(), "port") {
+				t.Errorf("error %q does not name host.address and port", err)
+			}
+		})
+	}
+}
+
+func TestLoadUnknownField(t *testing.T) {
+	path := writeConfig(t, "host:\n  address: h\n  user: u\n  key: k\n  known_hosts: kh\nhostt: typo\n")
+	_, err := Load(path)
+	if err == nil {
+		t.Fatal("Load succeeded with unknown field, want error")
+	}
+	if !strings.Contains(err.Error(), path) {
+		t.Errorf("error %q does not carry the file path", err)
+	}
+	if !strings.Contains(err.Error(), "line") {
+		t.Errorf("error %q does not carry line context", err)
+	}
+	if !strings.Contains(err.Error(), "hostt") {
+		t.Errorf("error %q does not name the unknown field", err)
+	}
+}
+
+func TestLoadEmptyFile(t *testing.T) {
+	_, err := Load(writeConfig(t, ""))
+	if err == nil || !strings.Contains(err.Error(), "empty") {
+		t.Fatalf("Load(empty) = %v, want empty-file error", err)
+	}
+}
+
+func TestLoadMissingFile(t *testing.T) {
+	_, err := Load(filepath.Join(t.TempDir(), "nope.yaml"))
+	if err == nil {
+		t.Fatal("Load(missing) succeeded, want error")
+	}
+}
+
+func TestLoadTildeExpansion(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	body, _, _ := fixPaths(t, "host:\n  address: h\n  user: u\n  key: ~/.ssh/id_ed25519\n  known_hosts: ~/.ssh/known_hosts\n")
+	// The referenced ~ files must exist relative to the fake home.
+	if err := os.MkdirAll(filepath.Join(home, ".ssh"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range []string{"id_ed25519", "known_hosts"} {
+		if err := os.WriteFile(filepath.Join(home, ".ssh", f), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfg, err := Load(writeConfig(t, body))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Host.Key != filepath.Join(home, ".ssh", "id_ed25519") {
+		t.Errorf("Key = %q, want home-expanded path", cfg.Host.Key)
+	}
+	if cfg.Host.KnownHosts != filepath.Join(home, ".ssh", "known_hosts") {
+		t.Errorf("KnownHosts = %q, want home-expanded path", cfg.Host.KnownHosts)
+	}
+}
+
+func TestLoadNonexistentKeyPath(t *testing.T) {
+	dir := t.TempDir()
+	kh := filepath.Join(dir, "known_hosts")
+	if err := os.WriteFile(kh, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := writeConfig(t, "host:\n  address: h\n  user: u\n  key: "+filepath.Join(dir, "missing_key")+"\n  known_hosts: "+kh+"\n")
+	_, err := Load(cfgPath)
+	if err == nil {
+		t.Fatal("Load succeeded with missing key, want error")
+	}
+	if !strings.Contains(err.Error(), "host.key") || !strings.Contains(err.Error(), "missing_key") {
+		t.Errorf("error %q does not name host.key and the path", err)
+	}
+}
+
+func TestLoadWarnsOnWorldReadableKey(t *testing.T) {
+	dir := t.TempDir()
+	key := filepath.Join(dir, "id_ed25519")
+	kh := filepath.Join(dir, "known_hosts")
+	for _, p := range []string{key, kh} {
+		if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Chmod(key, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var buf strings.Builder
+	old := warnOut
+	warnOut = &buf
+	defer func() { warnOut = old }()
+
+	cfgPath := writeConfig(t, "host:\n  address: h\n  user: u\n  key: "+key+"\n  known_hosts: "+kh+"\n")
+	cfg, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load should not fail on a readable key: %v", err)
+	}
+	if cfg.Host.Key != key {
+		t.Errorf("Key = %q", cfg.Host.Key)
+	}
+	if !strings.Contains(buf.String(), "warning") || !strings.Contains(buf.String(), key) || !strings.Contains(buf.String(), "chmod 600") {
+		t.Errorf("stderr = %q, want world-readable warning with fix", buf.String())
+	}
+}
+
+func TestLoadNoWarnOnTightKeyPerms(t *testing.T) {
+	body, _, _ := fixPaths(t, validYAML)
+	var buf strings.Builder
+	old := warnOut
+	warnOut = &buf
+	defer func() { warnOut = old }()
+
+	if _, err := Load(writeConfig(t, body)); err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if buf.String() != "" {
+		t.Errorf("unexpected warning output: %q", buf.String())
+	}
+}
+
+func TestLoadSSHKeyEnvOverride(t *testing.T) {
+	body, _, kh := fixPaths(t, "host:\n  address: h\n  user: u\n  key: @KEY@\n  known_hosts: @KH@\n")
+	envKey := filepath.Join(t.TempDir(), "env_key")
+	if err := os.WriteFile(envKey, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CTMGR_SSH_KEY", envKey)
+
+	cfg, err := Load(writeConfig(t, body))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Host.Key != envKey {
+		t.Errorf("Key = %q, want env override %q", cfg.Host.Key, envKey)
+	}
+	if cfg.Host.KnownHosts != kh {
+		t.Errorf("KnownHosts = %q, want %q", cfg.Host.KnownHosts, kh)
+	}
+}
+
+func TestLoadSSHKeyEnvEmptyIgnored(t *testing.T) {
+	body, key, _ := fixPaths(t, validYAML)
+	t.Setenv("CTMGR_SSH_KEY", "")
+
+	cfg, err := Load(writeConfig(t, body))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Host.Key != key {
+		t.Errorf("Key = %q, want config value %q (empty env must be ignored)", cfg.Host.Key, key)
+	}
+}
+
+func TestDefaultPath(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	got, err := DefaultPath()
+	if err != nil {
+		t.Fatalf("DefaultPath: %v", err)
+	}
+	want := filepath.Join(home, ".config", "ctmgr", "config.yaml")
+	if got != want {
+		t.Errorf("DefaultPath = %q, want %q", got, want)
+	}
+}
+
+func TestExpandPath(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+
+	tests := []struct {
+		in, want string
+	}{
+		{in: "/abs/path", want: "/abs/path"},
+		{in: "~", want: home},
+		{in: "~/x/y", want: filepath.Join(home, "x", "y")},
+	}
+	for _, tt := range tests {
+		got, err := expandPath(tt.in)
+		if err != nil {
+			t.Errorf("expandPath(%q): %v", tt.in, err)
+			continue
+		}
+		if got != tt.want {
+			t.Errorf("expandPath(%q) = %q, want %q", tt.in, got, tt.want)
+		}
+	}
+	if _, err := expandPath(""); err == nil {
+		t.Error("expandPath(\"\") succeeded, want error")
+	}
+}
+
+func TestValidateAddress(t *testing.T) {
+	valid := []string{"host.example.com", "10.0.0.1", "host.example.com:2222", "localhost:1", "localhost:65535"}
+	for _, addr := range valid {
+		if err := validateAddress(addr); err != nil {
+			t.Errorf("validateAddress(%q) = %v, want nil", addr, err)
+		}
+	}
+	invalid := []string{"", "host.example.com:0", "host.example.com:65536", "host.example.com:-1", "host.example.com:x", ":2222", "::1", "a:b:c"}
+	for _, addr := range invalid {
+		if err := validateAddress(addr); err == nil {
+			t.Errorf("validateAddress(%q) succeeded, want error", addr)
+		}
+	}
+}

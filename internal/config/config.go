@@ -1,0 +1,199 @@
+// Package config loads and validates the ctmgr YAML configuration file
+// (ADR-0006). Validation errors are actionable: they name the offending
+// field, the config file, and the fix.
+package config
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+
+	"gopkg.in/yaml.v3"
+)
+
+// DefaultStacksDir is used when stacks_dir is not set in the config file.
+const DefaultStacksDir = "containers"
+
+// HostConfig describes the single remote host ctmgr talks to (v1).
+type HostConfig struct {
+	// Address is "host" or "host:port" (port 1-65535; default port 22).
+	Address string `yaml:"address"`
+	// User is the SSH user to connect as. Required.
+	User string `yaml:"user"`
+	// Key is the path to the unencrypted private SSH key. Required; ~ is expanded.
+	Key string `yaml:"key"`
+	// KnownHosts is the path to the known_hosts file used for host-key
+	// verification. Required; ~ is expanded.
+	KnownHosts string `yaml:"known_hosts"`
+}
+
+// Config is the full ctmgr configuration (v1: single host).
+type Config struct {
+	Host      HostConfig `yaml:"host"`
+	StacksDir string     `yaml:"stacks_dir"`
+}
+
+// warnOut is where warnings are written. A variable (not a direct
+// os.Stderr call) so tests can capture warnings.
+var warnOut io.Writer = os.Stderr
+
+// DefaultPath returns the default config file path,
+// ~/.config/ctmgr/config.yaml, with the home directory resolved.
+func DefaultPath() (string, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", fmt.Errorf("ctmgr: cannot determine home directory: %w", err)
+	}
+	return filepath.Join(home, ".config", "ctmgr", "config.yaml"), nil
+}
+
+// Load reads, validates, and normalizes the config file at path.
+//
+// Decoding is strict: unknown YAML fields are errors carrying file+line
+// context. After loading, the CTMGR_SSH_KEY environment variable, if set and
+// non-empty, replaces host.key (so secrets never need to live in the file,
+// ADR-0006).
+func Load(path string) (Config, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return Config{}, fmt.Errorf("ctmgr: cannot open config file: %w", err)
+	}
+	defer f.Close()
+
+	var cfg Config
+	dec := yaml.NewDecoder(f)
+	dec.KnownFields(true)
+	if err := dec.Decode(&cfg); err != nil {
+		if errors.Is(err, io.EOF) {
+			return Config{}, fmt.Errorf("ctmgr: %s: config file is empty; add a host section (see README)", path)
+		}
+		return Config{}, fmt.Errorf("ctmgr: %s: invalid config: %w", path, err)
+	}
+
+	if v := os.Getenv("CTMGR_SSH_KEY"); v != "" {
+		cfg.Host.Key = v
+	}
+
+	if err := cfg.normalizeAndValidate(path); err != nil {
+		return Config{}, fmt.Errorf("ctmgr: %s: %w", path, err)
+	}
+	return cfg, nil
+}
+
+// normalizeAndValidate applies defaults and validates every field,
+// expanding ~ in paths and checking that key material exists.
+func (c *Config) normalizeAndValidate(path string) error {
+	if err := validateAddress(c.Host.Address); err != nil {
+		return err
+	}
+	if c.Host.User == "" {
+		return errors.New("host.user is required: the SSH user to connect as (e.g. \"ctmgr\")")
+	}
+
+	if c.Host.Key == "" {
+		return errors.New("host.key is required: path to your private SSH key (e.g. \"~/.ssh/id_ed25519\"), or set CTMGR_SSH_KEY")
+	}
+	key, err := expandPath(c.Host.Key)
+	if err != nil {
+		return fmt.Errorf("host.key: %w", err)
+	}
+	c.Host.Key = key
+	if err := requireFile("host.key", key, "point host.key (or CTMGR_SSH_KEY) at your private SSH key"); err != nil {
+		return err
+	}
+	warnIfWorldReadable(key)
+
+	if c.Host.KnownHosts == "" {
+		return errors.New("host.known_hosts is required: path to your known_hosts file (e.g. \"~/.ssh/known_hosts\"); fix: create it with ssh-keyscan <host> >> ~/.ssh/known_hosts")
+	}
+	kh, err := expandPath(c.Host.KnownHosts)
+	if err != nil {
+		return fmt.Errorf("host.known_hosts: %w", err)
+	}
+	c.Host.KnownHosts = kh
+	if err := requireFile("host.known_hosts", kh,
+		fmt.Sprintf("create it with: ssh-keyscan %s >> %s", c.Host.Address, kh)); err != nil {
+		return err
+	}
+
+	if c.StacksDir == "" {
+		c.StacksDir = DefaultStacksDir
+	}
+	return nil
+}
+
+// validateAddress checks that Address is "host" or "host:port" with a valid
+// port (1-65535).
+func validateAddress(addr string) error {
+	if addr == "" {
+		return errors.New("host.address is required: the container host to connect to (e.g. \"host.example.com\" or \"host.example.com:2222\")")
+	}
+	host, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		// No colon at all: a bare host name is fine.
+		if !strings.Contains(addr, ":") {
+			return nil
+		}
+		return fmt.Errorf("host.address %q is malformed; use \"host\" or \"host:port\" (bracket IPv6 literals: \"[::1]:22\")", addr)
+	}
+	if host == "" {
+		return fmt.Errorf("host.address %q is missing the host name; use \"host\" or \"host:port\"", addr)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 {
+		return fmt.Errorf("host.address %q has invalid port %q; port must be a number between 1 and 65535", addr, portStr)
+	}
+	return nil
+}
+
+// expandPath expands a leading ~ to the user's home directory.
+func expandPath(p string) (string, error) {
+	switch {
+	case p == "":
+		return "", errors.New("path is empty")
+	case p == "~":
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", fmt.Errorf("cannot expand ~: %w", err)
+		}
+		return home, nil
+	case strings.HasPrefix(p, "~/"):
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", fmt.Errorf("cannot expand ~ in %q: %w", p, err)
+		}
+		return filepath.Join(home, p[2:]), nil
+	default:
+		return p, nil
+	}
+}
+
+// requireFile errors unless path exists as a file, with an actionable message
+// naming the field, the path, and the fix.
+func requireFile(field, path, fix string) error {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return fmt.Errorf("%s: cannot read %q: %w; fix: %s", field, path, err, fix)
+	}
+	if fi.IsDir() {
+		return fmt.Errorf("%s: %q is a directory, not a file; fix: %s", field, path, fix)
+	}
+	return nil
+}
+
+// warnIfWorldReadable warns (to stderr, non-fatal) when a key file is
+// group- or world-readable.
+func warnIfWorldReadable(path string) {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return
+	}
+	if perm := fi.Mode().Perm(); perm&0o077 != 0 {
+		fmt.Fprintf(warnOut, "ctmgr: warning: SSH key %s is group/world-readable (mode %04o); fix: chmod 600 %s\n", path, perm, path)
+	}
+}
