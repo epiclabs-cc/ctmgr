@@ -47,7 +47,7 @@ var warnOut io.Writer = os.Stderr
 func DefaultPath() (string, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
-		return "", fmt.Errorf("ctmgr: cannot determine home directory: %w", err)
+		return "", fmt.Errorf("cannot determine home directory: %w", err)
 	}
 	return filepath.Join(home, ".config", "ctmgr", "config.yaml"), nil
 }
@@ -61,7 +61,7 @@ func DefaultPath() (string, error) {
 func Load(path string) (Config, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return Config{}, fmt.Errorf("ctmgr: cannot open config file: %w", err)
+		return Config{}, fmt.Errorf("cannot open config file: %w", err)
 	}
 	defer func() { _ = f.Close() }()
 
@@ -70,9 +70,18 @@ func Load(path string) (Config, error) {
 	dec.KnownFields(true)
 	if err := dec.Decode(&cfg); err != nil {
 		if errors.Is(err, io.EOF) {
-			return Config{}, fmt.Errorf("ctmgr: %s: config file is empty; add a host section (see README)", path)
+			return Config{}, fmt.Errorf("%s: config file is empty; add a host section (see README)", path)
 		}
-		return Config{}, fmt.Errorf("ctmgr: %s: invalid config: %w", path, err)
+		return Config{}, fmt.Errorf("%s: invalid config: %w", path, err)
+	}
+
+	// Reject multi-document YAML: only the first document would ever be used
+	// and any rest silently ignored, so a second document is a config error.
+	// Per spec, ANY non-EOF outcome of the second decode — including a parse
+	// error inside the second document — surfaces as the multi-doc error.
+	var extra Config
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		return Config{}, fmt.Errorf("config contains multiple YAML documents (%s)", path)
 	}
 
 	if v := os.Getenv("CTMGR_SSH_KEY"); v != "" {
@@ -80,7 +89,7 @@ func Load(path string) (Config, error) {
 	}
 
 	if err := cfg.normalizeAndValidate(path); err != nil {
-		return Config{}, fmt.Errorf("ctmgr: %s: %w", path, err)
+		return Config{}, fmt.Errorf("%s: %w", path, err)
 	}
 	return cfg, nil
 }
@@ -88,6 +97,13 @@ func Load(path string) (Config, error) {
 // normalizeAndValidate applies defaults and validates every field,
 // expanding ~ in paths and checking that key material exists.
 func (c *Config) normalizeAndValidate(path string) error {
+	// Trim before validation: an accidentally quoted " host.example.com " or
+	// a stray trailing space must not turn into a phantom file path or user
+	// name. (Address is validated untrimmed: any whitespace in it, leading or
+	// trailing included, is rejected outright rather than silently normalized.)
+	c.Host.User = strings.TrimSpace(c.Host.User)
+	c.Host.Key = strings.TrimSpace(c.Host.Key)
+	c.Host.KnownHosts = strings.TrimSpace(c.Host.KnownHosts)
 	if err := validateAddress(c.Host.Address); err != nil {
 		return err
 	}
@@ -98,7 +114,7 @@ func (c *Config) normalizeAndValidate(path string) error {
 	if c.Host.Key == "" {
 		return errors.New("host.key is required: path to your private SSH key (e.g. \"~/.ssh/id_ed25519\"), or set CTMGR_SSH_KEY")
 	}
-	key, err := expandPath(c.Host.Key)
+	key, err := ExpandPath(c.Host.Key)
 	if err != nil {
 		return fmt.Errorf("host.key: %w", err)
 	}
@@ -111,7 +127,7 @@ func (c *Config) normalizeAndValidate(path string) error {
 	if c.Host.KnownHosts == "" {
 		return errors.New("host.known_hosts is required: path to your known_hosts file (e.g. \"~/.ssh/known_hosts\"); fix: create it with ssh-keyscan <host> >> ~/.ssh/known_hosts")
 	}
-	kh, err := expandPath(c.Host.KnownHosts)
+	kh, err := ExpandPath(c.Host.KnownHosts)
 	if err != nil {
 		return fmt.Errorf("host.known_hosts: %w", err)
 	}
@@ -120,6 +136,7 @@ func (c *Config) normalizeAndValidate(path string) error {
 		fmt.Sprintf("create it with: ssh-keyscan %s >> %s", c.Host.Address, kh)); err != nil {
 		return err
 	}
+	warnIfGroupWorldWritable(kh)
 
 	if c.StacksDir == "" {
 		c.StacksDir = DefaultStacksDir
@@ -130,10 +147,18 @@ func (c *Config) normalizeAndValidate(path string) error {
 }
 
 // validateAddress checks that Address is "host" or "host:port" with a valid
-// port (1-65535).
+// port (1-65535). It also rejects user@host forms (the user belongs in
+// host.user) and any whitespace, which would otherwise silently truncate or
+// misroute the SSH target.
 func validateAddress(addr string) error {
-	if addr == "" {
+	if strings.TrimSpace(addr) == "" {
 		return errors.New("host.address is required: the container host to connect to (e.g. \"host.example.com\" or \"host.example.com:2222\")")
+	}
+	if strings.Contains(addr, "@") {
+		return fmt.Errorf("host.address %q contains \"@\"; put the user in host.user, not in the address", addr)
+	}
+	if strings.ContainsAny(addr, " \t\r\n\f\v") {
+		return fmt.Errorf("host.address %q contains whitespace; use a bare host name or \"host:port\" without spaces", addr)
 	}
 	host, portStr, err := net.SplitHostPort(addr)
 	if err != nil {
@@ -180,8 +205,9 @@ func validateStacksDir(dir string) error {
 	return nil
 }
 
-// expandPath expands a leading ~ to the user's home directory.
-func expandPath(p string) (string, error) {
+// ExpandPath expands a leading ~ to the user's home directory. Exported so
+// other packages resolve ~ paths the same way config does.
+func ExpandPath(p string) (string, error) {
 	switch {
 	case p == "":
 		return "", errors.New("path is empty")
@@ -223,6 +249,19 @@ func warnIfWorldReadable(path string) {
 		return
 	}
 	if perm := fi.Mode().Perm(); perm&0o077 != 0 {
-		_, _ = fmt.Fprintf(warnOut, "ctmgr: warning: SSH key %s is group/world-readable (mode %04o); fix: chmod 600 %s\n", path, perm, path)
+		_, _ = fmt.Fprintf(warnOut, "warning: SSH key %s is group/world-readable (mode %04o); fix: chmod 600 %s\n", path, perm, path)
+	}
+}
+
+// warnIfGroupWorldWritable warns (to stderr, non-fatal) when the known_hosts
+// file is group- or world-writable: anything with write access can replace
+// host keys, so host-key verification is only as strong as this file.
+func warnIfGroupWorldWritable(path string) {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return
+	}
+	if perm := fi.Mode().Perm(); perm&0o022 != 0 {
+		_, _ = fmt.Fprintf(warnOut, "warning: known_hosts %s is group/world-writable (mode %04o); host-key verification is only as strong as this file; fix: chmod 600 %s\n", path, perm, path)
 	}
 }

@@ -322,17 +322,17 @@ func TestExpandPath(t *testing.T) {
 		{in: "~/x/y", want: filepath.Join(home, "x", "y")},
 	}
 	for _, tt := range tests {
-		got, err := expandPath(tt.in)
+		got, err := ExpandPath(tt.in)
 		if err != nil {
-			t.Errorf("expandPath(%q): %v", tt.in, err)
+			t.Errorf("ExpandPath(%q): %v", tt.in, err)
 			continue
 		}
 		if got != tt.want {
-			t.Errorf("expandPath(%q) = %q, want %q", tt.in, got, tt.want)
+			t.Errorf("ExpandPath(%q) = %q, want %q", tt.in, got, tt.want)
 		}
 	}
-	if _, err := expandPath(""); err == nil {
-		t.Error("expandPath(\"\") succeeded, want error")
+	if _, err := ExpandPath(""); err == nil {
+		t.Error("ExpandPath(\"\") succeeded, want error")
 	}
 }
 
@@ -388,6 +388,104 @@ func TestLoadRejectsHostileStacksDir(t *testing.T) {
 	}
 }
 
+func TestLoadRejectsMultipleYAMLDocuments(t *testing.T) {
+	body, _, _ := fixPaths(t, validYAML+"---\nhost:\n  address: other.example.com\n")
+	path := writeConfig(t, body)
+	_, err := Load(path)
+	if err == nil {
+		t.Fatal("Load accepted a multi-document config, want error")
+	}
+	if !strings.Contains(err.Error(), "config contains multiple YAML documents") {
+		t.Errorf("error %q does not call out multiple YAML documents", err)
+	}
+	if !strings.Contains(err.Error(), path) {
+		t.Errorf("error %q does not carry the file path", err)
+	}
+}
+
+// TestLoadRejectsMultipleYAMLDocumentsEvenIfSecondDocIsInvalid pins the spec
+// decision: a parse error in the second document also surfaces as the
+// multi-doc error, not as a YAML syntax error.
+func TestLoadRejectsMultipleYAMLDocumentsEvenIfSecondDocIsInvalid(t *testing.T) {
+	body, _, _ := fixPaths(t, validYAML+"---\n: :\n  - ]\n")
+	if _, err := Load(writeConfig(t, body)); err == nil || !strings.Contains(err.Error(), "config contains multiple YAML documents") {
+		t.Fatalf("Load = %v, want the multi-document error", err)
+	}
+}
+
+func TestLoadWarnsOnGroupWorldWritableKnownHosts(t *testing.T) {
+	dir := t.TempDir()
+	key := filepath.Join(dir, "id_ed25519")
+	kh := filepath.Join(dir, "known_hosts")
+	for _, p := range []string{key, kh} {
+		if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Chmod(kh, 0o666); err != nil {
+		t.Fatal(err)
+	}
+	var buf strings.Builder
+	old := warnOut
+	warnOut = &buf
+	defer func() { warnOut = old }()
+
+	cfgPath := writeConfig(t, "host:\n  address: h\n  user: u\n  key: "+key+"\n  known_hosts: "+kh+"\n")
+	if _, err := Load(cfgPath); err != nil {
+		t.Fatalf("Load should not fail on a writable known_hosts: %v", err)
+	}
+	out := buf.String()
+	for _, want := range []string{"warning", "known_hosts " + kh, "group/world-writable", "host-key verification", "chmod 600 " + kh} {
+		if !strings.Contains(out, want) {
+			t.Errorf("warning %q lacks %q", out, want)
+		}
+	}
+}
+
+func TestValidateAddressLoadLevel(t *testing.T) {
+	tests := []struct {
+		name    string
+		address string
+		want    string
+	}{
+		{name: "user embedded in address", address: "user@host", want: "put the user in host.user, not in the address"},
+		{name: "leading whitespace", address: " host", want: "whitespace"},
+		{name: "trailing whitespace", address: "host ", want: "whitespace"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			body, _, _ := fixPaths(t, "host:\n  address: \""+tt.address+"\"\n  user: ctmgr\n  key: @KEY@\n  known_hosts: @KH@\n")
+			_, err := Load(writeConfig(t, body))
+			if err == nil {
+				t.Fatalf("Load accepted address %q, want error", tt.address)
+			}
+			if !strings.Contains(err.Error(), tt.want) || !strings.Contains(err.Error(), "host.address") {
+				t.Errorf("error %q is not the actionable address error (want %q)", err, tt.want)
+			}
+		})
+	}
+}
+
+// TestLoadTrimsOtherFields pins that user/key/known_hosts are trimmed before
+// validation, so a stray space in a quoted YAML scalar does not create a
+// phantom file path.
+func TestLoadTrimsOtherFields(t *testing.T) {
+	body, key, kh := fixPaths(t, "host:\n  address: h\n  user: \" ctmgr \"\n  key: \" @KEY@ \"\n  known_hosts: \" @KH@ \"\n")
+	cfg, err := Load(writeConfig(t, body))
+	if err != nil {
+		t.Fatalf("Load with padded fields: %v", err)
+	}
+	if cfg.Host.User != "ctmgr" {
+		t.Errorf("User = %q, want trimmed %q", cfg.Host.User, "ctmgr")
+	}
+	if cfg.Host.Key != key {
+		t.Errorf("Key = %q, want trimmed %q", cfg.Host.Key, key)
+	}
+	if cfg.Host.KnownHosts != kh {
+		t.Errorf("KnownHosts = %q, want trimmed %q", cfg.Host.KnownHosts, kh)
+	}
+}
+
 func TestValidateAddress(t *testing.T) {
 	valid := []string{"host.example.com", "10.0.0.1", "host.example.com:2222", "localhost:1", "localhost:65535"}
 	for _, addr := range valid {
@@ -395,10 +493,27 @@ func TestValidateAddress(t *testing.T) {
 			t.Errorf("validateAddress(%q) = %v, want nil", addr, err)
 		}
 	}
-	invalid := []string{"", "host.example.com:0", "host.example.com:65536", "host.example.com:-1", "host.example.com:x", ":2222", "::1", "a:b:c"}
+	invalid := []string{"", "host.example.com:0", "host.example.com:65536", "host.example.com:-1", "host.example.com:x", ":2222", "::1", "a:b:c",
+		"user@host", // user belongs in host.user, not the address
+		" host",     // leading whitespace
+		"host ",     // trailing whitespace
+		"ho st",     // internal whitespace
+	}
 	for _, addr := range invalid {
-		if err := validateAddress(addr); err == nil {
+		err := validateAddress(addr)
+		if err == nil {
 			t.Errorf("validateAddress(%q) succeeded, want error", addr)
+			continue
+		}
+		switch addr {
+		case "user@host":
+			if !strings.Contains(err.Error(), "put the user in host.user, not in the address") {
+				t.Errorf("error %q lacks the user@host fix", err)
+			}
+		case " host", "host ", "ho st":
+			if !strings.Contains(err.Error(), "whitespace") {
+				t.Errorf("error %q does not call out the whitespace", err)
+			}
 		}
 	}
 }
