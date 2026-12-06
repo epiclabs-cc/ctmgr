@@ -107,7 +107,7 @@ func (c *Client) Run(ctx context.Context, cmd string) (Result, error) {
 			fmt.Errorf("ssh: command %q failed: %w; stderr: %s", cmd, err, strings.TrimSpace(stderr.String()))
 	case <-ctx.Done():
 		_ = sess.Close()
-		<-done // reap the Wait goroutine
+		_, _ = <-done // reap the Wait goroutine
 		return Result{}, ctx.Err()
 	}
 }

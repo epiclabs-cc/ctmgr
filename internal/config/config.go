@@ -63,7 +63,7 @@ func Load(path string) (Config, error) {
 	if err != nil {
 		return Config{}, fmt.Errorf("ctmgr: cannot open config file: %w", err)
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
 	var cfg Config
 	dec := yaml.NewDecoder(f)
@@ -194,6 +194,6 @@ func warnIfWorldReadable(path string) {
 		return
 	}
 	if perm := fi.Mode().Perm(); perm&0o077 != 0 {
-		fmt.Fprintf(warnOut, "ctmgr: warning: SSH key %s is group/world-readable (mode %04o); fix: chmod 600 %s\n", path, perm, path)
+		_, _ = fmt.Fprintf(warnOut, "ctmgr: warning: SSH key %s is group/world-readable (mode %04o); fix: chmod 600 %s\n", path, perm, path)
 	}
 }
