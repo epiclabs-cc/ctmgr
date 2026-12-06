@@ -10,10 +10,10 @@
 - [x] Write ADRs 0001–0009 (see docs/adr/)
 
 ## M1 — Core & SSH layer
-- [ ] Config file load/validate (YAML, single host)
-- [ ] SSH client: key auth, remote command exec with captured stdout/stderr/exit code
-- [ ] Mockable command-runner interface (for unit tests)
-- [ ] `ctmgr host check` — connectivity + engine CLI presence probe
+- [x] Config file load/validate (YAML, single host) — strict decoding with file+line context, actionable validation errors, `~` expansion, `CTMGR_SSH_KEY` override
+- [x] SSH client: key auth, remote command exec with captured stdout/stderr/exit code — strict known_hosts verification, no blind TOFU, ctx-cancellable
+- [x] Mockable command-runner interface (for unit tests) — `ssh.Runner`, implemented by `*ssh.Client`, faked in core tests (ADR-0008)
+- [x] `ctmgr host check` — connectivity + engine CLI presence probe (whoami, docker, docker compose, stacks-dir warning)
 
 ## M2 — Stack discovery & status
 - [ ] Scan stacks dir (configurable, default `containers/`) for compose.yml/docker-compose.yml

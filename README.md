@@ -11,3 +11,40 @@ Phase 1 is a CLI covering three core jobs:
 It talks to the container host over SSH using the remote `docker compose` CLI — no agent is installed on the host.
 
 Status: pre-alpha scaffolding. See [PROJECT-BRIEF.md](PROJECT-BRIEF.md) for the full brief and [docs/adr/](docs/adr/) for architecture decisions.
+
+## Usage
+
+ctmgr reads a YAML config from `--config`, `$CTMGR_CONFIG`, or (by default)
+`~/.config/ctmgr/config.yaml`:
+
+```yaml
+host:
+  address: host.example.com       # required; "host" or "host:port"
+  user: ctmgr                     # required; SSH user to connect as
+  key: ~/.ssh/id_ed25519          # required; unencrypted private key (~ expanded)
+  known_hosts: ~/.ssh/known_hosts # required; strict host-key verification
+stacks_dir: containers            # optional; default "containers"
+```
+
+Secrets never need to live in the config file: set `CTMGR_SSH_KEY` to override
+`host.key`.
+
+The first thing to run after writing a config is the host check. It verifies
+SSH connectivity, the connecting user, and the remote `docker` /
+`docker compose` CLIs:
+
+```
+$ ctmgr host check
+✓ whoami
+✓ docker CLI
+✓ docker compose
+✗ stacks dir: stacks dir containers not found (stack discovery needs it)
+```
+
+`host check` exits 0 when all hard checks pass (the stacks-dir finding is a
+warning only), and 1 otherwise. If the host's key is not in `known_hosts`
+yet, ctmgr refuses to connect — verify the host key out-of-band, then add it:
+
+```
+ssh-keyscan host.example.com >> ~/.ssh/known_hosts
+```
