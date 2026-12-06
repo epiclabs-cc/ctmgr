@@ -2,6 +2,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
 
@@ -12,11 +13,11 @@ import (
 var version = "dev"
 
 func main() {
-	if len(os.Args) > 1 && os.Args[1] == "--version" {
-		fmt.Printf("ctmgr %s\n", version)
-		return
-	}
-	if err := cmd.Execute(); err != nil {
+	if err := cmd.Execute(version); err != nil {
+		var ee cmd.ExitError
+		if errors.As(err, &ee) {
+			os.Exit(ee.Code)
+		}
 		fmt.Fprintln(os.Stderr, "ctmgr:", err)
 		os.Exit(1)
 	}

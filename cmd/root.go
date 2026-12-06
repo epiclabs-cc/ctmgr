@@ -4,6 +4,10 @@ package cmd
 
 import (
 	"context"
+	"fmt"
+	"os"
+	"os/signal"
+	"syscall"
 
 	"github.com/spf13/cobra"
 )
@@ -18,15 +22,32 @@ var rootCmd = &cobra.Command{
 	SilenceErrors: true, // main prints the error, prefixed and once
 }
 
-// Execute runs the root command; it returns the cobra error, if any, for
-// main to print and turn into an exit code.
-func Execute() error {
-	return rootCmd.ExecuteContext(context.Background())
+// versionCmd implements `ctmgr version`. The root's --version flag (wired up
+// by cobra once rootCmd.Version is set) covers `ctmgr --version`.
+var versionCmd = &cobra.Command{
+	Use:   "version",
+	Short: "Print the ctmgr version",
+	RunE: func(c *cobra.Command, _ []string) error {
+		fmt.Fprintf(c.OutOrStdout(), "ctmgr version %s\n", rootCmd.Version)
+		return nil
+	},
+}
+
+// Execute sets the version (cobra then provides --version on the root and
+// includes it in help output) and runs the root command under a context that
+// is canceled on SIGINT/SIGTERM, so in-flight SSH work unwinds cleanly.
+// It returns the cobra error, if any, for main to print and turn into an
+// exit code.
+func Execute(version string) error {
+	rootCmd.Version = version
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return rootCmd.ExecuteContext(ctx)
 }
 
 func init() {
 	rootCmd.PersistentFlags().StringVar(&cfgFile, "config", "",
 		"config file path (default: $CTMGR_CONFIG or ~/.config/ctmgr/config.yaml)")
-	rootCmd.AddCommand(hostCmd)
+	rootCmd.AddCommand(hostCmd, versionCmd)
 	hostCmd.AddCommand(hostCheckCmd)
 }

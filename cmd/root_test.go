@@ -41,4 +41,31 @@ func TestResolveConfigPath(t *testing.T) {
 			t.Errorf("resolveConfigPath = %q, want default %q", got, want)
 		}
 	})
+
+	t.Run("env ~ is expanded", func(t *testing.T) {
+		// A literal ~ in CTMGR_CONFIG must resolve against the home dir
+		// (review L9), exactly like host.key/known_hosts in the config file.
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		t.Setenv(envConfigPath, "~/x.yaml")
+		got, err := resolveConfigPath("")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := filepath.Join(home, "x.yaml"); got != want {
+			t.Errorf("resolveConfigPath = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("flag ~ is expanded", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		got, err := resolveConfigPath("~/x.yaml")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := filepath.Join(home, "x.yaml"); got != want {
+			t.Errorf("resolveConfigPath = %q, want %q", got, want)
+		}
+	})
 }

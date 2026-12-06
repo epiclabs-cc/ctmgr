@@ -3,6 +3,7 @@ package cmd
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 
 	"github.com/spf13/cobra"
@@ -24,13 +25,14 @@ var hostCmd = &cobra.Command{
 var hostCheckCmd = &cobra.Command{
 	Use:   "check",
 	Short: "Check SSH connectivity, user, and docker/compose availability",
-	RunE: func(cmd *cobra.Command, _ []string) error {
-		return runHostCheck(cmd.Context(), cfgFile)
+	RunE: func(c *cobra.Command, _ []string) error {
+		return runHostCheck(c.Context(), cfgFile)
 	},
 }
 
 // runHostCheck resolves the config, connects, runs the checks, prints one
-// line per check, and exits non-zero if any non-warn check failed.
+// line per check, and returns the mapped exit code as an ExitError (main
+// turns it into os.Exit — the cmd layer never exits the process itself).
 func runHostCheck(ctx context.Context, flagPath string) error {
 	path, err := resolveConfigPath(flagPath)
 	if err != nil {
@@ -45,32 +47,47 @@ func runHostCheck(ctx context.Context, flagPath string) error {
 	if err != nil {
 		return err
 	}
-	checks := core.HostCheck(ctx, client, cfg)
-	if err := client.Close(); err != nil {
-		fmt.Fprintf(os.Stderr, "ctmgr: warning: closing SSH connection: %v\n", err)
-	}
+	// Close on every path out of here — return, panic, or the ctx signal
+	// unwinding the handler. A close failure is a warning, not a result.
+	defer func() {
+		if cerr := client.Close(); cerr != nil {
+			fmt.Fprintf(os.Stderr, "ctmgr: warning: closing SSH connection: %v\n", cerr)
+		}
+	}()
 
+	return runChecks(ctx, cfg, client, os.Stdout)
+}
+
+// runChecks prints one ✓/✗ line per probe and returns an ExitError when any
+// non-warn check failed. It takes the Runner as a parameter so the cmd layer
+// is testable end-to-end with a fake runner; all business logic stays in
+// internal/core (ADR-0001) — this is presentation and exit mapping only.
+func runChecks(ctx context.Context, cfg config.Config, r ssh.Runner, out io.Writer) error {
+	checks := core.HostCheck(ctx, r, cfg)
 	for _, c := range checks {
 		if c.OK {
-			fmt.Printf("✓ %s\n", c.Name)
+			fmt.Fprintf(out, "✓ %s\n", c.Name)
 			continue
 		}
-		fmt.Printf("✗ %s: %s\n", c.Name, c.Detail)
+		fmt.Fprintf(out, "✗ %s: %s\n", c.Name, c.Detail)
 	}
 	if code := core.ExitCode(checks); code != 0 {
-		os.Exit(code)
+		return ExitError{Code: code}
 	}
 	return nil
 }
 
-// resolveConfigPath picks the config path: --config flag, then
-// CTMGR_CONFIG, then the default location.
+// resolveConfigPath picks the config path: --config flag, then CTMGR_CONFIG,
+// then the default location. Flag and env paths go through config.ExpandPath
+// so a literal ~ (e.g. CTMGR_CONFIG=~/x.yaml) resolves against the home dir.
 func resolveConfigPath(flagPath string) (string, error) {
-	if flagPath != "" {
-		return flagPath, nil
+	p := flagPath
+	if p == "" {
+		if v := os.Getenv(envConfigPath); v != "" {
+			p = v
+		} else {
+			return config.DefaultPath()
+		}
 	}
-	if v := os.Getenv(envConfigPath); v != "" {
-		return v, nil
-	}
-	return config.DefaultPath()
+	return config.ExpandPath(p)
 }
