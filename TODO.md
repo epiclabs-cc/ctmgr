@@ -1,7 +1,7 @@
 # ctmgr — TODO
 
 ## M0 — Scaffolding
-- [ ] git init (local repo only; remote origin added later once epiclabs-cc/ctmgr exists), Apache-2.0 LICENSE, README stub, .gitignore
+- [x] git init (SHA-256, matching the remote) + README stub + .gitignore; pushed to epiclabs-cc/ctmgr; Apache-2.0 LICENSE came from the remote's initial commit
 - [ ] go.mod (Go 1.23+), project layout (cmd/, internal/core, internal/ssh, internal/backup, internal/upgrade)
 - [ ] CI skeleton (GitHub Actions: lint, unit tests)
 - [x] Owner: clone mattpocock/skills to ~/dev/skills/mattpocock-skills + register in global opencode.json skills array (global install, outside repo)
