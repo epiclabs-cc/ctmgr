@@ -2,8 +2,8 @@
 
 ## M0 — Scaffolding
 - [x] git init (SHA-256, matching the remote) + README stub + .gitignore; pushed to epiclabs-cc/ctmgr; Apache-2.0 LICENSE came from the remote's initial commit
-- [ ] go.mod (Go 1.23+), project layout (cmd/, internal/core, internal/ssh, internal/backup, internal/upgrade)
-- [ ] CI skeleton (GitHub Actions: lint, unit tests)
+- [x] go.mod (github.com/epiclabs-cc/ctmgr, go 1.25), project layout (cmd/ctmgr, internal/{core,ssh,backup,upgrade})
+- [x] CI skeleton (GitHub Actions: golangci-lint + build/vet/test on push and PR)
 - [x] Owner: clone mattpocock/skills to ~/dev/skills/mattpocock-skills + register in global opencode.json skills array (global install, outside repo)
 - [x] Run setup-matt-pocock-skills once in this repo (local-file ticket tracker for now)
 - [x] Remove obsolete empty skills/ dir at project root
