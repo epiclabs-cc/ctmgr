@@ -339,7 +339,7 @@ func bufferedPipePair() (client, server net.Conn) {
 // channel. Errors before the channel loop are reported via errCh; after
 // that, client-side assertions catch any misbehavior.
 func serveExitStatus(conn net.Conn, priv ed25519.PrivateKey, errCh chan<- error) {
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 	signer, err := ssh.NewSignerFromKey(priv)
 	if err != nil {
 		errCh <- err
@@ -352,7 +352,7 @@ func serveExitStatus(conn net.Conn, priv ed25519.PrivateKey, errCh chan<- error)
 		errCh <- err
 		return
 	}
-	defer sconn.Close()
+	defer func() { _ = sconn.Close() }()
 	go ssh.DiscardRequests(reqs)
 	for newCh := range chans {
 		if newCh.ChannelType() != "session" {
