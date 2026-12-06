@@ -303,8 +303,8 @@ func hostOnly(addr string) string {
 func hostKeyCallback(hc config.HostConfig) (ssh.HostKeyCallback, error) {
 	kh, err := knownhosts.New(hc.KnownHosts)
 	if err != nil {
-		return nil, fmt.Errorf("ssh: cannot read known_hosts file %s: %w; fix: create it with `ssh-keyscan %s >> %s`",
-			hc.KnownHosts, err, hostOnly(hc.Address), hc.KnownHosts)
+		return nil, fmt.Errorf("ssh: cannot read known_hosts file %s: %w; fix: create it with `%s`",
+			hc.KnownHosts, err, config.KeyscanHint(hc.Address, hc.KnownHosts))
 	}
 	return func(host string, remote net.Addr, key ssh.PublicKey) error {
 		err := kh(host, remote, key)
@@ -316,11 +316,11 @@ func hostKeyCallback(hc config.HostConfig) (ssh.HostKeyCallback, error) {
 			keyLine := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(key)))
 			switch {
 			case len(kerr.Want) == 0:
-				return fmt.Errorf("ssh: host %q is not in %s; refusing to trust an unknown host\noffending key:\n  %s %s\nfix: verify the host key out-of-band, then run:\n  ssh-keyscan %s >> %s",
-					host, hc.KnownHosts, hostOnly(hc.Address), keyLine, hostOnly(hc.Address), hc.KnownHosts)
+				return fmt.Errorf("ssh: host %q is not in %s; refusing to trust an unknown host\noffending key:\n  %s %s\nfix: verify the host key out-of-band, then run:\n  %s",
+					host, hc.KnownHosts, hostOnly(hc.Address), keyLine, config.KeyscanHint(hc.Address, hc.KnownHosts))
 			default:
-				return fmt.Errorf("ssh: host key for %q does NOT match the key in %s (possible man-in-the-middle)\noffending key:\n  %s %s\nfix: if the remote host was genuinely re-keyed, remove its stale line from %s and run:\n  ssh-keyscan %s >> %s",
-					host, hc.KnownHosts, hostOnly(hc.Address), keyLine, hc.KnownHosts, hostOnly(hc.Address), hc.KnownHosts)
+				return fmt.Errorf("ssh: host key for %q does NOT match the key in %s (possible man-in-the-middle)\noffending key:\n  %s %s\nfix: if the remote host was genuinely re-keyed, remove its stale line from %s and run:\n  %s",
+					host, hc.KnownHosts, hostOnly(hc.Address), keyLine, hc.KnownHosts, config.KeyscanHint(hc.Address, hc.KnownHosts))
 			}
 		}
 		return fmt.Errorf("ssh: host key verification failed for %q: %w", host, err)

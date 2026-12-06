@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -116,6 +117,25 @@ func TestHostKeyCallbackMismatchedKey(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "ssh-keyscan host.example.com") {
 		t.Errorf("error %q lacks the ssh-keyscan fix", err)
+	}
+}
+
+func TestHostKeyCallbackUnknownHostPortAwareHint(t *testing.T) {
+	// A host:2222 address must yield a hint that actually records the key
+	// under knownhosts' [host]:2222 normalization — i.e. `-p 2222`.
+	hc := config.HostConfig{Address: "host.example.com:2222", KnownHosts: emptyKnownHosts(t)}
+	cb, err := hostKeyCallback(hc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pk, _ := newKey(t)
+	err = cb("host.example.com:2222", &net.TCPAddr{Port: 2222}, pk)
+	if err == nil {
+		t.Fatal("callback accepted an unknown host, want error")
+	}
+	want := fmt.Sprintf("ssh-keyscan -p 2222 host.example.com >> %s", hc.KnownHosts)
+	if !strings.Contains(err.Error(), want) {
+		t.Errorf("error %q lacks the port-aware keyscan hint %q", err, want)
 	}
 }
 
