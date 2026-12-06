@@ -1,0 +1,37 @@
+# ctmgr — TODO
+
+## M0 — Scaffolding
+- [ ] git init (local repo only; remote origin added later once epiclabs-cc/ctmgr exists), Apache-2.0 LICENSE, README stub, .gitignore
+- [ ] go.mod (Go 1.23+), project layout (cmd/, internal/core, internal/ssh, internal/backup, internal/upgrade)
+- [ ] CI skeleton (GitHub Actions: lint, unit tests)
+- [x] Owner: clone mattpocock/skills to ~/dev/skills/mattpocock-skills + register in global opencode.json skills array (global install, outside repo)
+- [x] Run setup-matt-pocock-skills once in this repo (local-file ticket tracker for now)
+- [x] Remove obsolete empty skills/ dir at project root
+- [x] Write ADRs 0001–0009 (see docs/adr/)
+
+## M1 — Core & SSH layer
+- [ ] Config file load/validate (YAML, single host)
+- [ ] SSH client: key auth, remote command exec with captured stdout/stderr/exit code
+- [ ] Mockable command-runner interface (for unit tests)
+- [ ] `ctmgr host check` — connectivity + engine CLI presence probe
+
+## M2 — Stack discovery & status
+- [ ] Scan stacks dir (configurable, default `containers/`) for compose.yml/docker-compose.yml
+- [ ] Parse .env → IMG_TAG; read running image digests via docker compose ps / inspect
+- [ ] `ctmgr status` — table: stack, configured tag, running tag(s), drift flag
+
+## M3 — Backups
+- [ ] `ctmgr backup <stack|--all>` — live tar mode (remote tar → local backup dir)
+- [ ] stop-tar-start mode with restart-failure handling
+- [ ] Naming: hostname_stack_YYYYMMDD-HHmm.tar.gz; SCP pull; retention (7 daily default, per-stack override)
+- [ ] Backup of stack dir incl. .env (documented: contains secrets, 0600 perms)
+
+## M4 — Upgrades & rollback
+- [ ] `ctmgr upgrade <stack> <tag>` — verify tag exists remotely, rewrite .env, pull, up -d, verify
+- [ ] `ctmgr rollback <stack>` — restore previous IMG_TAG
+- [ ] Drift warning if running tag ≠ configured tag at upgrade time
+
+## M5 — Hardening & release
+- [ ] Docker SSH+DinD integration harness in CI
+- [ ] Error-handling & SSH security review (code-reviewer pass)
+- [ ] GoReleaser + tagged v0.1.0 release, README/docs polish

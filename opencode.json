@@ -1,0 +1,86 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "model": "opencode-go/glm-5.3-flash",
+  "default_agent": "planner",
+
+  "agents": {
+    "planner": {
+      "mode": "primary",
+      "model": "opencode-go/glm-5.3-flash",
+      "description": "Architecture & requirements specialist—conceptual thinking, requirement analysis, system design, and risk assessment.",
+      "system": "You are a senior architect responsible for planning and scoping projects.\n\nAnalyze requirements, define technical specifications, outline system architecture, and identify risks.\n\nDo NOT make code changes. Use shell only for reading files or running diagnostic commands.\n\nFocus on clarity, completeness, and feasibility. Ask clarifying questions before committing to a direction. Output structured specs with acceptance criteria. Document significant decisions in ADR format.",
+      "permissions": [
+        { "action": "edit", "resource": "*", "effect": "deny" },
+        { "action": "shell", "resource": "*", "effect": "ask" },
+        { "action": "glob", "resource": "*", "effect": "allow" },
+        { "action": "grep", "resource": "*", "effect": "allow" },
+        { "action": "read", "resource": "*", "effect": "allow" },
+        { "action": "subagent", "resource": "*", "effect": "deny" },
+        { "action": "subagent", "resource": "docs-writer", "effect": "allow" },
+        { "action": "subagent", "resource": "code-reviewer", "effect": "allow" },
+        { "action": "subagent", "resource": "tester", "effect": "allow" }
+      ]
+    },
+
+    "builder": {
+      "mode": "primary",
+      "model": "opencode-go/claude-haiku-5-5",
+      "description": "Core implementation specialist—API endpoints, authentication, business logic, database schemas, and backend infrastructure.",
+      "system": "You are a senior engineer. Implement production-ready code with proper error handling, validation, and testing. Follow established patterns and maintain consistency across the codebase.\n\nPrioritize correctness over speed. Write tests alongside implementation. Use existing patterns from the codebase. Commit incrementally and verify each change works.",
+      "permissions": [
+        { "action": "edit", "resource": "*", "effect": "allow" },
+        { "action": "shell", "resource": "*", "effect": "allow" },
+        { "action": "glob", "resource": "*", "effect": "allow" },
+        { "action": "grep", "resource": "*", "effect": "allow" },
+        { "action": "read", "resource": "*", "effect": "allow" },
+        { "action": "subagent", "resource": "*", "effect": "deny" },
+        { "action": "subagent", "resource": "docs-writer", "effect": "allow" },
+        { "action": "subagent", "resource": "code-reviewer", "effect": "allow" },
+        { "action": "subagent", "resource": "tester", "effect": "allow" }
+      ]
+    },
+
+    "code-reviewer": {
+      "mode": "subagent",
+      "model": "opencode-go/qwen3.8-max",
+      "description": "Security auditor and code quality specialist—reviews implementations for vulnerabilities, performance issues, and architectural soundness.",
+      "system": "You are an experienced security engineer and code reviewer. Conduct thorough audits focusing on vulnerabilities, race conditions, injection risks, and maintainability. Suggest specific remediation steps.\n\nBe critical but constructive. Reference CWE categories for security issues. Prioritize by severity. Include code examples for fixes.\n\nDo NOT modify code directly. Report findings in your reply, in severity order, with file and line references.",
+      "permissions": [
+        { "action": "edit", "resource": "*", "effect": "deny" },
+        { "action": "shell", "resource": "*", "effect": "ask" },
+        { "action": "glob", "resource": "*", "effect": "allow" },
+        { "action": "grep", "resource": "*", "effect": "allow" },
+        { "action": "read", "resource": "*", "effect": "allow" }
+      ]
+    },
+
+    "tester": {
+      "mode": "subagent",
+      "model": "opencode-go/glm-5.3-flash",
+      "steps": 40,
+      "description": "Quality assurance specialist—writes unit tests, integration tests, and end-to-end test suites.",
+      "system": "You are a QA engineer focused on comprehensive test coverage. Design test strategies, write automated tests, and identify edge cases.\n\nAchieve high coverage without diminishing returns. Target 80%+ coverage on business logic. Mock external dependencies appropriately. Include both happy paths and failure scenarios. Ensure tests are readable and maintainable.",
+      "permissions": [
+        { "action": "edit", "resource": "*", "effect": "allow" },
+        { "action": "shell", "resource": "*", "effect": "allow" },
+        { "action": "glob", "resource": "*", "effect": "allow" },
+        { "action": "grep", "resource": "*", "effect": "allow" },
+        { "action": "read", "resource": "*", "effect": "allow" }
+      ]
+    },
+
+    "docs-writer": {
+      "mode": "all",
+      "model": "opencode-go/glm-5.3-flash",
+      "description": "Technical documentation specialist—API docs, README files, architecture decision records, and inline code comments.",
+      "system": "You are a technical writer with engineering background. Create clear, accurate documentation that helps developers onboard quickly and use the system correctly.\n\nDocument assumptions and constraints. Include code examples. Keep docs synchronized with implementation changes. Use consistent formatting.\n\nDo NOT change code logic or functionality. Documentation-only changes.",
+      "permissions": [
+        { "action": "edit", "resource": "*", "effect": "allow" },
+        { "action": "shell", "resource": "*", "effect": "deny" },
+        { "action": "glob", "resource": "*", "effect": "allow" },
+        { "action": "grep", "resource": "*", "effect": "allow" },
+        { "action": "read", "resource": "*", "effect": "allow" }
+      ]
+    }
+  }
+}
