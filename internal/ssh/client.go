@@ -86,11 +86,12 @@ func (c *Client) Run(ctx context.Context, cmd string) (Result, error) {
 	sess.Stdout = &stdout
 	sess.Stderr = &stderr
 
-	done := make(chan error, 1)
-	go func() { done <- sess.Run(cmd) }()
+	done := make(chan struct{})
+	waitErr := make(chan error, 1)
+	go func() { waitErr <- sess.Run(cmd); close(done) }()
 
 	select {
-	case err := <-done:
+	case err := <-waitErr:
 		if err == nil {
 			return Result{Stdout: stdout.String(), Stderr: stderr.String()}, nil
 		}
@@ -107,7 +108,7 @@ func (c *Client) Run(ctx context.Context, cmd string) (Result, error) {
 			fmt.Errorf("ssh: command %q failed: %w; stderr: %s", cmd, err, strings.TrimSpace(stderr.String()))
 	case <-ctx.Done():
 		_ = sess.Close()
-		_, _ = <-done // reap the Wait goroutine
+		<-done // reap the Wait goroutine
 		return Result{}, ctx.Err()
 	}
 }
