@@ -1,6 +1,7 @@
 package ssh
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"errors"
@@ -101,6 +102,131 @@ func TestRunMapsExitErrorToExitCode(t *testing.T) {
 	if res.ExitCode != 0 {
 		t.Errorf("ExitCode = %d, want 0 (from ee.ExitStatus())", res.ExitCode)
 	}
+}
+
+func TestWithDefaultTimeoutWrapsBareContext(t *testing.T) {
+	// A bare Background context carries no deadline, so Run must wrap it in
+	// the default run timeout; an existing deadline must pass through
+	// untouched (callers running long remote operations set their own).
+	if defaultRunTimeout != 5*time.Minute {
+		t.Errorf("defaultRunTimeout = %v, want 5m", defaultRunTimeout)
+	}
+
+	ctx, cancel := withDefaultTimeout(context.Background())
+	defer cancel()
+	dl, ok := ctx.Deadline()
+	if !ok {
+		t.Fatal("wrapped context has no deadline, want the default run timeout")
+	}
+	remaining := time.Until(dl)
+	if remaining <= 0 || remaining > defaultRunTimeout {
+		t.Errorf("deadline in %v, want within (0, %v]", remaining, defaultRunTimeout)
+	}
+
+	existing := time.Now().Add(time.Hour)
+	own, cancelOwn := context.WithDeadline(context.Background(), existing)
+	defer cancelOwn()
+	wrapped, cancelWrapped := withDefaultTimeout(own)
+	defer cancelWrapped()
+	if got, _ := wrapped.Deadline(); !got.Equal(existing) {
+		t.Errorf("deadline = %v, want the caller's %v preserved", got, existing)
+	}
+}
+
+func TestRunTruncatesOversizedOutput(t *testing.T) {
+	// Each stream is capped at maxOutput bytes: the excess is dropped from
+	// the Result, Truncated says so, and the writer keeps accepting (and
+	// therefore draining) the full stream.
+	t.Run("stdout beyond the cap", func(t *testing.T) {
+		f := newFakeSession()
+		gate := make(chan struct{})
+		f.waitGate = gate
+		started := make(chan struct{})
+		f.onStart = func() { close(started) }
+
+		ch := make(chan runOut, 1)
+		go func() {
+			res, err := clientWith(f).Run(context.Background(), "cat big")
+			ch <- runOut{res, err}
+		}()
+		<-started
+		payload := bytes.Repeat([]byte{'x'}, maxOutput+1)
+		// Feed two chunks so the cap boundary is crossed mid-write.
+		n1, err1 := f.stdoutW.Write(payload[:maxOutput])
+		n2, err2 := f.stdoutW.Write(payload[maxOutput:])
+		close(gate)
+
+		o := <-ch
+		if err1 != nil || err2 != nil {
+			t.Fatalf("writes into the capped stdout: %v, %v", err1, err2)
+		}
+		if n1 != maxOutput || n2 != 1 {
+			t.Errorf("writes accepted %d+%d bytes, want full drain (%d+1)", n1, n2, maxOutput)
+		}
+		if err := o.err; err != nil {
+			t.Fatalf("Run = %v, want a successful result", err)
+		}
+		if !o.res.Truncated {
+			t.Error("Truncated = false, want true (stdout clipped)")
+		}
+		if len(o.res.Stdout) != maxOutput {
+			t.Errorf("stdout captured %d bytes, want the %d-byte cap", len(o.res.Stdout), maxOutput)
+		}
+	})
+
+	t.Run("stderr truncated keeps stdout intact", func(t *testing.T) {
+		f := newFakeSession()
+		gate := make(chan struct{})
+		f.waitGate = gate
+		started := make(chan struct{})
+		f.onStart = func() { close(started) }
+
+		done := make(chan runOut, 1)
+		go func() {
+			res, err := clientWith(f).Run(context.Background(), "noisy")
+			done <- runOut{res, err}
+		}()
+		<-started
+		_, _ = f.stdoutW.Write([]byte("small"))
+		_, _ = f.stderrW.Write(bytes.Repeat([]byte{'e'}, maxOutput+1))
+		close(gate)
+
+		o := <-done
+		if o.err != nil {
+			t.Fatalf("Run = %v, want success", o.err)
+		}
+		if !o.res.Truncated {
+			t.Error("Truncated = false, want true (stderr clipped)")
+		}
+		if o.res.Stdout != "small" {
+			t.Errorf("stdout = %q, want %q", o.res.Stdout, "small")
+		}
+		if len(o.res.Stderr) != maxOutput {
+			t.Errorf("stderr captured %d bytes, want the %d-byte cap", len(o.res.Stderr), maxOutput)
+		}
+	})
+
+	t.Run("under the cap is not truncated", func(t *testing.T) {
+		f := newFakeSession()
+		started := make(chan struct{})
+		f.onStart = func() { close(started) }
+
+		done := make(chan runOut, 1)
+		go func() {
+			res, err := clientWith(f).Run(context.Background(), "true")
+			done <- runOut{res, err}
+		}()
+		<-started
+		_, _ = f.stdoutW.Write([]byte("ok"))
+
+		o := <-done
+		if o.err != nil {
+			t.Fatalf("Run = %v, want success", o.err)
+		}
+		if o.res.Truncated {
+			t.Error("Truncated = true, want false under the cap")
+		}
+	})
 }
 
 func TestRunTransportErrorIncludesCommandAndStderr(t *testing.T) {

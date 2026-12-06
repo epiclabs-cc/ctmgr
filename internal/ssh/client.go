@@ -20,6 +20,29 @@ import (
 // connectTimeout is used when the context carries no deadline.
 const connectTimeout = 10 * time.Second
 
+// defaultRunTimeout bounds Run when the caller's context carries no deadline,
+// so a hung remote command invoked with a bare Background context cannot
+// block forever. Callers running long remote operations (M2/M3 backups) must
+// set their own ctx deadline, which then takes precedence.
+const defaultRunTimeout = 5 * time.Minute
+
+// maxOutput caps each captured stream at 8 MiB (CWE-770): beyond the cap the
+// bytes are discarded from the Result, but the stream is always drained so a
+// voluminous remote command is never backpressured by a stalled reader.
+const maxOutput = 8 << 20
+
+// withDefaultTimeout returns ctx unchanged (with a no-op cancel) if it
+// already carries a deadline; otherwise it wraps it in a defaultRunTimeout
+// deadline so a hung command invoked with a bare Background context cannot
+// block forever. The returned cancel must be called (defer) by the caller in
+// either case.
+func withDefaultTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
+	if _, ok := ctx.Deadline(); ok {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, defaultRunTimeout)
+}
+
 // Client is the real Runner: a single SSH connection (one per Connect; each
 // command invocation chain dials once) over which commands are executed.
 type Client struct {
@@ -119,10 +142,21 @@ func Connect(ctx context.Context, hc config.HostConfig) (*Client, error) {
 // include the failing command and stderr output (ADR-0002). If ctx is
 // canceled, the session is closed and the ctx error returned — unless the
 // command already finished at cancel time, whose result then wins.
+//
+// When ctx carries no deadline, Run applies a default 5-minute timeout so a
+// hung command invoked with a bare Background context cannot block forever;
+// callers running long remote operations must set their own ctx deadline,
+// which takes precedence. Each captured stream is capped at 8 MiB (see
+// Result.Truncated); file transfers must use a dedicated streaming path
+// (Runner's doc comment, ADR-0004/M3), never Run.
 func (c *Client) Run(ctx context.Context, cmd string) (Result, error) {
 	if err := ctx.Err(); err != nil {
 		return Result{}, err
 	}
+	// SSH keepalive (client.SendRequest keepalive@openssh.com) is deferred to
+	// M5 hardening.
+	ctx, cancelRun := withDefaultTimeout(ctx)
+	defer cancelRun()
 	newSession := c.newSession
 	if newSession == nil {
 		newSession = func() (session, error) {
@@ -138,7 +172,7 @@ func (c *Client) Run(ctx context.Context, cmd string) (Result, error) {
 		return Result{}, fmt.Errorf("ssh: open session for %q: %w", cmd, err)
 	}
 
-	var stdout, stderr bytes.Buffer
+	var stdout, stderr cappedBuffer
 	sess.Stdout(&stdout)
 	sess.Stderr(&stderr)
 	if err := sess.Start(cmd); err != nil {
@@ -153,14 +187,14 @@ func (c *Client) Run(ctx context.Context, cmd string) (Result, error) {
 
 	select {
 	case err := <-done:
-		return commandResult(cmd, stdout.String(), stderr.String(), err)
+		return commandResult(cmd, &stdout, &stderr, err)
 	case <-ctx.Done():
 		// Prefer a result that already finished over the cancellation: at
 		// cancel time the command may have completed a hair earlier, and its
 		// outcome beats "context canceled" (review L2).
 		select {
 		case err := <-done:
-			return commandResult(cmd, stdout.String(), stderr.String(), err)
+			return commandResult(cmd, &stdout, &stderr, err)
 		default:
 		}
 		_ = sess.Close()
@@ -173,7 +207,7 @@ func (c *Client) Run(ctx context.Context, cmd string) (Result, error) {
 		// did NOT finish, so the cancellation stands, wrapped with the
 		// command for context.
 		if err == nil || isExitStatus(err) {
-			return commandResult(cmd, stdout.String(), stderr.String(), err)
+			return commandResult(cmd, &stdout, &stderr, err)
 		}
 		return Result{}, fmt.Errorf("ssh: %q: %w", cmd, ctx.Err())
 	}
@@ -188,25 +222,54 @@ func isExitStatus(err error) bool {
 	return errors.As(err, &ee)
 }
 
+// cappedBuffer captures an output stream up to maxOutput bytes. Bytes beyond
+// the cap are discarded (CWE-770), but Write always accepts the full slice —
+// claiming success and dropping the excess keeps the SSH channel draining, so
+// the remote command is never backpressured by a stalled reader. Truncated
+// records whether anything was dropped.
+type cappedBuffer struct {
+	buf       bytes.Buffer
+	Truncated bool
+}
+
+func (c *cappedBuffer) Write(p []byte) (int, error) {
+	if room := maxOutput - c.buf.Len(); room > 0 {
+		if room >= len(p) {
+			c.buf.Write(p)
+			return len(p), nil
+		}
+		c.buf.Write(p[:room])
+	}
+	c.Truncated = true
+	return len(p), nil
+}
+
+// String returns the captured bytes (up to the 8 MiB cap).
+func (c *cappedBuffer) String() string { return c.buf.String() }
+
 // commandResult maps a finished Wait error to a Result (ADR-0002): nil is
 // success; *ssh.ExitError maps to ExitCode (a non-zero exit is a Result, not
 // a Go error); anything else is a failure whose error carries the command
 // and the remote stderr.
-func commandResult(cmd, stdout, stderr string, err error) (Result, error) {
+func commandResult(cmd string, stdout, stderr *cappedBuffer, err error) (Result, error) {
+	res := Result{
+		Stdout:    stdout.String(),
+		Stderr:    stderr.String(),
+		Truncated: stdout.Truncated || stderr.Truncated,
+	}
 	if err == nil {
-		return Result{Stdout: stdout, Stderr: stderr}, nil
+		return res, nil
 	}
 	var ee *ssh.ExitError
 	if errors.As(err, &ee) {
-		return Result{Stdout: stdout, Stderr: stderr, ExitCode: ee.ExitStatus()}, nil
+		res.ExitCode = ee.ExitStatus()
+		return res, nil
 	}
 	var eme *ssh.ExitMissingError
 	if errors.As(err, &eme) {
-		return Result{Stdout: stdout, Stderr: stderr},
-			fmt.Errorf("ssh: command %q terminated without an exit status: %w", cmd, err)
+		return res, fmt.Errorf("ssh: command %q terminated without an exit status: %w", cmd, err)
 	}
-	return Result{Stdout: stdout, Stderr: stderr},
-		fmt.Errorf("ssh: command %q failed: %w; stderr: %s", cmd, err, strings.TrimSpace(stderr))
+	return res, fmt.Errorf("ssh: command %q failed: %w; stderr: %s", cmd, err, strings.TrimSpace(res.Stderr))
 }
 
 // Close closes the underlying SSH connection.
