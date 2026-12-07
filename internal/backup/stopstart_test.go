@@ -126,7 +126,7 @@ func TestRunStopStartHappyPath(t *testing.T) {
 	}
 
 	// Status was OK, so Detail is exactly the summary line — no advisory.
-	wantDetail := fmt.Sprintf("backup of web ok: pulled host1_web_20261207-0905.tar.gz; 1 tarball(s), %d bytes total locally", len(gz))
+	wantDetail := fmt.Sprintf("backup of web ok: pulled host1_web_20261207-0905_UTC.tar.gz; 1 tarball(s), %d bytes total locally", len(gz))
 	if res.Detail != wantDetail {
 		t.Errorf("Detail = %q, want %q", res.Detail, wantDetail)
 	}
@@ -394,7 +394,7 @@ func TestRunStopStartEmptyPsTwiceIsStackDown(t *testing.T) {
 	if !strings.Contains(res.Detail, "local tarball is safe at "+localTarball(cfg)) {
 		t.Errorf("Detail = %q, want the local tarball path named as the safety net", res.Detail)
 	}
-	if !strings.Contains(res.Detail, "a remote copy is at ~/backups/ctmgr/host1_web_20261207-0905.tar.gz") {
+	if !strings.Contains(res.Detail, "a remote copy is at ~/backups/ctmgr/host1_web_20261207-0905_UTC.tar.gz") {
 		t.Errorf("Detail = %q, want the remote copy named", res.Detail)
 	}
 
@@ -445,7 +445,7 @@ func TestRunStopStartUpFailsTwiceIsStackDown(t *testing.T) {
 	if !strings.Contains(res.Detail, "local tarball is safe at "+localTarball(cfg)) {
 		t.Errorf("Detail = %q, want the local tarball path", res.Detail)
 	}
-	if !strings.Contains(res.Detail, "~/backups/ctmgr/host1_web_20261207-0905.tar.gz") {
+	if !strings.Contains(res.Detail, "~/backups/ctmgr/host1_web_20261207-0905_UTC.tar.gz") {
 		t.Errorf("Detail = %q, want the remote copy", res.Detail)
 	}
 	if !strings.Contains(res.Detail, "up: daemon error") {
@@ -494,7 +494,7 @@ func TestRunStopStartDriftAdvisory(t *testing.T) {
 	if !strings.Contains(res.Detail, "advisory: drift detected: no running image ends in :1.2.3") {
 		t.Errorf("Detail = %q, want the drift advisory", res.Detail)
 	}
-	if !strings.Contains(res.Detail, "backup of web ok: pulled host1_web_20261207-0905.tar.gz") {
+	if !strings.Contains(res.Detail, "backup of web ok: pulled host1_web_20261207-0905_UTC.tar.gz") {
 		t.Errorf("Detail = %q, want the summary line first", res.Detail)
 	}
 }

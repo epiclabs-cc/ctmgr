@@ -152,9 +152,9 @@ func testCfg(t *testing.T) config.Config {
 const (
 	cmdUname = "uname -n"
 	cmdMkdir = "[ -d ~/backups/ctmgr ] || mkdir -p ~/backups/ctmgr"
-	cmdProbe = "[ -f ~/backups/ctmgr/host1_web_20261207-0905.tar.gz ]"
-	cmdTar   = "tar czf ~/backups/ctmgr/host1_web_20261207-0905.tar.gz -C 'containers/web' ."
-	cmdCat   = "cat ~/backups/ctmgr/host1_web_20261207-0905.tar.gz"
+	cmdProbe = "[ -f ~/backups/ctmgr/host1_web_20261207-0905_UTC.tar.gz ]"
+	cmdTar   = "tar czf ~/backups/ctmgr/host1_web_20261207-0905_UTC.tar.gz -C 'containers/web' ."
+	cmdCat   = "cat ~/backups/ctmgr/host1_web_20261207-0905_UTC.tar.gz"
 	cmdLs    = "ls -1 ~/backups/ctmgr"
 )
 
@@ -176,7 +176,7 @@ func gzBytes(t *testing.T, payload []byte) []byte {
 
 // localTarball is the local path Run writes the pulled tarball to.
 func localTarball(cfg config.Config) string {
-	return filepath.Join(cfg.Backup.Dir, "web", "host1_web_20261207-0905.tar.gz")
+	return filepath.Join(cfg.Backup.Dir, "web", "host1_web_20261207-0905_UTC.tar.gz")
 }
 
 // assertNoTildeQuoted fails if any issued command wrapped the ~-leading
@@ -279,7 +279,7 @@ func TestRunHappyPath(t *testing.T) {
 	}
 
 	// Detail names the tarball and summarizes the local state (count/size).
-	wantDetail := fmt.Sprintf("backup of web ok: pulled host1_web_20261207-0905.tar.gz; 1 tarball(s), %d bytes total locally", len(gz))
+	wantDetail := fmt.Sprintf("backup of web ok: pulled host1_web_20261207-0905_UTC.tar.gz; 1 tarball(s), %d bytes total locally", len(gz))
 	if res.Detail != wantDetail {
 		t.Errorf("Detail = %q, want %q", res.Detail, wantDetail)
 	}
@@ -361,7 +361,7 @@ func TestRunPullStreamError(t *testing.T) {
 	if res.State != StateError {
 		t.Errorf("State = %v, want error", res.State)
 	}
-	if !strings.Contains(err.Error(), "pull of host1_web_20261207-0905.tar.gz failed") ||
+	if !strings.Contains(err.Error(), "pull of host1_web_20261207-0905_UTC.tar.gz failed") ||
 		!strings.Contains(err.Error(), "connection reset by peer") {
 		t.Errorf("err = %v, want the pull cause", err)
 	}
@@ -400,7 +400,7 @@ func TestRunPullExitNonZero(t *testing.T) {
 	if res.State != StateError {
 		t.Errorf("State = %v, want error", res.State)
 	}
-	if !strings.Contains(err.Error(), "pull of host1_web_20261207-0905.tar.gz failed (exit 2)") {
+	if !strings.Contains(err.Error(), "pull of host1_web_20261207-0905_UTC.tar.gz failed (exit 2)") {
 		t.Errorf("err = %v, want the exit code and stderr", err)
 	}
 	if _, statErr := os.Stat(localTarball(cfg)); !os.IsNotExist(statErr) {
@@ -446,7 +446,7 @@ func TestRunSanitizesRemoteHostname(t *testing.T) {
 	// substitution must never appear in any issued command.
 	pinNow(t, fixedAt)
 	cfg := testCfg(t)
-	probe := "[ -f ~/backups/ctmgr/htouchtmppwned_web_20261207-0905.tar.gz ]"
+	probe := "[ -f ~/backups/ctmgr/htouchtmppwned_web_20261207-0905_UTC.tar.gz ]"
 	f := newFakeRunner().
 		expect(cmdUname, result(0, "h;$(touch /tmp/pwned)\n", "")).
 		expect(cmdMkdir, result(0, "", "")).
@@ -474,7 +474,7 @@ func TestRunTimezoneHonored(t *testing.T) {
 	pinNow(t, fixedAt)
 	cfg := testCfg(t)
 	cfg.Backup.Timezone = "Europe/Berlin"
-	const name = "host1_web_20261207-1005.tar.gz"
+	const name = "host1_web_20261207-1005_Europe-Berlin.tar.gz"
 	gz := gzBytes(t, []byte("z"))
 	f := newFakeRunner().
 		expect(cmdUname, result(0, "host1\n", "")).
@@ -645,7 +645,7 @@ func TestRunPruneFailureIsWarningOnly(t *testing.T) {
 		expect(cmdProbe, result(1, "", "")).
 		expect(cmdTar, result(0, "", "")).
 		expectStream(cmdCat, gz).
-		expect(cmdLs, result(0, "host1_web_20261201-0900.tar.gz\nhost1_web_20261207-0905.tar.gz\n", "")).
+		expect(cmdLs, result(0, "host1_web_20261201-0900.tar.gz\nhost1_web_20261207-0905_UTC.tar.gz\n", "")).
 		expect("rm -f ~/backups/ctmgr/'host1_web_20261201-0900.tar.gz'", result(1, "", "rm: permission denied"))
 
 	res, err := Run(context.Background(), f, cfg, "web")
@@ -658,7 +658,7 @@ func TestRunPruneFailureIsWarningOnly(t *testing.T) {
 	if !strings.Contains(res.Detail, "warning: could not delete old backup host1_web_20261201-0900.tar.gz (exit 1)") {
 		t.Errorf("Detail = %q, want the rm warning", res.Detail)
 	}
-	if !strings.Contains(res.Detail, "backup of web ok: pulled host1_web_20261207-0905.tar.gz") {
+	if !strings.Contains(res.Detail, "backup of web ok: pulled host1_web_20261207-0905_UTC.tar.gz") {
 		t.Errorf("Detail = %q, want the summary line first", res.Detail)
 	}
 	// Regression (M3 retention bug): the rm must target the FULL remote

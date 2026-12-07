@@ -352,11 +352,17 @@ zero remote copies is not expressible in v1.
 
 ### What lands where
 
-Tarball name: `<hostname>_<stack>_<YYYYMMDD>-<HHmm>.tar.gz`, e.g.
-`host1_web_20261207-0905.tar.gz`. The hostname comes from the container
+Tarball name: `<hostname>_<stack>_<YYYYMMDD>-<HHmm>_<TZ>.tar.gz`, e.g.
+`host1_web_20261207-0905_UTC.tar.gz`. The hostname comes from the container
 host (`uname -n`, sanitized — remote output is untrusted); the timestamp
 follows `backup.timezone`, so the same instant names differently under
-different zones. Two copies of every tarball:
+different zones. The `_<TZ>` suffix echoes the configured timezone in one
+of three forms: `UTC` for a `UTC` config; the IANA name with `/` replaced
+by `-` and anything outside `[A-Za-z0-9+-]` dropped for a zone config
+(e.g. `Europe/Berlin` → `Europe-Berlin`); or the timestamp's UTC offset
+(`+HHMM`/`-HHMM`, e.g. `+0100`) for a `local` config. Tarballs created
+before the suffix existed keep their plain names and are still pruned
+([ADR-0004](adr/0004-backup-model.md)). Two copies of every tarball:
 
 - **On the container host:** `backup.remote_dir/<tarball>`, created by the
   remote tar. Retention applies here.
@@ -392,7 +398,7 @@ good.
   ```
   $ ctmgr backup db
   ✗ db STACK MAY BE DOWN — the stack was stopped for the backup but did not come back up (exit 1: …)
-  the backup itself succeeded: the local tarball is safe at /home/you/backups/ctmgr/db/host1_db_20261207-0905.tar.gz; a remote copy is at ~/backups/ctmgr/host1_db_20261207-0905.tar.gz
+  the backup itself succeeded: the local tarball is safe at /home/you/backups/ctmgr/db/host1_db_20261207-0905_+0100.tar.gz; a remote copy is at ~/backups/ctmgr/host1_db_20261207-0905_+0100.tar.gz
   0 ok, 1 failed
   ```
 

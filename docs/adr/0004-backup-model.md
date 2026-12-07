@@ -2,6 +2,8 @@
 
 Date: 2026-12-06
 Status: Accepted
+Amended: 2026-12-07 — tarball naming gains an optional `_<TZ>` suffix (see
+Naming and transfer); retention accepts both name formats.
 
 ## Context
 
@@ -24,15 +26,28 @@ Two backup modes per stack, configurable:
 
 Naming and transfer:
 
-- Tarball name: `containerhost-hostname_stack-name_YYYYMMDD-HHmm.tar.gz`.
-  Lexical sort by name equals chronological order within a day.
+- Tarball name:
+  `<containerhost-hostname>_<stack-name>_<YYYYMMDD>-<HHmm>[_<TZ>].tar.gz`.
+  Lexical sort by name equals chronological order within a day. An
+  optional `_<TZ>` suffix records the configured `backup.timezone` in one
+  of three forms: configured `UTC` → the literal `UTC`; configured IANA
+  name → the name with `/` replaced by `-`, reduced to the charset
+  `[A-Za-z0-9+-]` (e.g. `Europe/Berlin` → `Europe-Berlin`); configured
+  `local` → the timestamp's UTC offset, `+HHMM`/`-HHMM` (e.g. `+0100`).
+  A label that reduces to nothing falls back to the offset form.
 - Tarballs are created on the container host and pulled over SCP to a local
   backup directory on the ctmgr host.
 
 Retention:
 
 - Container host: keeps 7 daily backups per stack by default, configurable
-  per stack.
+  per stack. The retention matcher accepts names with AND without the
+  `_<TZ>` suffix, so backups made before the suffix existed (legacy
+  no-suffix names) are still matched and pruned. Caveat: across a
+  timezone-config change, lexical order within the same minute is decided
+  by the suffix characters (the legacy name's `.` sorts before every
+  suffix's `_`), not chronology — same-minute duplicates are refused at
+  creation, so this only affects mixed histories, never correctness.
 - ctmgr host: keeps everything pulled in v1 — no local auto-delete.
 
 Security:

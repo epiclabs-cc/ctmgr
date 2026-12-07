@@ -75,6 +75,7 @@ type backupSpec struct {
 	localDir  string
 	hostAddr  string // sanitized-hostname fallback (config's host address)
 	loc       *time.Location
+	tz        string // the RAW configured timezone value; TarballName maps it to the name's TZ token
 	keep      int
 	mode      string
 }
@@ -161,6 +162,7 @@ func prepareBackup(cfg config.Config, stack string) (backupSpec, error) {
 		localDir:  localDir,
 		hostAddr:  cfg.Host.Address,
 		loc:       loc,
+		tz:        b.Timezone,
 		keep:      b.KeepRemote,
 		mode:      b.Mode,
 	}, nil
@@ -396,7 +398,8 @@ func tarPullRetain(ctx context.Context, r ssh.Runner, spec backupSpec) (tarOutco
 	// restricted until no shell metacharacter can exist (CWE-78, defense by
 	// construction; see config.ValidateRemoteDir — ADR-0010-to-be). The
 	// tarball name is built locally from the sanitized hostname, the
-	// allowlisted stack name, and a timestamp, so the file path is inert by
+	// allowlisted stack name, a timestamp, and the sanitized timezone label
+	// (spec.tz — see TarballName), so the file path is inert by
 	// construction too. Every OTHER remote argument (stacks dir, listed
 	// names) is QuotePOSIX-quoted.
 	remoteDir := spec.remoteDir
@@ -408,7 +411,7 @@ func tarPullRetain(ctx context.Context, r ssh.Runner, spec backupSpec) (tarOutco
 			stack, remoteDir, mk.ExitCode, strings.TrimSpace(mk.Stderr))
 	}
 
-	name := TarballName(hostname, stack, now().In(spec.loc))
+	name := TarballName(hostname, stack, now().In(spec.loc), spec.tz)
 	file := remoteFilePath(remoteDir, name)
 
 	// Per-minute collision: `[ -f ]` is true when a backup with this name

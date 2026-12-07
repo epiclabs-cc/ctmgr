@@ -12,6 +12,113 @@ func pruneListings(lines ...string) string {
 	return strings.Join(lines, "\n") + "\n"
 }
 
+func TestPruneRemoteMatchesBothNameFormats(t *testing.T) {
+	// The `_<TZ>` suffix (ADR-0004) is optional in the retention matcher:
+	// legacy no-suffix names from backups made before the suffix existed
+	// must be pruned exactly like new suffixed ones. One listing, both
+	// formats; keep 4 → the two oldest (one of each format) go.
+	f := newFakeRunner().
+		expect(cmdLs, result(0, pruneListings(
+			"host1_web_20261201-0900.tar.gz",               // LEGACY: no suffix
+			"host1_web_20261202-0900_UTC.tar.gz",           // new: UTC config
+			"host1_web_20261203-0900.tar.gz",               // LEGACY: no suffix
+			"host1_web_20261204-0900_Europe-Berlin.tar.gz", // new: IANA config
+			"host1_web_20261205-0900_+0100.tar.gz",         // new: local config
+			"host1_web_20261207-0905_UTC.tar.gz",           // the fresh backup
+			"other_web_20261201-0900_UTC.tar.gz",           // other host
+			"host1_db_20261201-0900_UTC.tar.gz",            // other stack
+		), "")).
+		expect("rm -f ~/backups/ctmgr/'host1_web_20261201-0900.tar.gz'", result(0, "", "")).
+		expect("rm -f ~/backups/ctmgr/'host1_web_20261202-0900_UTC.tar.gz'", result(0, "", ""))
+
+	warnings := pruneRemote(context.Background(), f, "host1", "web", "~/backups/ctmgr", 4)
+	if len(warnings) != 0 {
+		t.Errorf("warnings = %v, want none", warnings)
+	}
+	wantSeq := []string{
+		cmdLs,
+		"rm -f ~/backups/ctmgr/'host1_web_20261201-0900.tar.gz'",
+		"rm -f ~/backups/ctmgr/'host1_web_20261202-0900_UTC.tar.gz'",
+	}
+	if len(f.ran) != len(wantSeq) {
+		t.Fatalf("ran %v, want %v", f.ran, wantSeq)
+	}
+	for i, c := range wantSeq {
+		if f.ran[i] != c {
+			t.Errorf("command %d = %q, want %q", i, f.ran[i], c)
+		}
+	}
+}
+
+func TestPruneRemoteSuffixVariantsKeepOldestFirstOrder(t *testing.T) {
+	// The same minute under different timezone configs (a config change can
+	// produce this): lexical order is decided by the characters after the
+	// timestamp — the legacy name's '.' (0x2E) sorts BEFORE the suffixed
+	// variants' '_' (0x5F), and among suffixes '+' (0x2B) < 'U' (0x55) — so
+	// pruning stays deterministic even though the suffix is not
+	// chronologically meaningful (documented in ADR-0004). Same-minute
+	// collisions are refused at creation; this only matters for mixed
+	// histories.
+	f := newFakeRunner().
+		expect(cmdLs, result(0, pruneListings(
+			"host1_web_20261201-0900_UTC.tar.gz",   // sorts last of the three ('_' + 'U')
+			"host1_web_20261201-0900.tar.gz",       // legacy: '.' sorts before every '_'
+			"host1_web_20261201-0900_+0100.tar.gz", // first of the suffixes ('_' + '+')
+			"host1_web_20261207-0905_UTC.tar.gz",   // the fresh backup
+		), "")).
+		expect("rm -f ~/backups/ctmgr/'host1_web_20261201-0900.tar.gz'", result(0, "", "")).
+		expect("rm -f ~/backups/ctmgr/'host1_web_20261201-0900_+0100.tar.gz'", result(0, "", "")).
+		expect("rm -f ~/backups/ctmgr/'host1_web_20261201-0900_UTC.tar.gz'", result(0, "", ""))
+
+	warnings := pruneRemote(context.Background(), f, "host1", "web", "~/backups/ctmgr", 1)
+	if len(warnings) != 0 {
+		t.Errorf("warnings = %v, want none", warnings)
+	}
+	// Oldest-first pruning in exactly the lexical order: the legacy name,
+	// then the '+0100' variant, then the same-minute '_UTC' variant — the
+	// fresh 09:05 backup is the newest and survives.
+	wantSeq := []string{
+		cmdLs,
+		"rm -f ~/backups/ctmgr/'host1_web_20261201-0900.tar.gz'",
+		"rm -f ~/backups/ctmgr/'host1_web_20261201-0900_+0100.tar.gz'",
+		"rm -f ~/backups/ctmgr/'host1_web_20261201-0900_UTC.tar.gz'",
+	}
+	if len(f.ran) != len(wantSeq) {
+		t.Fatalf("ran %v, want %v", f.ran, wantSeq)
+	}
+	for i, c := range wantSeq {
+		if f.ran[i] != c {
+			t.Errorf("command %d = %q, want %q", i, f.ran[i], c)
+		}
+	}
+}
+
+func TestPruneRemoteHostileTZTokensNeverMatch(t *testing.T) {
+	// TZ-like tokens that the naming rule can never emit (path tricks, a
+	// metacharacter, a digit-leading or malformed token, an empty token)
+	// must never match the anchored regex — below the keep threshold,
+	// nothing is deleted at all.
+	f := newFakeRunner().expect(cmdLs, result(0, pruneListings(
+		"host1_web_20261201-0900_../x.tar.gz",  // path traversal in the token
+		"host1_web_20261201-0900_a/b.tar.gz",   // separator in the token
+		"host1_web_20261201-0900_.tar.gz",      // empty token
+		"host1_web_20261201-0900_1abc.tar.gz",  // digit-leading token
+		"host1_web_20261201-0900_-12.tar.gz",   // malformed offset
+		"host1_web_20261201-0900_UTC!x.tar.gz", // metacharacter in the token
+		"host1_web_20261201-0900_+1.tar.gz",    // short offset
+		"host1_web_20261206-0900_UTC.tar.gz",   // ours, new format
+		"host1_web_20261207-0905_UTC.tar.gz",   // ours, new format (keep 2 → no pruning)
+	), ""))
+
+	warnings := pruneRemote(context.Background(), f, "host1", "web", "~/backups/ctmgr", 2)
+	if len(warnings) != 0 {
+		t.Errorf("warnings = %v, want none", warnings)
+	}
+	if len(f.ran) != 1 || f.ran[0] != cmdLs {
+		t.Errorf("ran %v, want only the ls (hostile TZ tokens are never prune candidates)", f.ran)
+	}
+}
+
 func TestPruneRemoteDeletesOnlyMatchingOldestFirst(t *testing.T) {
 	// 6 of ours (fresh one included), keep 4 → the 2 oldest are pruned,
 	// oldest first. Everything else in the listing is noise of the kinds
@@ -23,7 +130,7 @@ func TestPruneRemoteDeletesOnlyMatchingOldestFirst(t *testing.T) {
 			"host1_web_20261203-0900.tar.gz",
 			"host1_web_20261204-0900.tar.gz",
 			"host1_web_20261205-0900.tar.gz",
-			"host1_web_20261207-0905.tar.gz", // the fresh backup
+			"host1_web_20261207-0905.tar.gz", // the fresh backup (legacy format: still matched)
 			"other_web_20261201-0900.tar.gz", // other host
 			"host1_db_20261201-0900.tar.gz",  // other stack
 			"host1_web_20261201-0900.tar.gz2",

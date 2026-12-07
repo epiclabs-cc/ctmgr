@@ -90,9 +90,16 @@ func pruneRemote(ctx context.Context, r ssh.Runner, hostname, stack, remoteDir s
 // "../../etc/passwd", a sibling stack's tarballs, or a ".tar.gz2" file can
 // never match, and pruning can never touch a name outside our own naming
 // scheme.
+//
+// The `_<TZ>` suffix is OPTIONAL (ADR-0004): legacy no-suffix names from
+// backups made before the timezone suffix existed must still match and be
+// pruned. When present, the TZ token is one of the three forms TarballName
+// emits — "UTC", an IANA-derived label ([A-Za-z] then [A-Za-z0-9-]*), or a
+// numeric offset ([+-]\d{4}) — and anything else (path tricks, metachars,
+// a digit-leading token) never matches.
 func tarballNameRe(hostname, stack string) *regexp.Regexp {
 	return regexp.MustCompile(`^` +
 		regexp.QuoteMeta(hostname) + `_` +
 		regexp.QuoteMeta(stack) + `_` +
-		`\d{8}-\d{4}\.tar\.gz$`)
+		`\d{8}-\d{4}(_(UTC|[A-Za-z][A-Za-z0-9-]*|[-+]\d{4}))?\.tar\.gz$`)
 }
