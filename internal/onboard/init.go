@@ -38,7 +38,7 @@ import (
 // Prompted input is trimmed; flag-provided values are only trimmed for
 // user/key/known_hosts/stacks_dir. Address is never trimmed — any whitespace
 // in it is rejected, exactly like config.Load does.
-func InitConfig(path string, cfg config.Config, prompt func(label, def string) (string, error)) (string, error) {
+func InitConfig(path string, cfg config.Config, prompt func(label, def string) (string, error)) (written string, err error) {
 	resolved, err := config.ExpandPath(path)
 	if err != nil {
 		return "", fmt.Errorf("--config path: %w", err)
@@ -101,7 +101,24 @@ func InitConfig(path string, cfg config.Config, prompt func(label, def string) (
 	if err := os.MkdirAll(filepath.Dir(resolved), 0o700); err != nil {
 		return "", fmt.Errorf("create config directory: %w", err)
 	}
-	if err := os.WriteFile(resolved, data, 0o600); err != nil {
+	// O_EXCL makes the no-overwrite promise atomic: the Stat pre-check above
+	// is advisory (a concurrent writer could slip in between the check and
+	// the open), while O_EXCL fails at the kernel if the file exists.
+	f, err := os.OpenFile(resolved, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return "", fmt.Errorf("%s already exists; remove it or point --config elsewhere; init never overwrites", resolved)
+		}
+		return "", fmt.Errorf("create %s: %w", resolved, err)
+	}
+	defer func() {
+		// Surface a close failure (e.g. full disk flushing the last bytes)
+		// but never mask a more meaningful earlier error.
+		if cerr := f.Close(); cerr != nil && err == nil {
+			err = fmt.Errorf("close %s: %w", resolved, cerr)
+		}
+	}()
+	if _, err := f.Write(data); err != nil {
 		return "", fmt.Errorf("write %s: %w", resolved, err)
 	}
 	return resolved, nil

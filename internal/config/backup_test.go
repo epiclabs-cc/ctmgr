@@ -412,10 +412,30 @@ func TestValidateRemoteDir(t *testing.T) {
 		"quote'inside": "metacharacter",
 		"a\\b":         "metacharacter",
 		"*":            "metacharacter",
+		"~/../y":       ".. escapes the home directory",
+		"a/./b":        ". segment",
+		"..":           "whole path is ..",
+		"./x":          ". segment",
 	}
 	for dir, why := range invalid {
 		if err := ValidateRemoteDir(dir); err == nil {
 			t.Errorf("ValidateRemoteDir(%q) = nil error, want a rejection (%s)", dir, why)
+		}
+	}
+	// Dot-segment rejections must name the rule.
+	for _, dir := range []string{"~/../y", "a/./b", "..", "./x"} {
+		err := ValidateRemoteDir(dir)
+		if err == nil {
+			t.Fatalf("ValidateRemoteDir(%q) succeeded, want a dot-segment rejection", dir)
+		}
+		if !strings.Contains(err.Error(), "path segments '.' and '..' are not allowed") {
+			t.Errorf("ValidateRemoteDir(%q) error %q does not name the dot-segment rule", dir, err)
+		}
+	}
+	// Legit multi-segment paths (with and without a leading ~) stay valid.
+	for _, dir := range []string{"containers", "~/backups/ctmgr", "a/b"} {
+		if err := ValidateRemoteDir(dir); err != nil {
+			t.Errorf("ValidateRemoteDir(%q) = %v, want nil", dir, err)
 		}
 	}
 	// A leading-dash rejection must explain the shell-option danger.

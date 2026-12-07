@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/epiclabs-cc/ctmgr/internal/config"
+	"github.com/epiclabs-cc/ctmgr/internal/ssh"
 )
 
 // GenerateKey generates a dedicated ed25519 keypair by shelling out to the
@@ -43,7 +44,7 @@ func GenerateKey(keyPath, user, address string, runKeygen func(args []string) er
 	if runKeygen == nil {
 		runKeygen = runLocalKeygen
 	}
-	args := []string{"-t", "ed25519", "-f", resolved, "-N", "", "-C", keyComment(user, address)}
+	args := []string{"-t", "ed25519", "-f", resolved, "-N", "", "-C", keyComment(user, address), "-q"}
 	if err := runKeygen(args); err != nil {
 		if errors.Is(err, exec.ErrNotFound) {
 			return "", errors.New("ssh-keygen not found; install the OpenSSH client tools (e.g. apt install openssh-client) and re-run ctmgr ssh-keygen")
@@ -53,7 +54,12 @@ func GenerateKey(keyPath, user, address string, runKeygen func(args []string) er
 
 	_, port := splitHostPort(address)
 	target := sshCopyIDTarget(user, address)
-	install := fmt.Sprintf("ssh-copy-id -i %s.pub %s", resolved, target)
+	// Printed paths are single-quoted (internal/ssh.QuotePOSIX) so a key
+	// directory containing spaces or shell metacharacters stays copy-paste
+	// safe: the printed command must do exactly what the user pastes (CWE-78
+	// hygiene applied to our own output, same helper the remote side uses).
+	pubQuoted := ssh.QuotePOSIX(resolved + ".pub")
+	install := fmt.Sprintf("ssh-copy-id -i %s %s", pubQuoted, target)
 	// config.KeyscanHint is the canonical port-aware ssh-keyscan formatter
 	// (internal/ssh uses the same one): a single implementation of this
 	// security-adjacent hint cannot drift between packages. An empty address
@@ -66,13 +72,13 @@ func GenerateKey(keyPath, user, address string, runKeygen func(args []string) er
 	keyscan := config.KeyscanHint(keyscanAddress, "~/.ssh/known_hosts")
 	if port != 22 {
 		// ssh-copy-id and ssh-keyscan take -p, not host:port.
-		install = fmt.Sprintf("ssh-copy-id -i %s.pub -p %d %s", resolved, port, target)
+		install = fmt.Sprintf("ssh-copy-id -i %s -p %d %s", pubQuoted, port, target)
 	}
 
 	var b strings.Builder
 	fmt.Fprintf(&b, "generated ed25519 keypair:\n")
-	fmt.Fprintf(&b, "  private key: %s\n", resolved)
-	fmt.Fprintf(&b, "  public key:  %s.pub\n", resolved)
+	fmt.Fprintf(&b, "  private key: %s\n", ssh.QuotePOSIX(resolved))
+	fmt.Fprintf(&b, "  public key:  %s\n", pubQuoted)
 	fmt.Fprintf(&b, "\nnext steps:\n")
 	fmt.Fprintf(&b, "  1. install the public key on the remote host:\n       %s\n", install)
 	if address == "" {
@@ -120,10 +126,14 @@ func sshCopyIDTarget(user, address string) string {
 }
 
 // runLocalKeygen shells out to the local ssh-keygen binary. Its output goes
-// to stderr so ctmgr's stdout stays parseable; the binary prompts for
-// nothing because -N "" fixes an empty passphrase.
+// to stderr so ctmgr's stdout stays parseable, and -q (kept in the args
+// contract) silences the ASCII-key banner. Stdin is left detached so any
+// ssh-keygen prompt reads EOF and aborts instead of hanging ctmgr: -N ""
+// fixes an empty passphrase and the pre-check in GenerateKey already refuses
+// existing keys, so a prompt should never be reachable.
 func runLocalKeygen(args []string) error {
 	cmd := exec.Command("ssh-keygen", args...)
+	cmd.Stdin = nil // prompts read EOF → abort, never hang waiting on the user
 	cmd.Stdout = os.Stderr
 	cmd.Stderr = os.Stderr
 	return cmd.Run()

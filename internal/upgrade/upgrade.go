@@ -156,8 +156,13 @@ func Upgrade(ctx context.Context, r ssh.Runner, cfg config.Config, stack, newTag
 	}
 
 	// Rollback sidecar: full .env copy at a fixed name, 0600. Failure aborts
-	// loudly BEFORE the .env is touched — no snapshot, no edit.
-	snapCmd := fmt.Sprintf("cp %s %s && chmod 600 %s",
+	// loudly BEFORE the .env is touched — no snapshot, no edit. The umask
+	// guards the create window: cp on a NEW destination applies the source
+	// mode & ~umask, so without it a 0644 .env would briefly exist as a
+	// world-readable 0644 sidecar (it holds the same secrets). The chmod
+	// stays for the other branch: cp preserves an EXISTING destination's
+	// mode, and a leftover sidecar from a previous run could be wider.
+	snapCmd := fmt.Sprintf("(umask 077; cp %s %s) && chmod 600 %s",
 		ssh.QuotePOSIX(envPath), ssh.QuotePOSIX(sidecar), ssh.QuotePOSIX(sidecar))
 	res, err := r.Run(ctx, snapCmd)
 	if err != nil || res.Truncated || res.ExitCode != 0 {

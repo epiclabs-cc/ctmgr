@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/epiclabs-cc/ctmgr/internal/ssh"
 )
 
 // initFlags is a complete non-interactive flag set for runInit.
@@ -160,7 +162,7 @@ func TestRunSSHKeygenEndToEnd(t *testing.T) {
 		if _, err := os.Stat(key); err != nil {
 			t.Fatalf("key not generated: %v", err)
 		}
-		if !strings.Contains(out.String(), "ssh-copy-id -i "+key+".pub <user>@<host>") {
+		if !strings.Contains(out.String(), "ssh-copy-id -i "+ssh.QuotePOSIX(key+".pub")+" <user>@<host>") {
 			t.Errorf("output %q lacks the placeholder ssh-copy-id command", out.String())
 		}
 	})
@@ -182,7 +184,7 @@ func TestRunSSHKeygenEndToEnd(t *testing.T) {
 		if _, err := os.Stat(key); err != nil {
 			t.Fatalf("key not generated: %v", err)
 		}
-		if !strings.Contains(out.String(), "ssh-copy-id -i "+key+".pub -p 2222 ctmgr@host.example.com") {
+		if !strings.Contains(out.String(), "ssh-copy-id -i "+ssh.QuotePOSIX(key+".pub")+" -p 2222 ctmgr@host.example.com") {
 			t.Errorf("output %q lacks the config-sourced, port-aware ssh-copy-id command", out.String())
 		}
 	})

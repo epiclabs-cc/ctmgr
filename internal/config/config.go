@@ -358,6 +358,8 @@ const stacksDirPolicy = "stacks_dir may contain only letters, digits, dot, under
 // ([A-Za-z0-9._/-]+, no leading "-") so it can never smuggle shell syntax
 // into the remote [ -d ... ] probe (CWE-78). ssh.QuotePOSIX is the second
 // layer; this allowlist is the first — hostile values never get that far.
+// "." and ".." segments are rejected on top: they pass the charset but
+// resolve outside the intended directory tree.
 func validateStacksDir(dir string) error {
 	if strings.TrimSpace(dir) == "" {
 		return fmt.Errorf("stacks_dir is empty; set the directory that holds the compose stacks (e.g. %q); %s", DefaultStacksDir, stacksDirPolicy)
@@ -374,7 +376,24 @@ func validateStacksDir(dir string) error {
 			return fmt.Errorf("stacks_dir %q contains %q; %s", dir, string(r), stacksDirPolicy)
 		}
 	}
+	if rejectDotSegments(dir) {
+		return fmt.Errorf("stacks_dir %q: path segments '.' and '..' are not allowed; %s", dir, stacksDirPolicy)
+	}
 	return nil
+}
+
+// rejectDotSegments reports whether any "/"-separated non-empty segment of
+// path is "." or "..". Those segments pass the charset allowlists (dots and
+// slashes are legal characters) but resolve outside the intended tree —
+// "containers/../x" escapes stacks_dir, "~/../y" escapes the home directory
+// — so both remote-path validators call this after the charset gate.
+func rejectDotSegments(path string) bool {
+	for _, seg := range strings.Split(path, "/") {
+		if seg == "." || seg == ".." {
+			return true
+		}
+	}
+	return false
 }
 
 // remoteDirPolicy is the actionable fix text appended to every
@@ -389,6 +408,9 @@ const remoteDirPolicy = "backup.remote_dir may contain only letters, digits, dot
 // charset — an optional leading ~ (alone or followed by /), then
 // [A-Za-z0-9._/-]+, never starting with "-" — so it can be embedded unquoted
 // into remote commands with tilde expansion intact (see remoteDirPolicy).
+// "." and ".." segments are rejected on top: they pass the charset but
+// resolve outside the intended directory tree (e.g. "~/../y" escapes the
+// home directory).
 // Exported because internal/backup re-checks it before every embed: config
 // validation is trusted, but the backup package must not rely on its caller
 // having loaded the config through config.Load (defense in depth).
@@ -412,6 +434,9 @@ func ValidateRemoteDir(dir string) error {
 		default:
 			return fmt.Errorf("remote_dir %q contains %q; %s", dir, string(r), remoteDirPolicy)
 		}
+	}
+	if rejectDotSegments(rest) {
+		return fmt.Errorf("remote_dir %q: path segments '.' and '..' are not allowed; %s", dir, remoteDirPolicy)
 	}
 	return nil
 }

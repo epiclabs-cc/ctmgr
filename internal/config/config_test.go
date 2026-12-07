@@ -350,10 +350,14 @@ func TestValidateStacksDir(t *testing.T) {
 		"`backticks`",
 		"$HOME",
 		"a;b",
-		"my dir",    // space is not allowlisted
-		"dir\nline", // newline
-		"   ",       // empty after trimming
-		"\t",
+		"my dir",          // space is not allowlisted
+		"dir\nline",       // newline
+		"   ",             // empty after trimming
+		"\t",              // empty after trimming
+		"containers/../x", // .. escapes the stacks dir
+		"a/./b",           // . segment: misconfiguration, not injection
+		"..",              // whole path is ..
+		"./x",             // . segment
 	}
 	for _, dir := range invalid {
 		err := validateStacksDir(dir)
@@ -363,6 +367,22 @@ func TestValidateStacksDir(t *testing.T) {
 		}
 		if !strings.Contains(err.Error(), "stacks_dir may contain only letters, digits, dot, underscore, slash") {
 			t.Errorf("error %q lacks the allowlist policy", err)
+		}
+	}
+	for _, dir := range []string{"containers/../x", "a/./b", "..", "./x"} {
+		err := validateStacksDir(dir)
+		if err == nil {
+			t.Fatalf("validateStacksDir(%q) succeeded, want a dot-segment rejection", dir)
+		}
+		if !strings.Contains(err.Error(), "path segments '.' and '..' are not allowed") {
+			t.Errorf("validateStacksDir(%q) error %q does not name the dot-segment rule", dir, err)
+		}
+	}
+	// Dot-free multi-segment paths stay valid (../-style escapes are the
+	// only thing the segment check adds).
+	for _, dir := range []string{"containers", "a/b", "containers/x/y"} {
+		if err := validateStacksDir(dir); err != nil {
+			t.Errorf("validateStacksDir(%q) = %v, want nil", dir, err)
 		}
 	}
 }

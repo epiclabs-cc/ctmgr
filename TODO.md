@@ -45,3 +45,8 @@
 - [ ] Error-handling & SSH security review (code-reviewer pass)
 - [ ] GoReleaser + tagged v0.1.0 release, README/docs polish
 - [ ] `ctmgr self-update` — check for (and optionally install) newer published releases from GitHub epiclabs-cc/ctmgr; requires the GoReleaser release item above; named `self-update` because `ctmgr upgrade <stack> <tag>` is the M4 stack-upgrade command; check-only vs. install-in-place is a design decision to make when implemented (possibly ADR-worthy)
+
+## Deferred to v0.2.0 (from the M5.2 review)
+- [ ] backup: same-minute collision probe is TOCTOU-racy (two concurrent ctmgr runs can overwrite) — atomic create if concurrency ever becomes real (review L4)
+- [ ] stop-start verification: parse compose ps State field and require ≥1 running (current check is object-count only) (review L5)
+- [ ] onboard/init: reprompt maps validation errors to fields by substring match — typed errors instead (review L7)

@@ -148,10 +148,19 @@ func isTagChar(c rune) bool {
 // embedded through ssh.QuotePOSIX so anything that slips through arrives at
 // the remote shell inert.
 //
-// Presence check: grep -q '^<var>=' — exit 0 means the variable is present
-// and the file is rewritten in place:
+// Presence check: grep -qE '^[[:space:]]*(export[[:space:]]+)?<var>[[:space:]]*='
+// — exit 0 means the variable is present (in ANY form the reader accepts:
+// bare or `export `-prefixed, with optional spaces around `=`) and the file
+// is rewritten in place:
 //
-//	sed -i 's|^<var>=.*|<var>=<tag>|' <envpath>
+//	sed -i -E 's|^[[:space:]]*(export[[:space:]]+)?<var>[[:space:]]*=.*|<var>=<tag>|' <envpath>
+//
+// (the -E and the pattern MUST stay separate from -i: GNU sed binds a
+// short-flag argument to -i, so `sed -iE` silently turns "E" into a backup
+// suffix and leaves the file untouched). The rewrite normalizes the matched
+// line to canonical <var>=<tag>: the `export ` prefix and any spaces around
+// `=` are dropped on write, because compose .env files want canonical
+// KEY=VALUE lines anyway.
 //
 // exit 1 means it is absent and a line is appended:
 //
@@ -160,8 +169,10 @@ func isTagChar(c rune) bool {
 // Any other exit code (2 is grep's "error", e.g. unreadable file) is a real
 // error surfacing with the remote's stderr tail.
 //
-// Replace semantics: the sed replaces EVERY line starting with <var>=, so a
-// .env with duplicate IMG_TAG lines ends up with all of them set to <tag>.
+// Replace semantics: the sed replaces EVERY line the reader would accept as
+// a <var> assignment (bare or export-prefixed, spaces around `=` included),
+// so a .env with duplicate IMG_TAG lines ends up with all of them set to
+// <tag>.
 // That is deliberate: the reader (ReadConfiguredTag) is last-wins, so the
 // writer setting all lines keeps the two views consistent. A future
 // multi-var editor (VAR=TAG upgrade, recorded follow-up) must keep the same
@@ -179,13 +190,26 @@ func SetConfiguredTag(ctx context.Context, r ssh.Runner, stackDir, varName, tag 
 	}
 
 	envPath := ssh.QuotePOSIX(stackDir + "/.env")
-	grepRes, err := r.Run(ctx, "grep -q "+ssh.QuotePOSIX("^"+varName+"=")+" "+envPath)
+	// The pattern mirrors the reader (parseEnvIMGTag): the variable may be
+	// written bare or export-prefixed, with optional spaces around `=`. Any
+	// line matching this ERE would be seen by the reader, so it must be
+	// rewritten, not appended after. varName is [A-Za-z0-9_]+ (validated
+	// above), so it is safe inside the ERE.
+	grepPat := fmt.Sprintf("^[[:space:]]*(export[[:space:]]+)?%s[[:space:]]*=", varName)
+	grepRes, err := r.Run(ctx, "grep -qE "+ssh.QuotePOSIX(grepPat)+" "+envPath)
 	if err != nil {
 		return fmt.Errorf("check for %s in %s/.env: %w", varName, stackDir, err)
 	}
 	switch grepRes.ExitCode {
 	case 0:
-		sed := "sed -i " + ssh.QuotePOSIX(fmt.Sprintf("s|^%s=.*|%s=%s|", varName, varName, tag)) + " " + envPath
+		// Rewrite, normalizing to canonical <var>=<tag>: the reader-accepted
+		// `export ` prefix and spaces around `=` are dropped on write
+		// (compose .env files want canonical KEY=VALUE lines). `-i` and `-E`
+		// must be separate flags: GNU sed binds an attached short-flag
+		// argument to -i, so `sed -iE` would treat "E" as a backup suffix and
+		// silently leave the file untouched.
+		sedScript := fmt.Sprintf("s|^[[:space:]]*(export[[:space:]]+)?%s[[:space:]]*=.*|%s=%s|", varName, varName, tag)
+		sed := "sed -i -E " + ssh.QuotePOSIX(sedScript) + " " + envPath
 		res, err := r.Run(ctx, sed)
 		if err != nil {
 			return fmt.Errorf("rewrite %s in %s/.env: %w", varName, stackDir, err)

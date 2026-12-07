@@ -2,6 +2,9 @@ package core
 
 import (
 	"context"
+	"fmt"
+	"os"
+	"os/exec"
 	"strconv"
 	"strings"
 	"testing"
@@ -15,9 +18,13 @@ import (
 // remote host.
 
 const (
-	setEnvPath   = "'containers/web/.env'"
-	setGrepCmd   = "grep -q '^IMG_TAG=' 'containers/web/.env'"
-	setSedCmd    = "sed -i 's|^IMG_TAG=.*|IMG_TAG=1.3.0|' 'containers/web/.env'"
+	// The grep/sed patterns must match every form the reader
+	// (parseEnvIMGTag) accepts: bare or `export `-prefixed, with optional
+	// spaces around `=`. -i and -E are separate sed flags (GNU sed binds an
+	// attached argument to -i, so `sed -iE` silently no-ops with a stray
+	// "<file>E" backup).
+	setGrepCmd   = "grep -qE '^[[:space:]]*(export[[:space:]]+)?IMG_TAG[[:space:]]*=' 'containers/web/.env'"
+	setSedCmd    = "sed -i -E 's|^[[:space:]]*(export[[:space:]]+)?IMG_TAG[[:space:]]*=.*|IMG_TAG=1.3.0|' 'containers/web/.env'"
 	setPrintfCmd = `printf '%s\n' 'IMG_TAG=1.3.0' >> 'containers/web/.env'`
 )
 
@@ -74,12 +81,14 @@ func TestSetConfiguredTagReplacesExistingLine(t *testing.T) {
 	if len(f.ran) != len(want) || f.ran[0] != want[0] || f.ran[1] != want[1] {
 		t.Errorf("ran = %v, want %v", f.ran, want)
 	}
-	// The sed's `.*` operand rewrites EVERY ^IMG_TAG= line: a .env with
-	// duplicate IMG_TAG lines (1.0.0, 1.2.3) ends up with both lines at
-	// 1.3.0 — the reader is last-wins, the writer sets all lines, so the
-	// two views stay consistent. Asserted here by construction: the command
-	// is exactly the all-lines form above (see SetConfiguredTag's doc).
-	if setSedCmd != "sed -i 's|^IMG_TAG=.*|IMG_TAG=1.3.0|' 'containers/web/.env'" {
+	// The sed's `.*` operand rewrites EVERY reader-accepted IMG_TAG line
+	// (bare, export-prefixed, spaces around `=`): a .env with duplicate
+	// IMG_TAG lines (1.0.0, 1.2.3) ends up with all of them at 1.3.0 — the
+	// reader is last-wins, the writer sets all lines, so the two views stay
+	// consistent. Asserted here by construction: the command is exactly the
+	// all-lines form above (see SetConfiguredTag's doc), and functionally by
+	// TestSetConfiguredTagNoDuplicateAppendOnExportForm below.
+	if setSedCmd != "sed -i -E 's|^[[:space:]]*(export[[:space:]]+)?IMG_TAG[[:space:]]*=.*|IMG_TAG=1.3.0|' 'containers/web/.env'" {
 		t.Fatalf("sed contract drifted: %s", setSedCmd)
 	}
 }
@@ -177,9 +186,79 @@ func TestSetConfiguredTagQuotesOddStackDir(t *testing.T) {
 	// upstream), the path is quoted; a hostile value arrives inert.
 	q := ssh.QuotePOSIX
 	f := newFakeRunner().
-		expect("grep -q '^IMG_TAG=' "+q("containers/we'b/.env"), result(0, "", "")).
-		expect("sed -i 's|^IMG_TAG=.*|IMG_TAG=1.3.0|' "+q("containers/we'b/.env"), result(0, "", ""))
+		expect("grep -qE '^[[:space:]]*(export[[:space:]]+)?IMG_TAG[[:space:]]*=' "+q("containers/we'b/.env"), result(0, "", "")).
+		expect("sed -i -E 's|^[[:space:]]*(export[[:space:]]+)?IMG_TAG[[:space:]]*=.*|IMG_TAG=1.3.0|' "+q("containers/we'b/.env"), result(0, "", ""))
 	if err := SetConfiguredTag(context.Background(), f, "containers/we'b", "IMG_TAG", "1.3.0"); err != nil {
 		t.Fatalf("SetConfiguredTag = %v, want nil", err)
+	}
+}
+
+// TestSetConfiguredTagNoDuplicateAppendOnExportForm runs the EXACT grep and
+// sed contract strings through a real shell against real .env files. Before
+// the patterns were broadened, a .env holding `export IMG_TAG=old` failed
+// the `grep -q '^IMG_TAG='` presence check (exit 1), took the append path,
+// and left a duplicate `IMG_TAG=new` line after the stale export line. The
+// test proves the rewrite path fires (grep exit 0) and the file ends up
+// with a single canonical line, and that a stray "<file>E" backup (the
+// `sed -iE` failure mode this contract guards against) never appears.
+func TestSetConfiguredTagNoDuplicateAppendOnExportForm(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh available")
+	}
+	t.Chdir(t.TempDir())
+	if err := os.MkdirAll("containers/web", 0o700); err != nil {
+		t.Fatal(err)
+	}
+	runSh := func(cmd string) error {
+		out, err := exec.Command("sh", "-c", cmd).CombinedOutput()
+		if err != nil {
+			return fmt.Errorf("%s: %w (output: %s)", cmd, err, out)
+		}
+		return nil
+	}
+	cases := []struct {
+		name, before, want string
+	}{
+		{
+			"export form is rewritten, not appended",
+			"export IMG_TAG=old\nOTHER=keep\n",
+			"IMG_TAG=1.3.0\nOTHER=keep\n",
+		},
+		{
+			"space before = is matched",
+			"IMG_TAG =old\nOTHER=keep\n",
+			"IMG_TAG=1.3.0\nOTHER=keep\n",
+		},
+		{
+			"canonical form still rewrites in place",
+			"IMG_TAG=old\nOTHER=keep\n",
+			"IMG_TAG=1.3.0\nOTHER=keep\n",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			envFile := "containers/web/.env"
+			if err := os.WriteFile(envFile, []byte(tc.before), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			// The exact grep contract must take the PRESENT path (exit 0):
+			// a duplicate-append regression shows up right here.
+			if err := runSh(setGrepCmd); err != nil {
+				t.Fatalf("grep contract did not recognize %q as present: %v", tc.before, err)
+			}
+			if err := runSh(setSedCmd); err != nil {
+				t.Fatalf("sed contract failed: %v", err)
+			}
+			got, err := os.ReadFile(envFile)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(got) != tc.want {
+				t.Errorf(".env after the exact sed contract = %q, want %q (no duplicate append)", got, tc.want)
+			}
+			if _, err := os.Stat(envFile + "E"); err == nil {
+				t.Error("stray '<file>E' backup found: the sed lost the -i/-E separation")
+			}
+		})
 	}
 }

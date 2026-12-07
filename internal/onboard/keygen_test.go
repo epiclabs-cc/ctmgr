@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/epiclabs-cc/ctmgr/internal/ssh"
 )
 
 // recordKeygen captures the args of a runKeygen call and optionally fails
@@ -57,7 +59,7 @@ func TestGenerateKeyArgs(t *testing.T) {
 	if len(*calls) != 1 {
 		t.Fatalf("runKeygen called %d times, want once", len(*calls))
 	}
-	want := []string{"-t", "ed25519", "-f", path, "-N", "", "-C", "ctmgr ctmgr@host.example.com:2222"}
+	want := []string{"-t", "ed25519", "-f", path, "-N", "", "-C", "ctmgr ctmgr@host.example.com:2222", "-q"}
 	if got := (*calls)[0]; strings.Join(got, " ") != strings.Join(want, " ") {
 		t.Errorf("args = %v, want %v", got, want)
 	}
@@ -72,7 +74,7 @@ func TestGenerateKeyMessage(t *testing.T) {
 		if err != nil {
 			t.Fatalf("GenerateKey: %v", err)
 		}
-		if !strings.Contains(msg, "ssh-copy-id -i "+filepath.Join(dir, "k1")+".pub -p 2222 ctmgr@host.example.com") {
+		if !strings.Contains(msg, "ssh-copy-id -i "+ssh.QuotePOSIX(filepath.Join(dir, "k1")+".pub")+" -p 2222 ctmgr@host.example.com") {
 			t.Errorf("message %q lacks the port-aware ssh-copy-id command", msg)
 		}
 		if !strings.Contains(msg, "ssh-keyscan -p 2222 host.example.com >> ~/.ssh/known_hosts") {
@@ -88,7 +90,7 @@ func TestGenerateKeyMessage(t *testing.T) {
 		if err != nil {
 			t.Fatalf("GenerateKey: %v", err)
 		}
-		if !strings.Contains(msg, "ssh-copy-id -i "+filepath.Join(dir, "k2")+".pub ctmgr@host.example.com") {
+		if !strings.Contains(msg, "ssh-copy-id -i "+ssh.QuotePOSIX(filepath.Join(dir, "k2")+".pub")+" ctmgr@host.example.com") {
 			t.Errorf("message %q lacks the plain ssh-copy-id command", msg)
 		}
 		if strings.Contains(msg, "-p ") {
@@ -110,11 +112,11 @@ func TestGenerateKeyEmptyUserAddress(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GenerateKey: %v", err)
 	}
-	want := []string{"-t", "ed25519", "-f", filepath.Join(dir, "k"), "-N", "", "-C", "ctmgr"}
+	want := []string{"-t", "ed25519", "-f", filepath.Join(dir, "k"), "-N", "", "-C", "ctmgr", "-q"}
 	if got := (*calls)[0]; strings.Join(got, " ") != strings.Join(want, " ") {
 		t.Errorf("args = %v, want %v", got, want)
 	}
-	if !strings.Contains(msg, "ssh-copy-id -i "+filepath.Join(dir, "k")+".pub <user>@<host>") {
+	if !strings.Contains(msg, "ssh-copy-id -i "+ssh.QuotePOSIX(filepath.Join(dir, "k")+".pub")+" <user>@<host>") {
 		t.Errorf("message %q lacks the placeholder ssh-copy-id command", msg)
 	}
 	if !strings.Contains(msg, "ssh-keyscan <host> >> ~/.ssh/known_hosts") {
@@ -137,15 +139,44 @@ func TestGenerateKeyAddressOnly(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GenerateKey: %v", err)
 	}
-	want := []string{"-t", "ed25519", "-f", filepath.Join(dir, "k"), "-N", "", "-C", "ctmgr host.example.com"}
+	want := []string{"-t", "ed25519", "-f", filepath.Join(dir, "k"), "-N", "", "-C", "ctmgr host.example.com", "-q"}
 	if got := (*calls)[0]; strings.Join(got, " ") != strings.Join(want, " ") {
 		t.Errorf("args = %v, want %v", got, want)
 	}
-	if !strings.Contains(msg, "ssh-copy-id -i "+filepath.Join(dir, "k")+".pub host.example.com") {
+	if !strings.Contains(msg, "ssh-copy-id -i "+ssh.QuotePOSIX(filepath.Join(dir, "k")+".pub")+" host.example.com") {
 		t.Errorf("message %q lacks the user-less ssh-copy-id command", msg)
 	}
 	if strings.Contains(msg, "placeholder") {
 		t.Errorf("message %q should not carry the placeholders note when the address is known", msg)
+	}
+}
+
+func TestGenerateKeySpacedPathIsQuoted(t *testing.T) {
+	// A key path containing a space must reach the printed commands quoted:
+	// an unquoted interpolation would paste as two shell words (the command
+	// silently targets the wrong path) and is command-injection adjacent.
+	dir := t.TempDir()
+	path := filepath.Join(dir, "my keys", "id_ed25519")
+	run, _ := recordKeygen(nil)
+	msg, err := GenerateKey(path, "ctmgr", "host.example.com", run)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	pubQuoted := ssh.QuotePOSIX(path + ".pub")
+	if !strings.Contains(msg, "ssh-copy-id -i "+pubQuoted+" ctmgr@host.example.com") {
+		t.Errorf("message %q lacks the single-quoted ssh-copy-id command", msg)
+	}
+	// The unquoted interpolation form must appear nowhere: right after the
+	// -i flag (which is where it used to be printed) it would split into
+	// words in any shell.
+	if strings.Contains(msg, "-i "+path+".pub") {
+		t.Errorf("message %q contains an unquoted -i <path>.pub interpolation", msg)
+	}
+	if !strings.Contains(msg, "public key:  "+pubQuoted) {
+		t.Errorf("message %q does not quote the public-key display path", msg)
+	}
+	if !strings.Contains(msg, "private key: "+ssh.QuotePOSIX(path)) {
+		t.Errorf("message %q does not quote the private-key display path", msg)
 	}
 }
 

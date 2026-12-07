@@ -108,13 +108,16 @@ func itoa(i int) string {
 // stacks_dir "containers". These strings are the test oracle: the flow must
 // issue them (and only them), in this shape, with every path quoted.
 const (
-	probeCmd   = "if [ -f 'containers/web/compose.yml' ]; then echo compose.yml; elif [ -f 'containers/web/docker-compose.yml' ]; then echo docker-compose.yml; fi"
-	lsCmd      = "ls -1 'containers'"
-	catCmd     = "cat 'containers/web/.env'"
-	grepCmd    = "grep -q '^IMG_TAG=' 'containers/web/.env'"
-	sedCmd     = "sed -i 's|^IMG_TAG=.*|IMG_TAG=1.3.0|' 'containers/web/.env'"
-	printfCmd  = `printf '%s\n' 'IMG_TAG=1.3.0' >> 'containers/web/.env'`
-	snapCmd    = "cp 'containers/web/.env' 'containers/web/.ctmgr-rollback.env' && chmod 600 'containers/web/.ctmgr-rollback.env'"
+	probeCmd  = "if [ -f 'containers/web/compose.yml' ]; then echo compose.yml; elif [ -f 'containers/web/docker-compose.yml' ]; then echo docker-compose.yml; fi"
+	lsCmd     = "ls -1 'containers'"
+	catCmd    = "cat 'containers/web/.env'"
+	grepCmd   = "grep -qE '^[[:space:]]*(export[[:space:]]+)?IMG_TAG[[:space:]]*=' 'containers/web/.env'"
+	sedCmd    = "sed -i -E 's|^[[:space:]]*(export[[:space:]]+)?IMG_TAG[[:space:]]*=.*|IMG_TAG=1.3.0|' 'containers/web/.env'"
+	printfCmd = `printf '%s\n' 'IMG_TAG=1.3.0' >> 'containers/web/.env'`
+	// (umask 077; cp ...) closes the 0644 create window; the chmod stays
+	// because cp preserves an EXISTING destination's mode (a leftover
+	// sidecar from a previous run could be wider than 0600).
+	snapCmd    = "(umask 077; cp 'containers/web/.env' 'containers/web/.ctmgr-rollback.env') && chmod 600 'containers/web/.ctmgr-rollback.env'"
 	restoreCmd = "cp 'containers/web/.ctmgr-rollback.env' 'containers/web/.env'"
 	rmCmd      = "rm -f 'containers/web/.ctmgr-rollback.env'"
 	imagesCmd  = "cd 'containers/web' && docker compose -f 'compose.yml' config --images"

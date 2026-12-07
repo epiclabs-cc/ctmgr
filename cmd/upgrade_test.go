@@ -81,13 +81,13 @@ var (
 	cmdLS      = "ls -1 " + ssh.QuotePOSIX("containers")
 	cmdPS      = core.ComposeCommand(webDir, "compose.yml", "ps --format json")
 	cmdImages  = core.ComposeCommand(webDir, "compose.yml", "config --images")
-	cmdSnap    = fmt.Sprintf("cp %s %s && chmod 600 %s", ssh.QuotePOSIX(webEnv), ssh.QuotePOSIX(webSidecar), ssh.QuotePOSIX(webSidecar))
+	cmdSnap    = fmt.Sprintf("(umask 077; cp %s %s) && chmod 600 %s", ssh.QuotePOSIX(webEnv), ssh.QuotePOSIX(webSidecar), ssh.QuotePOSIX(webSidecar))
 	cmdRestore = "cp " + ssh.QuotePOSIX(webSidecar) + " " + ssh.QuotePOSIX(webEnv)
 	cmdRM      = "rm -f " + ssh.QuotePOSIX(webSidecar)
-	cmdGrep    = "grep -q " + ssh.QuotePOSIX("^IMG_TAG=") + " " + ssh.QuotePOSIX(webEnv)
+	cmdGrep    = "grep -qE " + ssh.QuotePOSIX("^[[:space:]]*(export[[:space:]]+)?IMG_TAG[[:space:]]*=") + " " + ssh.QuotePOSIX(webEnv)
 	cmdPull    = core.ComposeCommand(webDir, "compose.yml", "pull")
 	cmdUp      = core.ComposeCommand(webDir, "compose.yml", "up -d")
-	cmdSed130  = "sed -i " + ssh.QuotePOSIX("s|^IMG_TAG=.*|IMG_TAG=1.3.0|") + " " + ssh.QuotePOSIX(webEnv)
+	cmdSed130  = "sed -i -E " + ssh.QuotePOSIX("s|^[[:space:]]*(export[[:space:]]+)?IMG_TAG[[:space:]]*=.*|IMG_TAG=1.3.0|") + " " + ssh.QuotePOSIX(webEnv)
 	oldImgs    = "nginx:1.2.3\npostgres:16\n"
 	newImgs    = "nginx:1.3.0\npostgres:16\n"
 	oldRunning = `[{"Service":"web","Name":"web-1","Image":"nginx:1.2.3"},{"Service":"db","Name":"db-1","Image":"postgres:16"}]`
