@@ -147,9 +147,35 @@ func Connect(ctx context.Context, hc config.HostConfig) (*Client, error) {
 // hung command invoked with a bare Background context cannot block forever;
 // callers running long remote operations must set their own ctx deadline,
 // which takes precedence. Each captured stream is capped at 8 MiB (see
-// Result.Truncated); file transfers must use a dedicated streaming path
-// (Runner's doc comment, ADR-0004/M3), never Run.
+// Result.Truncated); file transfers must use Stream (Runner's doc comment,
+// ADR-0004), never Run.
 func (c *Client) Run(ctx context.Context, cmd string) (Result, error) {
+	var stdout, stderr cappedBuffer
+	return c.exec(ctx, cmd, &stdout, &stderr)
+}
+
+// Stream runs cmd remotely with stdout written incrementally to w: stdout is
+// never buffered in memory (it may be arbitrarily large — a backup tarball,
+// ADR-0004), while stderr is captured into the usual capped buffer and
+// Result.Truncated reports stderr clipping. The semantics otherwise mirror
+// Run: a non-zero exit code is a Result, transport failures carry the
+// command and stderr, and cancellation closes the session and returns the
+// wrapped ctx error — unless the command already finished, whose result then
+// wins. The returned Result's Stdout is always empty: the bytes went to w.
+func (c *Client) Stream(ctx context.Context, cmd string, stdout io.Writer) (Result, error) {
+	if stdout == nil {
+		return Result{}, fmt.Errorf("ssh: stream %q: nil stdout writer", cmd)
+	}
+	var stderr cappedBuffer
+	return c.exec(ctx, cmd, stdout, &stderr)
+}
+
+// exec is the shared execution path of Run and Stream: it starts cmd with
+// stdout written to stdoutW and stderr captured into stderrCap, then awaits
+// completion with the shared cancellation/reaping semantics. Callers pass
+// their own capture choice: Run harvests stdout from a cappedBuffer, Stream
+// hands the caller's writer straight to the session.
+func (c *Client) exec(ctx context.Context, cmd string, stdoutW io.Writer, stderrCap *cappedBuffer) (Result, error) {
 	if err := ctx.Err(); err != nil {
 		return Result{}, err
 	}
@@ -172,9 +198,8 @@ func (c *Client) Run(ctx context.Context, cmd string) (Result, error) {
 		return Result{}, fmt.Errorf("ssh: open session for %q: %w", cmd, err)
 	}
 
-	var stdout, stderr cappedBuffer
-	sess.Stdout(&stdout)
-	sess.Stderr(&stderr)
+	sess.Stdout(stdoutW)
+	sess.Stderr(stderrCap)
 	if err := sess.Start(cmd); err != nil {
 		_ = sess.Close()
 		return Result{}, fmt.Errorf("ssh: start %q: %w", cmd, err)
@@ -185,31 +210,56 @@ func (c *Client) Run(ctx context.Context, cmd string) (Result, error) {
 	done := make(chan error, 1)
 	go func() { done <- sess.Wait() }()
 
+	waitErr, canceled := awaitSession(ctx, sess, done)
+	if canceled {
+		return Result{}, fmt.Errorf("ssh: %q: %w", cmd, ctx.Err())
+	}
+	return commandResult(cmd, stdoutAsBuffer(stdoutW), stderrCap, waitErr)
+}
+
+// stdoutAsBuffer returns stdoutW as the *cappedBuffer it was registered with,
+// or nil when it is not a cappedBuffer (Stream's caller-provided writer):
+// commandResult only harvests captured stdout when there is one.
+func stdoutAsBuffer(w io.Writer) *cappedBuffer {
+	if buf, ok := w.(*cappedBuffer); ok {
+		return buf
+	}
+	return nil
+}
+
+// awaitSession drives the completion/cancellation select shared by every
+// execution path (Run, Stream). It waits for the session's Wait goroutine or
+// for ctx cancellation, applying the completed-result-preferred-over-cancel
+// rule (review L2): a command that already finished at cancel time wins. On
+// genuine cancellation it closes the session — which unblocks the Wait
+// goroutine — reaps it, and reports canceled=true so the caller returns the
+// wrapped ctx error; a Wait that had already delivered an exit status (or
+// nil) counts as completed, not canceled.
+func awaitSession(ctx context.Context, sess session, done <-chan error) (waitErr error, canceled bool) {
 	select {
-	case err := <-done:
-		return commandResult(cmd, &stdout, &stderr, err)
+	case waitErr = <-done:
+		return waitErr, false
 	case <-ctx.Done():
 		// Prefer a result that already finished over the cancellation: at
 		// cancel time the command may have completed a hair earlier, and its
 		// outcome beats "context canceled" (review L2).
 		select {
-		case err := <-done:
-			return commandResult(cmd, &stdout, &stderr, err)
+		case waitErr = <-done:
+			return waitErr, false
 		default:
 		}
 		_ = sess.Close()
 		// Reap the Wait goroutine: after Close it always returns.
-		err := <-done
+		waitErr = <-done
 		// Second chance: the command may genuinely have finished between the
 		// cancellation and the close — that is, Wait returned nil (exit 0) or
 		// an exit status it had already received. Anything else (typically the
 		// *ssh.ExitMissingError caused by our own Close) means the command
-		// did NOT finish, so the cancellation stands, wrapped with the
-		// command for context.
-		if err == nil || isExitStatus(err) {
-			return commandResult(cmd, &stdout, &stderr, err)
+		// did NOT finish, so the cancellation stands.
+		if waitErr == nil || isExitStatus(waitErr) {
+			return waitErr, false
 		}
-		return Result{}, fmt.Errorf("ssh: %q: %w", cmd, ctx.Err())
+		return waitErr, true
 	}
 }
 
@@ -250,12 +300,18 @@ func (c *cappedBuffer) String() string { return c.buf.String() }
 // commandResult maps a finished Wait error to a Result (ADR-0002): nil is
 // success; *ssh.ExitError maps to ExitCode (a non-zero exit is a Result, not
 // a Go error); anything else is a failure whose error carries the command
-// and the remote stderr.
+// and the remote stderr. stdout may be nil (Stream does not capture stdout;
+// the bytes went to the caller's writer) and is then left out of the Result.
 func commandResult(cmd string, stdout, stderr *cappedBuffer, err error) (Result, error) {
-	res := Result{
-		Stdout:    stdout.String(),
-		Stderr:    stderr.String(),
-		Truncated: stdout.Truncated || stderr.Truncated,
+	res := Result{Stderr: stderr.String()}
+	if stdout != nil {
+		res.Stdout = stdout.String()
+	}
+	if stdout != nil && stdout.Truncated {
+		res.Truncated = true
+	}
+	if stderr.Truncated {
+		res.Truncated = true
 	}
 	if err == nil {
 		return res, nil

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"testing"
 
@@ -26,6 +27,13 @@ func (f *fakeRunner) Run(_ context.Context, cmd string) (ssh.Result, error) {
 		return ssh.Result{}, fmt.Errorf("fakeRunner: unexpected command: %s", cmd)
 	}
 	return res, nil
+}
+
+// Stream is part of ssh.Runner since M3; the host-check command never
+// streams, so any Stream call here is a bug and fails the test loudly.
+func (f *fakeRunner) Stream(_ context.Context, cmd string, _ io.Writer) (ssh.Result, error) {
+	f.ran = append(f.ran, cmd)
+	return ssh.Result{}, fmt.Errorf("fakeRunner: unexpected Stream call: %s", cmd)
 }
 
 func fakeCfg() config.Config {

@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"errors"
+	"io"
 	"strings"
 	"testing"
 
@@ -45,6 +46,15 @@ func (f *fakeRunner) Run(_ context.Context, cmd string) (ssh.Result, error) {
 		return res, nil
 	}
 	return ssh.Result{}, errors.New("fakeRunner: unexpected command: " + cmd)
+}
+
+// Stream is part of ssh.Runner since M3. These tests exercise Run-based
+// probes only; a Stream call here means a code path reached for the wrong
+// seam (tarball pulls must be asserted deliberately), so it fails the test
+// loudly.
+func (f *fakeRunner) Stream(_ context.Context, cmd string, _ io.Writer) (ssh.Result, error) {
+	f.ran = append(f.ran, cmd)
+	return ssh.Result{}, errors.New("fakeRunner: unexpected Stream call: " + cmd)
 }
 
 func testCfg() config.Config {

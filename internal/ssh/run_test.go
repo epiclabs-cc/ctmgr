@@ -339,6 +339,162 @@ func TestRunNoGoroutineLeak(t *testing.T) {
 	})
 }
 
+func TestStreamWritesStdoutUnbuffered(t *testing.T) {
+	// Stream must write stdout straight to the caller's writer — a tarball is
+	// arbitrarily large, so buffering it (or clipping it at maxOutput) would
+	// corrupt backups. A stream larger than the capture cap must arrive in
+	// full, with Truncated false (only stderr clipping is ever reported).
+	f := newFakeSession()
+	gate := make(chan struct{})
+	f.waitGate = gate
+	started := make(chan struct{})
+	f.onStart = func() { close(started) }
+
+	ch := make(chan runOut, 1)
+	var buf bytes.Buffer
+	go func() {
+		res, err := clientWith(f).Stream(context.Background(), "cat big.tar.gz", &buf)
+		ch <- runOut{res, err}
+	}()
+	<-started
+	payload := bytes.Repeat([]byte{0x1f, 0x8b}, maxOutput) // 2x maxOutput bytes
+	n1, err1 := f.stdoutW.Write(payload[:maxOutput])
+	n2, err2 := f.stdoutW.Write(payload[maxOutput:])
+	close(gate)
+
+	o := <-ch
+	if err1 != nil || err2 != nil {
+		t.Fatalf("writes into the streamed stdout failed: %v, %v", err1, err2)
+	}
+	if n1 != maxOutput || n2 != maxOutput {
+		t.Errorf("writes accepted %d+%d bytes, want full drain (%d+%d)", n1, n2, maxOutput, maxOutput)
+	}
+	if o.err != nil {
+		t.Fatalf("Stream = %v, want success", o.err)
+	}
+	if o.res.Truncated {
+		t.Error("Truncated = true, want false: large stdout is not truncation on Stream")
+	}
+	if !bytes.Equal(buf.Bytes(), payload) {
+		t.Errorf("streamed %d bytes, want the full %d", buf.Len(), len(payload))
+	}
+	if o.res.Stdout != "" {
+		t.Errorf("Result.Stdout = %d bytes, want empty (never buffered)", len(o.res.Stdout))
+	}
+}
+
+func TestStreamCapturesStderrAndTruncation(t *testing.T) {
+	// stderr is captured into the capped buffer exactly like Run, and a
+	// stderr overflow surfaces as Truncated=true — the caller's signal that
+	// diagnostic detail was clipped. A non-zero exit stays a Result, not a
+	// Go error.
+	f := newFakeSession()
+	gate := make(chan struct{})
+	f.waitGate = gate
+	started := make(chan struct{})
+	f.onStart = func() { close(started) }
+
+	ch := make(chan runOut, 1)
+	var buf bytes.Buffer
+	go func() {
+		res, err := clientWith(f).Stream(context.Background(), "cat missing.tar.gz", &buf)
+		ch <- runOut{res, err}
+	}()
+	<-started
+	_, _ = io.WriteString(f.stdoutW, "some bytes")
+	_, _ = f.stderrW.Write(bytes.Repeat([]byte{'e'}, maxOutput+1))
+	close(gate)
+
+	o := <-ch
+	if o.err != nil {
+		t.Fatalf("Stream = %v, want the exit failure as a Result", o.err)
+	}
+	if o.res.ExitCode != 0 {
+		t.Errorf("ExitCode = %d, want 0 (fake Wait returned nil)", o.res.ExitCode)
+	}
+	if !o.res.Truncated {
+		t.Error("Truncated = false, want true (stderr clipped)")
+	}
+	if o.res.Stdout != "" {
+		t.Errorf("Result.Stdout = %q, want empty", o.res.Stdout)
+	}
+	if len(o.res.Stderr) != maxOutput {
+		t.Errorf("stderr captured %d bytes, want the %d-byte cap", len(o.res.Stderr), maxOutput)
+	}
+}
+
+func TestStreamCancelReturnsWrappedContextError(t *testing.T) {
+	// Same cancellation contract as Run: the session is closed, the wrapped
+	// ctx error returned, and the Result is empty.
+	f := newFakeSession()
+	f.closeGate = true
+	f.waitErr = errors.New("session aborted by close")
+	started := make(chan struct{})
+	f.onStart = func() { close(started) }
+
+	ch := make(chan runOut, 1)
+	var buf bytes.Buffer
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		res, err := clientWith(f).Stream(ctx, "sleep 60", &buf)
+		ch <- runOut{res, err}
+	}()
+	<-started
+	cancel()
+
+	o := <-ch
+	if !errors.Is(o.err, context.Canceled) {
+		t.Fatalf("Stream = %v, want an error wrapping context.Canceled", o.err)
+	}
+	if want := `ssh: "sleep 60": context canceled`; o.err.Error() != want {
+		t.Errorf("error = %q, want %q", o.err, want)
+	}
+	if (o.res != Result{}) {
+		t.Errorf("res = %+v, want empty", o.res)
+	}
+}
+
+func TestStreamPrefersCompletedResultOverCancel(t *testing.T) {
+	// The streamed command finishes at the instant ctx is canceled: the
+	// completed result must win, deterministically, on every run.
+	const iterations = 20
+	for i := 0; i < iterations; i++ {
+		f := newFakeSession()
+		gate := make(chan struct{})
+		f.waitGate = gate
+		started := make(chan struct{})
+		f.onStart = func() { close(started) }
+
+		ch := make(chan runOut, 1)
+		var buf bytes.Buffer
+		ctx, cancel := context.WithCancel(context.Background())
+		go func() {
+			res, err := clientWith(f).Stream(ctx, "cat big", &buf)
+			ch <- runOut{res, err}
+		}()
+		<-started
+		cancel()
+		_, _ = io.WriteString(f.stdoutW, "all done")
+		close(gate)
+
+		o := <-ch
+		if o.err != nil {
+			t.Fatalf("iteration %d: Stream = %v, want the completed result", i, o.err)
+		}
+		if buf.String() != "all done" {
+			t.Errorf("iteration %d: streamed %q, want %q", i, buf.String(), "all done")
+		}
+	}
+}
+
+func TestStreamNilWriter(t *testing.T) {
+	// A nil writer is a caller bug, not a transfer target: refuse up front.
+	if _, err := clientWith(newFakeSession()).Stream(context.Background(), "cat", nil); err == nil {
+		t.Fatal("Stream with a nil writer = nil error, want an error")
+	}
+}
+
 func TestRunPrefersCompletedResultOverCancel(t *testing.T) {
 	// The command finishes at the same instant ctx is canceled: the
 	// completed result must win, deterministically, on every run.
