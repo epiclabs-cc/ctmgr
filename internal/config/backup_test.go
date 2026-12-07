@@ -226,6 +226,111 @@ func TestLoadBackupInvalidTimezone(t *testing.T) {
 	}
 }
 
+// TestValidateShapeValidatesBackupFieldsWithStacksDirSet (M5.2 review H1,
+// CWE-1289 regression): with stacks_dir set — the normal case, in practice —
+// ValidateShape used to return right after the stacks_dir check, so the
+// backup.* rules and the stacks-key loop never ran: none of backup.mode,
+// keep_remote, timezone, remote_dir, or the stack keys were validated. Every
+// hostile field must be rejected by ValidateShape even when stacks_dir is
+// set.
+func TestValidateShapeValidatesBackupFieldsWithStacksDirSet(t *testing.T) {
+	host := HostConfig{Address: "host.example.com", User: "ctmgr", Key: "k", KnownHosts: "kh"}
+	cases := []struct {
+		name string
+		cfg  Config
+		want string // substring of the expected error
+	}{
+		{
+			"hostile remote_dir",
+			Config{Host: host, StacksDir: "containers", Backup: BackupConfig{RemoteDir: "~/x$(evil);rm -rf ~"}},
+			"remote_dir",
+		},
+		{
+			"bogus mode",
+			Config{Host: host, StacksDir: "containers", Backup: BackupConfig{Mode: "bogus"}},
+			`backup.mode "bogus" is invalid`,
+		},
+		{
+			"negative keep_remote",
+			Config{Host: host, StacksDir: "containers", Backup: BackupConfig{KeepRemote: -5}},
+			"keep_remote -5 is negative",
+		},
+		{
+			"bogus timezone",
+			Config{Host: host, StacksDir: "containers", Backup: BackupConfig{Timezone: "Mars/Olympus"}},
+			"Mars/Olympus",
+		},
+		{
+			"hostile per-stack remote_dir",
+			Config{Host: host, StacksDir: "containers", Stacks: map[string]StackConfig{
+				"web": {Backup: &BackupConfig{RemoteDir: "~/x$(evil);rm -rf ~"}},
+			}},
+			"remote_dir",
+		},
+		{
+			"per-stack bogus mode",
+			Config{Host: host, StacksDir: "containers", Stacks: map[string]StackConfig{
+				"web": {Backup: &BackupConfig{Mode: "bogus"}},
+			}},
+			`stacks.web.backup.mode "bogus" is invalid`,
+		},
+		{
+			"per-stack negative keep_remote",
+			Config{Host: host, StacksDir: "containers", Stacks: map[string]StackConfig{
+				"web": {Backup: &BackupConfig{KeepRemote: -5}},
+			}},
+			"keep_remote -5 is negative",
+		},
+		{
+			"stack key path traversal",
+			Config{Host: host, StacksDir: "containers", Stacks: map[string]StackConfig{
+				"../evil": {},
+			}},
+			`"../evil"`,
+		},
+	}
+	for _, tc := range cases {
+		err := ValidateShape(tc.cfg)
+		if err == nil {
+			t.Errorf("%s: ValidateShape succeeded, want error", tc.name)
+			continue
+		}
+		if !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: ValidateShape error %q lacks %q", tc.name, err, tc.want)
+		}
+	}
+}
+
+// TestLoadValidatesBackupFieldsWithStacksDirSet (M5.2 review H1 regression,
+// Load side): the same hostile fields as the ValidateShape table above, but
+// through a real config FILE with stacks_dir set — the configuration shape
+// real users have, under which Load used to validate none of them.
+func TestLoadValidatesBackupFieldsWithStacksDirSet(t *testing.T) {
+	cases := []struct {
+		name  string
+		extra string // YAML appended after the stacks_dir line
+		want  string // substring of the expected error
+	}{
+		{"hostile remote_dir", "backup:\n  remote_dir: ~/x$(evil);rm -rf ~\n", "remote_dir"},
+		{"bogus mode", "backup:\n  mode: bogus\n", `backup.mode "bogus" is invalid`},
+		{"negative keep_remote", "backup:\n  keep_remote: -5\n", "keep_remote -5 is negative"},
+		{"bogus timezone", "backup:\n  timezone: Mars/Olympus\n", "Mars/Olympus"},
+		{"per-stack bogus mode", "stacks:\n  web:\n    backup:\n      mode: bogus\n", `stacks.web.backup.mode "bogus" is invalid`},
+		{"stack key path traversal", "stacks:\n  ../evil:\n    backup:\n      keep_remote: 1\n", `"../evil"`},
+	}
+	for _, tc := range cases {
+		body, _, _ := fixPaths(t, backupHostYAML+"stacks_dir: containers\n"+tc.extra)
+		_, err := Load(writeConfig(t, body))
+		if err == nil {
+			t.Errorf("%s: Load succeeded, want error", tc.name)
+			continue
+		}
+		if !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: Load error %q lacks %q", tc.name, err, tc.want)
+		}
+	}
+}
+
 func TestLoadBackupInvalidStackKey(t *testing.T) {
 	body, _, _ := fixPaths(t, backupHostYAML+`
 stacks:

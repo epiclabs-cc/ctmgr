@@ -201,7 +201,9 @@ func ValidateShape(cfg Config) error {
 		return errors.New("host.known_hosts is required: path to your known_hosts file (e.g. \"~/.ssh/known_hosts\"); fix: create it with ssh-keyscan <host> >> ~/.ssh/known_hosts")
 	}
 	if cfg.StacksDir != "" {
-		return validateStacksDir(cfg.StacksDir)
+		if err := validateStacksDir(cfg.StacksDir); err != nil {
+			return err
+		}
 	}
 	if err := validateBackupFields("backup", cfg.Backup); err != nil {
 		return err
