@@ -94,6 +94,32 @@ func Load(path string) (Config, error) {
 	return cfg, nil
 }
 
+// ValidateShape checks the config's format rules only: the address form
+// ("host" or "host:port", no "@", no whitespace), that user / key /
+// known_hosts are non-empty, and the stacks_dir allowlist (an empty
+// stacks_dir is valid here because Load defaults it). It performs NO
+// file-existence checks and mutates nothing, so it is safe to run on an
+// assembled-but-not-yet-written config (internal/onboard) with paths that do
+// not exist yet.
+func ValidateShape(cfg Config) error {
+	if err := validateAddress(cfg.Host.Address); err != nil {
+		return err
+	}
+	if strings.TrimSpace(cfg.Host.User) == "" {
+		return errors.New("host.user is required: the SSH user to connect as (e.g. \"ctmgr\")")
+	}
+	if strings.TrimSpace(cfg.Host.Key) == "" {
+		return errors.New("host.key is required: path to your private SSH key (e.g. \"~/.ssh/id_ed25519\"), or set CTMGR_SSH_KEY")
+	}
+	if strings.TrimSpace(cfg.Host.KnownHosts) == "" {
+		return errors.New("host.known_hosts is required: path to your known_hosts file (e.g. \"~/.ssh/known_hosts\"); fix: create it with ssh-keyscan <host> >> ~/.ssh/known_hosts")
+	}
+	if cfg.StacksDir != "" {
+		return validateStacksDir(cfg.StacksDir)
+	}
+	return nil
+}
+
 // normalizeAndValidate applies defaults and validates every field,
 // expanding ~ in paths and checking that key material exists.
 func (c *Config) normalizeAndValidate(path string) error {
@@ -104,15 +130,8 @@ func (c *Config) normalizeAndValidate(path string) error {
 	c.Host.User = strings.TrimSpace(c.Host.User)
 	c.Host.Key = strings.TrimSpace(c.Host.Key)
 	c.Host.KnownHosts = strings.TrimSpace(c.Host.KnownHosts)
-	if err := validateAddress(c.Host.Address); err != nil {
+	if err := ValidateShape(*c); err != nil {
 		return err
-	}
-	if c.Host.User == "" {
-		return errors.New("host.user is required: the SSH user to connect as (e.g. \"ctmgr\")")
-	}
-
-	if c.Host.Key == "" {
-		return errors.New("host.key is required: path to your private SSH key (e.g. \"~/.ssh/id_ed25519\"), or set CTMGR_SSH_KEY")
 	}
 	key, err := ExpandPath(c.Host.Key)
 	if err != nil {
@@ -140,8 +159,6 @@ func (c *Config) normalizeAndValidate(path string) error {
 
 	if c.StacksDir == "" {
 		c.StacksDir = DefaultStacksDir
-	} else if err := validateStacksDir(c.StacksDir); err != nil {
-		return err
 	}
 	return nil
 }

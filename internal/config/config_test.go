@@ -517,3 +517,61 @@ func TestValidateAddress(t *testing.T) {
 		}
 	}
 }
+
+func TestValidateShapeAllowsNonexistentPaths(t *testing.T) {
+	// ValidateShape is format-only: it must pass with paths that do not
+	// exist yet (internal/onboard runs it before writing a config), while a
+	// full Load of the same file must still fail on them.
+	cfg := Config{
+		Host:      HostConfig{Address: "host.example.com:2222", User: "ctmgr", Key: "/definitely/not/here/id_ed25519", KnownHosts: "/definitely/not/here/known_hosts"},
+		StacksDir: "containers",
+	}
+	if err := ValidateShape(cfg); err != nil {
+		t.Fatalf("ValidateShape(%+v) = %v, want nil", cfg, err)
+	}
+
+	body := "host:\n  address: host.example.com:2222\n  user: ctmgr\n  key: /definitely/not/here/id_ed25519\n  known_hosts: /definitely/not/here/known_hosts\n"
+	_, err := Load(writeConfig(t, body))
+	if err == nil {
+		t.Fatal("Load with nonexistent key/known_hosts succeeded, want error")
+	}
+	if !strings.Contains(err.Error(), "/definitely/not/here/id_ed25519") {
+		t.Errorf("error %q does not name the missing key path", err)
+	}
+}
+
+func TestValidateShapeEmptyStacksDirIsValid(t *testing.T) {
+	// Load defaults an empty stacks_dir, so the shape rules accept it;
+	// init substitutes the default before writing.
+	cfg := Config{Host: HostConfig{Address: "h", User: "u", Key: "k", KnownHosts: "kh"}}
+	if err := ValidateShape(cfg); err != nil {
+		t.Fatalf("ValidateShape with empty stacks_dir = %v, want nil", err)
+	}
+}
+
+func TestValidateShapeRejects(t *testing.T) {
+	cases := []struct {
+		name string
+		cfg  Config
+		want string // substring of the expected error
+	}{
+		{"missing address", Config{}, "host.address is required"},
+		{"address with @", Config{Host: HostConfig{Address: "u@h", User: "u", Key: "k", KnownHosts: "kh"}}, "put the user in host.user"},
+		{"address with whitespace", Config{Host: HostConfig{Address: "h ", User: "u", Key: "k", KnownHosts: "kh"}}, "whitespace"},
+		{"missing user", Config{Host: HostConfig{Address: "h", Key: "k", KnownHosts: "kh"}}, "host.user is required"},
+		{"missing key", Config{Host: HostConfig{Address: "h", User: "u", KnownHosts: "kh"}}, "host.key is required"},
+		{"missing known_hosts", Config{Host: HostConfig{Address: "h", User: "u", Key: "k"}}, "host.known_hosts is required"},
+		{"hostile stacks_dir", Config{Host: HostConfig{Address: "h", User: "u", Key: "k", KnownHosts: "kh"}, StacksDir: "$(evil)"}, "letters, digits, dot, underscore, slash"},
+		{"stacks_dir dash prefix", Config{Host: HostConfig{Address: "h", User: "u", Key: "k", KnownHosts: "kh"}, StacksDir: "-x"}, "must not start with"},
+	}
+	for _, tc := range cases {
+		err := ValidateShape(tc.cfg)
+		if err == nil {
+			t.Errorf("%s: ValidateShape succeeded, want error", tc.name)
+			continue
+		}
+		if !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: error %q lacks %q", tc.name, err, tc.want)
+		}
+	}
+}
