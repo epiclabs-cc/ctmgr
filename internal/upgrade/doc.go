@@ -11,6 +11,13 @@
 // images; on a deploy or verification failure the sidecar is KEPT so
 // `ctmgr rollback` can restore it.
 //
+// Rollback is the inverse move: it copies the sidecar back over .env and
+// re-runs the SAME deploy/verify core (deployAndVerify — pull, up -d,
+// verify). On success the sidecar is consumed; on any failure it is kept so
+// the rollback can be re-attempted. Rollback's tags never enter a remote
+// command — the restore is a file copy, so no charset gate applies to
+// rollback tags; they are parsed only for display (From/To).
+//
 // Every tag entering a remote command is gated by core.ValidateTag
 // (^[A-Za-z0-9._-]+$, no colon), so a digest-pinned IMG_TAG ("sha256:...")
 // refuses to upgrade loudly before anything changes. v1 edits the single

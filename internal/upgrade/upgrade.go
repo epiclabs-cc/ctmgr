@@ -180,87 +180,274 @@ func Upgrade(ctx context.Context, r ssh.Runner, cfg config.Config, stack, newTag
 		return errorResult(stack, from, "", line)
 	}
 
-	// Pull-as-verify: the pull is the tag-existence check. On failure the
-	// stack is untouched; .env is restored and the sidecar removed.
-	pullCmd := core.ComposeCommand(stackDir, file, "pull")
-	res, err = r.Run(ctx, pullCmd)
-	if err != nil || res.Truncated || res.ExitCode != 0 {
+	// The shared deploy/verify core: pull → up -d → verify. The .env and
+	// sidecar handling around it stays here (callers own those).
+	out := deployAndVerify(ctx, r, stackDir, file, newTag)
+	switch out.Stage {
+	case stagePull:
+		// Pull-as-verify: the pull is the tag-existence check. On failure
+		// the stack is untouched; .env is restored and the sidecar removed.
 		detail := fmt.Sprintf("tag %s is not pullable — .env restored to %s, sidecar removed; stack untouched (old containers still running)", newTag, from)
 		detail += restoreAndCleanup(ctx, r, sidecar, envPath)
-		detail += stderrTail(res, err)
+		detail += stderrTail(out.PullRes, out.PullErr)
 		return errorResult(stack, from, newTag, detail)
-	}
-
-	// Deploy. From here the images are local, so the sidecar is kept and
-	// .env stays at the new tag: the state is recoverable via rollback.
-	upCmd := core.ComposeCommand(stackDir, file, "up -d")
-	res, err = r.Run(ctx, upCmd)
-	if err != nil || res.Truncated || res.ExitCode != 0 {
+	case stageUp:
+		// Deploy. From here the images are local, so the sidecar is kept and
+		// .env stays at the new tag: the state is recoverable via rollback.
 		return errorResult(stack, from, newTag,
 			fmt.Sprintf("deploy failed after successful pull; images are local; .env left at %s; run 'ctmgr rollback %s' or fix and re-run", newTag, stack)+
-				stderrTail(res, err)+"\nrollback sidecar kept at "+sidecar)
+				stderrTail(out.UpRes, out.UpErr)+"\nrollback sidecar kept at "+sidecar)
+	case stageVerify:
+		return verificationFailed(stack, from, newTag, sidecar, out.Cause)
 	}
 
-	// Verify: the post-rewrite image set must be a subset of what compose
-	// reports running. If config --images fails post-rewrite, fall back to
-	// the M2 suffix heuristic (some running image ends in ":<newTag>").
-	newSet, dropped, newKnown := resolveImageSet(ctx, r, imagesCmd)
-	if newKnown && dropped > 0 {
-		notes = append(notes, fmt.Sprintf("discarded %d line(s) of config --images output that are not image refs", dropped))
-	}
-	imgs, imgsErr := core.RunningImages(ctx, r, stackDir, file)
-	if imgsErr != nil {
-		return verificationFailed(stack, from, newTag, sidecar, "could not probe running images: "+imgsErr.Error())
-	}
-
-	if !newKnown {
+	// Success. Post-rewrite reporting notes, in the same conditions the
+	// pre-refactor flow used.
+	if out.FallbackUsed {
 		notes = append(notes, "could not resolve the post-upgrade image set; verification used the running-image tag heuristic; affected/untouched reporting unavailable")
-		found := false
-		for _, si := range imgs {
-			if strings.HasSuffix(si.Image, ":"+newTag) {
-				found = true
-				break
-			}
-		}
-		if !found {
-			return verificationFailed(stack, from, newTag, sidecar,
-				fmt.Sprintf("no running image ends in :%s", newTag))
-		}
-		return okResult(stack, from, newTag, sidecar, notes, false, nil, nil)
+	} else if out.Dropped > 0 {
+		notes = append(notes, fmt.Sprintf("discarded %d line(s) of config --images output that are not image refs", out.Dropped))
 	}
 
-	running := make(map[string]bool, len(imgs))
-	for _, si := range imgs {
-		running[si.Image] = true
-	}
-	var affected, untouched, missing []string
 	oldMap := make(map[string]bool, len(oldSet))
 	for _, ref := range oldSet {
 		oldMap[ref] = true
 	}
-	for _, ref := range newSet {
-		if !running[ref] {
-			missing = append(missing, ref)
-			continue
-		}
+	var affected, untouched []string
+	for _, ref := range out.NewSet {
 		if oldMap[ref] {
 			untouched = append(untouched, ref)
 		} else {
 			affected = append(affected, ref)
 		}
 	}
-	if len(missing) > 0 {
-		return verificationFailed(stack, from, newTag, sidecar,
-			"image(s) in the compose file but not running: "+strings.Join(missing, ", "))
-	}
 	// Affected/untouched are only meaningful when BOTH image sets resolved;
-	// with an unknown old set the buckets above are garbage, so report
-	// nothing (nil) and let the pre-rewrite note explain why.
-	reportSets := oldKnown
-	if !oldKnown {
+	// with an unknown old set (or a heuristic verification) the buckets
+	// above are garbage, so report nothing (nil) and let the notes explain
+	// why.
+	reportSets := oldKnown && out.NewKnown
+	if !reportSets {
 		affected, untouched = nil, nil
 	}
 	return okResult(stack, from, newTag, sidecar, notes, reportSets, affected, untouched)
+}
+
+// Rollback restores the stack's .env from the rollback sidecar written by
+// the last Upgrade, then re-deploys via the shared deploy/verify core. On
+// success the sidecar is consumed (removed); on ANY failure it is kept so
+// the rollback can be re-attempted.
+//
+// Rollback's tags never enter a remote command: the restore is a file copy
+// (cp sidecar .env), so no charset gate applies to them — From and To are
+// parsed out of the .env files for display only, and may be full image refs
+// or digest-pinned values without any validation. It never returns an
+// error — every failure is a Result with State StateError and an actionable
+// Detail — and on every failure path the sidecar survives at its fixed
+// path so 'ctmgr rollback <stack>' can be re-run.
+func Rollback(ctx context.Context, r ssh.Runner, cfg config.Config, stack string) Result {
+	if cfg.StacksDir == "" {
+		return errorResult(stack, "", "", `stacks_dir is empty; set it in the config (e.g. "containers")`)
+	}
+	if !stackNameRe.MatchString(stack) {
+		return errorResult(stack, "", "",
+			fmt.Sprintf("invalid stack name %q; stack names may contain only letters, digits, dot, underscore, dash", stack))
+	}
+
+	stackDir := cfg.StacksDir + "/" + stack
+	envPath := stackDir + "/.env"
+	sidecar := stackDir + "/" + rollbackEnvName
+
+	file, err := core.ComposeFile(ctx, r, stackDir)
+	if err != nil {
+		return errorResult(stack, "", "", "locate compose file in "+stackDir+": "+err.Error())
+	}
+	if file == "" {
+		return errorResult(stack, "", "", fmt.Sprintf("no compose.yml or docker-compose.yml in %s; not a stack", stackDir))
+	}
+
+	// Sidecar existence gate: without it there is nothing to restore, and
+	// NOTHING else runs. A transport failure here is reported like a missing
+	// sidecar (nothing was changed either way), with the cause attached.
+	sidecarProbe := "[ -f " + ssh.QuotePOSIX(sidecar) + " ]"
+	res, err := r.Run(ctx, sidecarProbe)
+	if err != nil || res.Truncated {
+		return errorResult(stack, "", "",
+			fmt.Sprintf("no rollback point for %s: checking %s failed%s; only the most recent upgrade is restorable",
+				stack, sidecar, stderrTail(res, err)))
+	}
+	if res.ExitCode != 0 {
+		return errorResult(stack, "", "",
+			fmt.Sprintf("no rollback point for %s (%s does not exist); only the most recent upgrade is restorable", stack, sidecar))
+	}
+
+	// From is display only: no charset gate — the sidecar restore is a file
+	// copy, so whatever the old .env held (digest, full ref) is legal here.
+	from, configured, err := core.ReadConfiguredTag(ctx, r, stackDir)
+	if err != nil {
+		return errorResult(stack, "", "", err.Error())
+	}
+	var notes []string
+	if !configured {
+		notes = append(notes, fmt.Sprintf("current %s has no IMG_TAG; the pre-rollback tag is unknown", envPath))
+	}
+
+	// Restore: the whole point of the flow. On failure .env may be
+	// untouched or partially written — either way the sidecar is kept.
+	res, err = r.Run(ctx, "cp "+ssh.QuotePOSIX(sidecar)+" "+ssh.QuotePOSIX(envPath))
+	if err != nil || res.Truncated || res.ExitCode != 0 {
+		return errorResult(stack, from, "",
+			fmt.Sprintf("could not restore .env from the sidecar; inspect the remote files before retrying; sidecar kept at %s", sidecar)+stderrTail(res, err))
+	}
+
+	// To is display only, like From.
+	to, toConfigured, err := core.ReadConfiguredTag(ctx, r, stackDir)
+	if err != nil {
+		return errorResult(stack, from, "", err.Error()+"\nsidecar kept at "+sidecar)
+	}
+	if !toConfigured {
+		return errorResult(stack, from, "", "restored .env has no IMG_TAG; sidecar kept at "+sidecar)
+	}
+
+	// The shared deploy/verify core with the restored tag as the fallback
+	// heuristic's needle. Every failure below keeps the sidecar so the
+	// rollback can be re-attempted (the layers were pulled during the
+	// upgrade, so a pull failure here should be rare).
+	out := deployAndVerify(ctx, r, stackDir, file, to)
+	switch out.Stage {
+	case stagePull:
+		return errorResult(stack, from, to,
+			fmt.Sprintf("rollback pull failed; .env restored to %s; sidecar kept — re-run 'ctmgr rollback %s'", to, stack)+
+				stderrTail(out.PullRes, out.PullErr)+
+				"\nsidecar kept at "+sidecar)
+	case stageUp:
+		return errorResult(stack, from, to,
+			fmt.Sprintf("rollback deploy failed; .env is at %s; sidecar kept — re-run 'ctmgr rollback %s'", to, stack)+
+				stderrTail(out.UpRes, out.UpErr)+
+				"\nsidecar kept at "+sidecar)
+	case stageVerify:
+		return errorResult(stack, from, to,
+			fmt.Sprintf("rollback not verified — stack state uncertain; sidecar kept; re-run 'ctmgr rollback %s'", stack)+
+				"\ncause: "+out.Cause+
+				"\nsidecar kept at "+sidecar)
+	}
+
+	// Success: consume the sidecar. A failed rm cannot undo the verified
+	// rollback, so it downgrades to a warning instead of a failure.
+	if res, err := r.Run(ctx, "rm -f "+ssh.QuotePOSIX(sidecar)); err != nil || res.Truncated || res.ExitCode != 0 {
+		notes = append(notes, "WARNING: removing the rollback sidecar FAILED; remove it manually — the rollback itself succeeded and was verified"+stderrTail(res, err))
+	}
+	if out.FallbackUsed {
+		notes = append(notes, "verification used the running-image tag heuristic (config --images unavailable)")
+	}
+	notes = append(notes, fmt.Sprintf("rolled back %s: %s → %s", stack, from, to))
+	return Result{
+		Stack:  stack,
+		From:   from,
+		To:     to,
+		State:  StateOK,
+		Detail: strings.Join(notes, "\n"),
+	}
+}
+
+// deployStage identifies where deployAndVerify stopped. Order matters:
+// each stage implies the previous ones succeeded.
+type deployStage int
+
+const (
+	stageOK deployStage = iota
+	stagePull
+	stageUp
+	stageVerify
+)
+
+// deployOutcome reports what deployAndVerify did and where it stopped.
+// Stage is stageOK when pull, up, and verification all succeeded; otherwise
+// it names the failing stage. PullRes/PullErr and UpRes/UpErr carry the raw
+// remote result of the failed pull/up so callers can render the remote's
+// own cause (stderrTail); Cause is the verification failure cause ("" unless
+// Stage is stageVerify). NewSet/NewKnown/Dropped expose the post-deploy
+// `config --images` parse so Upgrade can build its affected/untouched
+// report (Rollback ignores them).
+type deployOutcome struct {
+	Stage        deployStage
+	FallbackUsed bool // verification used the running-image tag heuristic
+	NewSet       []string
+	NewKnown     bool
+	Dropped      int
+	Cause        string
+	PullRes      ssh.Result
+	PullErr      error
+	UpRes        ssh.Result
+	UpErr        error
+}
+
+// deployAndVerify is the shared deploy/verify core of Upgrade and Rollback:
+// `docker compose pull`, then `docker compose up -d`, then the post-deploy
+// verification — the stack's `config --images` set must be a superset of
+// what compose reports running (core.RunningImages); when `config --images`
+// is unavailable, the M2 suffix heuristic applies instead (some running
+// image ends in ":<fallbackTag>", the tag the caller just deployed).
+//
+// It performs NO .env mutation and NO sidecar management: callers own the
+// .env/sidecar state on every path, and build their own failure Results
+// from the returned stage, cause, and raw command results. On success the
+// caller still sees NewSet (nil when the heuristic was used) for its
+// affected/untouched reporting.
+func deployAndVerify(ctx context.Context, r ssh.Runner, stackDir, composeFile, fallbackTag string) deployOutcome {
+	out := deployOutcome{Stage: stageOK}
+
+	res, err := r.Run(ctx, core.ComposeCommand(stackDir, composeFile, "pull"))
+	if err != nil || res.Truncated || res.ExitCode != 0 {
+		out.Stage, out.PullRes, out.PullErr = stagePull, res, err
+		return out
+	}
+
+	res, err = r.Run(ctx, core.ComposeCommand(stackDir, composeFile, "up -d"))
+	if err != nil || res.Truncated || res.ExitCode != 0 {
+		out.Stage, out.UpRes, out.UpErr = stageUp, res, err
+		return out
+	}
+
+	imagesCmd := core.ComposeCommand(stackDir, composeFile, "config --images")
+	out.NewSet, out.Dropped, out.NewKnown = resolveImageSet(ctx, r, imagesCmd)
+
+	imgs, imgsErr := core.RunningImages(ctx, r, stackDir, composeFile)
+	if imgsErr != nil {
+		out.Stage, out.Cause = stageVerify, "could not probe running images: "+imgsErr.Error()
+		return out
+	}
+
+	if !out.NewKnown {
+		out.FallbackUsed = true
+		found := false
+		for _, si := range imgs {
+			if strings.HasSuffix(si.Image, ":"+fallbackTag) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			out.Stage, out.Cause = stageVerify, fmt.Sprintf("no running image ends in :%s", fallbackTag)
+			return out
+		}
+		return out
+	}
+
+	running := make(map[string]bool, len(imgs))
+	for _, si := range imgs {
+		running[si.Image] = true
+	}
+	var missing []string
+	for _, ref := range out.NewSet {
+		if !running[ref] {
+			missing = append(missing, ref)
+		}
+	}
+	if len(missing) > 0 {
+		out.Stage, out.Cause = stageVerify,
+			"image(s) in the compose file but not running: "+strings.Join(missing, ", ")
+	}
+	return out
 }
 
 // resolveImageSet runs a `docker compose config --images` command and parses
