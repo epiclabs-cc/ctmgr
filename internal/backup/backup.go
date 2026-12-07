@@ -355,6 +355,16 @@ func driftAdvisory(ctx context.Context, r ssh.Runner, cfg config.Config, stack s
 	}
 }
 
+// remoteFilePath joins remoteDir and a tarball file name into the full
+// remote path every command that touches the file uses (the [ -f ] probe,
+// tar czf, cat, and the retention rm). remoteDir is allowlist-validated by
+// config.ValidateRemoteDir and embedded UNQUOTED (tilde expansion intact —
+// see tarPullRetain); the name is built locally from sanitized/allowlisted
+// parts, and callers QuotePOSIX-quote it whenever it is remote-derived.
+func remoteFilePath(remoteDir, name string) string {
+	return remoteDir + "/" + name
+}
+
 // tarPullRetain is the shared core of both backup modes: read the container
 // host's hostname, ensure the remote backup dir exists, refuse a same-minute
 // name collision, tar the stack directory remotely, pull the tarball through
@@ -397,7 +407,7 @@ func tarPullRetain(ctx context.Context, r ssh.Runner, spec backupSpec) (tarOutco
 	}
 
 	name := TarballName(hostname, stack, now().In(spec.loc))
-	file := remoteDir + "/" + name
+	file := remoteFilePath(remoteDir, name)
 
 	// Per-minute collision: `[ -f ]` is true when a backup with this name
 	// already exists. Refuse loudly instead of silently overwriting (or

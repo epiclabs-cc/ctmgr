@@ -646,7 +646,7 @@ func TestRunPruneFailureIsWarningOnly(t *testing.T) {
 		expect(cmdTar, result(0, "", "")).
 		expectStream(cmdCat, gz).
 		expect(cmdLs, result(0, "host1_web_20261201-0900.tar.gz\nhost1_web_20261207-0905.tar.gz\n", "")).
-		expect("rm -f 'host1_web_20261201-0900.tar.gz'", result(1, "", "rm: permission denied"))
+		expect("rm -f ~/backups/ctmgr/'host1_web_20261201-0900.tar.gz'", result(1, "", "rm: permission denied"))
 
 	res, err := Run(context.Background(), f, cfg, "web")
 	if err != nil {
@@ -660,5 +660,17 @@ func TestRunPruneFailureIsWarningOnly(t *testing.T) {
 	}
 	if !strings.Contains(res.Detail, "backup of web ok: pulled host1_web_20261207-0905.tar.gz") {
 		t.Errorf("Detail = %q, want the summary line first", res.Detail)
+	}
+	// Regression (M3 retention bug): the rm must target the FULL remote
+	// path. A bare `rm -f '<name>'` resolves against the remote HOME, and
+	// rm -f exits 0 on missing paths — a silent no-op that let the remote
+	// dir grow unboundedly.
+	for _, c := range f.ran {
+		if strings.HasPrefix(c, "rm -f") && !strings.HasPrefix(c, "rm -f ~/backups/ctmgr/") {
+			t.Errorf("rm %q does not target the remote backup dir; bare-name rm would silently prune nothing", c)
+		}
+		if strings.Contains(c, "rm -f '") {
+			t.Errorf("bare-name rm issued: %q", c)
+		}
 	}
 }

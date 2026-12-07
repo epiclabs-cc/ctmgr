@@ -69,8 +69,13 @@ func pruneRemote(ctx context.Context, r ssh.Runner, hostname, stack, remoteDir s
 	for _, name := range ours[:excess] {
 		// The name is remote-derived output, so it is quoted even though the
 		// anchored regex already restricts its charset (standing rule:
-		// remote-derived values never travel unquoted).
-		if res, err := r.Run(ctx, "rm -f "+ssh.QuotePOSIX(name)); err != nil {
+		// remote-derived values never travel unquoted). The command must
+		// carry the FULL remote path: a bare `rm -f '<name>'` would resolve
+		// against the remote HOME — rm -f exits 0 on missing paths, so
+		// pruning would be a silent no-op and the remote dir would grow
+		// unboundedly. remoteDir embeds unquoted (allowlisted charset, tilde
+		// expansion intact), exactly like the tar/cat/probe paths.
+		if res, err := r.Run(ctx, "rm -f "+remoteFilePath(remoteDir, ssh.QuotePOSIX(name))); err != nil {
 			warnf("could not delete old backup %s: %v", name, err)
 		} else if res.ExitCode != 0 {
 			warnf("could not delete old backup %s (exit %d): %s", name, res.ExitCode, strings.TrimSpace(res.Stderr))

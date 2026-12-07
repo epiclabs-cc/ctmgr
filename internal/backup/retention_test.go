@@ -28,18 +28,21 @@ func TestPruneRemoteDeletesOnlyMatchingOldestFirst(t *testing.T) {
 			"host1_db_20261201-0900.tar.gz",  // other stack
 			"host1_web_20261201-0900.tar.gz2",
 		), "")).
-		expect("rm -f 'host1_web_20261201-0900.tar.gz'", result(0, "", "")).
-		expect("rm -f 'host1_web_20261202-0900.tar.gz'", result(0, "", ""))
+		expect("rm -f ~/backups/ctmgr/'host1_web_20261201-0900.tar.gz'", result(0, "", "")).
+		expect("rm -f ~/backups/ctmgr/'host1_web_20261202-0900.tar.gz'", result(0, "", ""))
 
 	warnings := pruneRemote(context.Background(), f, "host1", "web", "~/backups/ctmgr", 4)
 	if len(warnings) != 0 {
 		t.Errorf("warnings = %v, want none", warnings)
 	}
-	// Exact sequence: ls, then exactly the two oldest deletions in order.
+	// Exact sequence: ls, then exactly the two oldest deletions in order —
+	// each rm against the FULL remote path (a bare name would resolve
+	// against the remote HOME and make rm -f a silent no-op; see
+	// TestPruneRemoteRmTargetsFullRemotePath).
 	wantSeq := []string{
 		cmdLs,
-		"rm -f 'host1_web_20261201-0900.tar.gz'",
-		"rm -f 'host1_web_20261202-0900.tar.gz'",
+		"rm -f ~/backups/ctmgr/'host1_web_20261201-0900.tar.gz'",
+		"rm -f ~/backups/ctmgr/'host1_web_20261202-0900.tar.gz'",
 	}
 	if len(f.ran) != len(wantSeq) {
 		t.Fatalf("ran %v, want %v", f.ran, wantSeq)
@@ -88,14 +91,57 @@ func TestPruneRemoteDottedHostnameEscaping(t *testing.T) {
 			"hostXexample.com_web_20261201-0900.tar.gz",
 			"hostaexample.com_web_20261201-0900.tar.gz",
 		), "")).
-		expect("rm -f 'host.example.com_web_20261201-0900.tar.gz'", result(0, "", ""))
+		expect("rm -f ~/rbk/'host.example.com_web_20261201-0900.tar.gz'", result(0, "", ""))
 
 	warnings := pruneRemote(context.Background(), f, "host.example.com", "web", "~/rbk", 0)
 	if len(warnings) != 0 {
 		t.Errorf("warnings = %v, want none", warnings)
 	}
-	if len(f.ran) != 2 || f.ran[1] != "rm -f 'host.example.com_web_20261201-0900.tar.gz'" {
+	if len(f.ran) != 2 || f.ran[1] != "rm -f ~/rbk/'host.example.com_web_20261201-0900.tar.gz'" {
 		t.Errorf("ran %v, want ls plus exactly the one matching rm", f.ran)
+	}
+}
+
+// TestPruneRemoteRmTargetsFullRemotePath is the regression test for the M3
+// retention bug: prune once issued `rm -f '<name>'` — a bare relative name
+// the remote shell resolved against HOME. `rm -f` exits 0 on missing paths,
+// so pruning was a silent no-op and the remote backup dir grew unboundedly.
+// Every rm must target the full remote path (remote dir + quoted name).
+func TestPruneRemoteRmTargetsFullRemotePath(t *testing.T) {
+	const dir = "~/backups/ctmgr"
+	f := newFakeRunner().
+		expect(cmdLs, result(0, pruneListings(
+			"host1_web_20261201-0900.tar.gz",
+			"host1_web_20261202-0900.tar.gz",
+			"host1_web_20261203-0900.tar.gz",
+		), "")).
+		expect("rm -f "+dir+"/'host1_web_20261201-0900.tar.gz'", result(0, "", "")).
+		expect("rm -f "+dir+"/'host1_web_20261202-0900.tar.gz'", result(0, "", ""))
+
+	if warnings := pruneRemote(context.Background(), f, "host1", "web", dir, 1); len(warnings) != 0 {
+		t.Errorf("warnings = %v, want none", warnings)
+	}
+	var rmCount int
+	for _, c := range f.ran {
+		if !strings.HasPrefix(c, "rm -f") {
+			continue
+		}
+		rmCount++
+		// Regression assertion: every rm carries the remote dir prefix — a
+		// bare-name rm (missing/hostile prefix) must fail this test.
+		if !strings.HasPrefix(c, "rm -f "+dir+"/") {
+			t.Errorf("rm %q does not target the remote backup dir %q; a bare name would resolve against the remote HOME and make rm -f a silent no-op", c, dir)
+		}
+	}
+	if rmCount != 2 {
+		t.Fatalf("issued %d rm commands, want 2", rmCount)
+	}
+	// Belt and braces: a bare-name rm starts with a quote right after
+	// "rm -f ", so that literal must never appear in the recorded log.
+	for _, c := range f.ran {
+		if strings.Contains(c, "rm -f '") {
+			t.Errorf("bare-name rm issued (would resolve against HOME): %q", c)
+		}
 	}
 }
 
@@ -108,9 +154,9 @@ func TestPruneRemoteRmFailureWarnsAndContinues(t *testing.T) {
 			"host1_web_20261203-0900.tar.gz",
 			"host1_web_20261204-0900.tar.gz",
 		), "")).
-		expect("rm -f 'host1_web_20261201-0900.tar.gz'", result(1, "", "rm: permission denied")).
-		expectErr("rm -f 'host1_web_20261202-0900.tar.gz'", errors.New("connection dropped")).
-		expect("rm -f 'host1_web_20261203-0900.tar.gz'", result(0, "", ""))
+		expect("rm -f ~/backups/ctmgr/'host1_web_20261201-0900.tar.gz'", result(1, "", "rm: permission denied")).
+		expectErr("rm -f ~/backups/ctmgr/'host1_web_20261202-0900.tar.gz'", errors.New("connection dropped")).
+		expect("rm -f ~/backups/ctmgr/'host1_web_20261203-0900.tar.gz'", result(0, "", ""))
 
 	warnings := pruneRemote(context.Background(), f, "host1", "web", "~/backups/ctmgr", 1)
 	if len(warnings) != 2 {
@@ -128,7 +174,7 @@ func TestPruneRemoteRmFailureWarnsAndContinues(t *testing.T) {
 	if len(f.ran) != 4 {
 		t.Fatalf("ran %v, want ls plus all three rms", f.ran)
 	}
-	if f.ran[3] != "rm -f 'host1_web_20261203-0900.tar.gz'" {
+	if f.ran[3] != "rm -f ~/backups/ctmgr/'host1_web_20261203-0900.tar.gz'" {
 		t.Errorf("last command = %q, want the third rm", f.ran[3])
 	}
 }
