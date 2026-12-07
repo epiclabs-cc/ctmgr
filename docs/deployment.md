@@ -63,8 +63,9 @@ $ ctmgr version
 ctmgr version 0.0.0-dev.a1a6157
 ```
 
-Tagged, GoReleaser-produced releases remain future work (M5,
-[TODO.md](../TODO.md)).
+Tagged, GoReleaser-produced releases land on `vX.Y.Z` tags; download them
+from [the releases page](https://github.com/epiclabs-cc/ctmgr/releases) —
+or let `ctmgr self-update` fetch and install them (section 11 below).
 
 **Iterating on the build machine.** With Go installed, build straight into a
 `PATH` directory — `~/.local/bin` is typically on `PATH`, and every rebuild
@@ -606,8 +607,44 @@ one-off works too — useful for the initial `ctmgr init`:
 $ docker compose run --rm -it ctmgr init
 ```
 
-**Upgrading ctmgr in a container.** Container users should NOT plan on
-`ctmgr self-update` (M5.4): the file being replaced lives in the image, and
-an image layer is the wrong place to mutate. Upgrade by pulling the newer
-image tag instead (`docker compose pull` after bumping the version in
-`deploy/compose.yml`) — M5.4 finalizes this wording.
+**Upgrading ctmgr in a container.** The image tag is the upgrade path:
+bump the version in `deploy/compose.yml` and `docker compose pull`. If you
+run `ctmgr self-update` inside a container anyway, it warns and proceeds —
+replacing only the container-local binary (see §11).
+
+## 11. Updating ctmgr itself
+
+`ctmgr self-update` checks GitHub for a newer published release and, by
+default, installs it in place. Use `--check` for a dry-run:
+
+```console
+$ ctmgr self-update --check
+ctmgr 0.1.0 → v0.2.0 available: https://github.com/epiclabs-cc/ctmgr/releases/tag/v0.2.0
+$ ctmgr self-update
+downloading ctmgr_v0.2.0_linux_amd64.tar.gz from https://github.com/epiclabs-cc/ctmgr/releases/download/v0.2.0/ctmgr_v0.2.0_linux_amd64.tar.gz
+installed: replaced /usr/local/bin/ctmgr with v0.2.0 — run 'ctmgr version' to confirm
+```
+
+**What is verified.** The release archive is downloaded and its sha256 is
+checked against the release's `checksums.txt` *before* anything is
+extracted or replaced. A mismatch is a loud error and changes nothing.
+Only the `ctmgr` member of the archive is extracted; the replacement is
+written next to the current binary and `rename`d over it atomically, so a
+failed update leaves the old binary exactly as it was. Setting
+`GITHUB_TOKEN` in the environment raises the GitHub API rate limit
+(optional; it is sent only to the API, never on asset downloads).
+
+**Inside a container?** Self-update replaces only the container-local
+binary, which is why it prints a warning first — the upgrade path for
+container users is the image: bump the version in `deploy/compose.yml`
+and `docker compose pull` (see §10).
+
+**Manual path.** If self-update cannot run (broken binary, no network
+from the control host), re-download the archive for your platform from
+[the releases page](https://github.com/epiclabs-cc/ctmgr/releases), verify
+it against `checksums.txt` (`sha256sum -c checksums.txt`), and unpack the
+`ctmgr` binary over the old one. Self-update releases exist for
+linux/amd64 and linux/arm64 only.
+
+See [ADR-0011](adr/0011-publishing-and-self-update.md) for the policy
+behind the artifact contract and the atomic-replace design.
