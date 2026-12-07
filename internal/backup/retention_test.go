@@ -93,6 +93,74 @@ func TestPruneRemoteSuffixVariantsKeepOldestFirstOrder(t *testing.T) {
 	}
 }
 
+func TestPruneRemoteEtcGmtPlusLabelMatches(t *testing.T) {
+	// Regression for the M3 '+' retention bug: a timezone config like
+	// "Etc/GMT+5" sanitizes (sanitizeTZLabel) to the label "Etc-GMT+5" —
+	// the label charset is [A-Za-z0-9+-], so '+' survives — but the
+	// retention matcher's label branch used to reject '+', so those
+	// tarballs were created and then NEVER pruned. The label branch must
+	// accept '+' (after the leading letter) so such names match and prune.
+	// keep 1 → the two oldest of ours go, oldest first.
+	f := newFakeRunner().
+		expect(cmdLs, result(0, pruneListings(
+			"host1_web_20261201-0900_Etc-GMT+5.tar.gz",
+			"host1_web_20261206-0900_Etc-GMT+5.tar.gz",
+			"host1_web_20261207-0905_Etc-GMT+5.tar.gz", // the fresh backup
+		), "")).
+		expect("rm -f ~/backups/ctmgr/'host1_web_20261201-0900_Etc-GMT+5.tar.gz'", result(0, "", "")).
+		expect("rm -f ~/backups/ctmgr/'host1_web_20261206-0900_Etc-GMT+5.tar.gz'", result(0, "", ""))
+
+	warnings := pruneRemote(context.Background(), f, "host1", "web", "~/backups/ctmgr", 1)
+	if len(warnings) != 0 {
+		t.Errorf("warnings = %v, want none", warnings)
+	}
+	wantSeq := []string{
+		cmdLs,
+		"rm -f ~/backups/ctmgr/'host1_web_20261201-0900_Etc-GMT+5.tar.gz'",
+		"rm -f ~/backups/ctmgr/'host1_web_20261206-0900_Etc-GMT+5.tar.gz'",
+	}
+	if len(f.ran) != len(wantSeq) {
+		t.Fatalf("ran %v, want %v", f.ran, wantSeq)
+	}
+	for i, c := range wantSeq {
+		if f.ran[i] != c {
+			t.Errorf("command %d = %q, want %q", i, f.ran[i], c)
+		}
+	}
+}
+
+// TestTarballNameReAgreesWithSanitizeTZLabel is a direct round-trip check:
+// every label sanitizeTZLabel can emit must be matched by the retention
+// regex, and the widening for '+' must not break the offset alternation.
+func TestTarballNameReAgreesWithSanitizeTZLabel(t *testing.T) {
+	re := tarballNameRe("host1", "web")
+	matches := []string{
+		"host1_web_20261207-0900_UTC.tar.gz",           // literal
+		"host1_web_20261207-0900_Europe-Berlin.tar.gz", // plain label
+		"host1_web_20261207-0900_Etc-GMT+5.tar.gz",     // label containing '+'
+		"host1_web_20261207-0900_+0100.tar.gz",         // offset form (with sign)
+		"host1_web_20261207-0900.tar.gz",               // legacy: no suffix
+	}
+	for _, name := range matches {
+		if !re.MatchString(name) {
+			t.Errorf("tarballNameRe does not match %q", name)
+		}
+	}
+	never := []string{
+		"host1_web_20261207-0900_Etc-GMT+5.tar.gz/", // trailing separator
+		"host1_web_20261207-0900_+Etc.tar.gz",       // '+' leading the token
+		"host1_web_20261207-0900_123.tar.gz",        // digits-only token (3)
+		"host1_web_20261207-0900_1234.tar.gz",       // digits-only token (4): offset branch demands a sign
+		"host1_web_20261207-0900_Etc/GMT+5.tar.gz",  // '/' may not survive
+		"host1_web_20261207-0900_Etc-GMT+5.tar.gzx", // wrong extension
+	}
+	for _, name := range never {
+		if re.MatchString(name) {
+			t.Errorf("tarballNameRe matches hostile name %q", name)
+		}
+	}
+}
+
 func TestPruneRemoteHostileTZTokensNeverMatch(t *testing.T) {
 	// TZ-like tokens that the naming rule can never emit (path tricks, a
 	// metacharacter, a digit-leading or malformed token, an empty token)
@@ -106,6 +174,10 @@ func TestPruneRemoteHostileTZTokensNeverMatch(t *testing.T) {
 		"host1_web_20261201-0900_-12.tar.gz",   // malformed offset
 		"host1_web_20261201-0900_UTC!x.tar.gz", // metacharacter in the token
 		"host1_web_20261201-0900_+1.tar.gz",    // short offset
+		"host1_web_20261201-0900_+abc.tar.gz",  // token starting with '+' but not a 4-digit offset
+		"host1_web_20261201-0900_123.tar.gz",   // digits-only token (3): no branch matches
+		"host1_web_20261201-0900_1234.tar.gz",  // digits-only token (4): offset branch demands a sign
+		"host1_web_20261201-0900_UTC.tar.gz/",  // trailing separator after the extension
 		"host1_web_20261206-0900_UTC.tar.gz",   // ours, new format
 		"host1_web_20261207-0905_UTC.tar.gz",   // ours, new format (keep 2 → no pruning)
 	), ""))

@@ -99,6 +99,7 @@ func TestTarballNameTZSuffix(t *testing.T) {
 		{"lowercase utc → literal UTC", "utc", fixedAt.UTC(), "host1_web_20261207-0905_UTC.tar.gz"},
 		{"local → the timestamp's offset (+01:00)", "local", plusOne, "host1_web_20261207-1005_+0100.tar.gz"},
 		{"IANA name: / becomes -", "Europe/Berlin", plusOne, "host1_web_20261207-1005_Europe-Berlin.tar.gz"},
+		{"IANA zone with '+' kept: Etc/GMT+5 → Etc-GMT+5", "Etc/GMT+5", fixedAt.UTC(), "host1_web_20261207-0905_Etc-GMT+5.tar.gz"},
 		{"hostile label stripped to [A-Za-z0-9+-]", "h@ck//me!", plusOne, "host1_web_20261207-1005_hck--me.tar.gz"},
 		{"label sanitizing to nothing → offset fallback", "!!!", plusOne, "host1_web_20261207-1005_+0100.tar.gz"},
 		{"empty config → offset fallback", "", plusOne, "host1_web_20261207-1005_+0100.tar.gz"},
