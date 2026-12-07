@@ -444,20 +444,126 @@ informational, not an error.
 | `docker CLI not found on the remote host; install Docker` | Docker not installed / not on PATH for that user | Install Docker on the container host |
 | `docker compose plugin not found; install the compose plugin` | Compose plugin missing | Install the compose plugin |
 
-## 9. Updating / verifying a stack manually
+## 9. Upgrading & rolling back a stack
 
-`ctmgr` does not perform upgrades yet — that is the M4 feature
-(`ctmgr upgrade` / `ctmgr rollback`, see [TODO.md](../TODO.md) and
-[ADR-0005](adr/0005-upgrade-and-rollback.md)). The manual equivalent today:
+ctmgr automates the upgrade/rollback flow
+([ADR-0005](adr/0005-upgrade-and-rollback.md), amended 2026-12-07), built
+around one rule: **the `docker compose pull` IS the tag-existence check** —
+a tag that cannot be pulled never reaches a running container.
 
-1. Edit the stack's `.env` on the host: set `IMG_TAG` to the new version.
-2. From the stack directory: `docker compose pull` then
-   `docker compose up -d`.
-3. Verify the running tag matches: `docker compose ps`, or simply run
-   `ctmgr status` — the stack should show **OK** again. Before the new tag
-   is running, status reports **DRIFT** (`no running image ends in
-   :<IMG_TAG>`), and it keeps reporting drift — ctmgr will not correct it
-   for you.
+### `ctmgr upgrade <stack> <tag>`
 
-To roll back manually, set `IMG_TAG` back to the previous version and repeat
-steps 2–3.
+What the upgrade does, in order:
+
+1. **Drift advisory.** If the stack is already in drift (running tag ≠
+   configured tag) — or the status probe fails — the upgrade continues but
+   notes it: `advisory: stack status is drift (…); continuing`. Drift is
+   never a blocker ([ADR-0003](adr/0003-stack-discovery-conventions.md)).
+2. **Snapshot.** The stack's `.env` is copied, before any edit, to the
+   rollback sidecar `<stacks_dir>/<stack>/.ctmgr-rollback.env` (mode
+   `0600`, a full copy of the file). A snapshot failure aborts with `.env`
+   unmodified.
+3. **Tag rewrite.** `IMG_TAG` in the remote `.env` is rewritten to `<tag>`.
+4. **`docker compose pull` — verification.** This is the tag-existence
+   check. If the pull fails, `.env` is restored from the sidecar, the
+   sidecar is removed, and the stack is untouched — the old containers
+   keep running, and no `up -d` is ever attempted:
+
+   ```
+   ✗ web tag 1.27.4 is not pullable — .env restored to 1.27.3, sidecar removed; stack untouched (old containers still running)
+   ```
+
+5. **`docker compose up -d`.** Recreates the containers with the pulled
+   images.
+6. **Verification.** The image set compose now expects (`config --images`)
+   must all be running; a compose too old for `config --images` falls back
+   to a running-tag heuristic.
+7. **Report.** The upgrade ends with a `✓` line and an affected/untouched
+   report of the image refs the rewrite changed and the ones it did not
+   (services with their own tags in compose.yml are untouched — v1
+   upgrades the `IMG_TAG` variable only; multi-var upgrades
+   `ctmgr upgrade <stack> VAR=TAG [VAR=TAG…]` are a planned follow-up):
+
+   ```
+   $ ctmgr upgrade web 1.27.4
+   ✓ web 1.27.3 → 1.27.4
+   affected images: nginx:1.27.4
+   untouched images: redis:7.2-alpine
+   ```
+
+   The rollback sidecar stays on the host after a successful upgrade
+   (`<stacks_dir>/<stack>/.ctmgr-rollback.env`) and is overwritten by the
+   next upgrade — single generation, only the most recent upgrade is
+   restorable.
+
+### Failure behavior — no automatic rollback
+
+The only automatic undo is the pull failure above. After a **successful**
+pull, ctmgr never rolls back on its own — the admin decides (per
+[ADR-0005](adr/0005-upgrade-and-rollback.md)). The failure output names the
+recovery commands and preserves the sidecar:
+
+- **Deploy (`up -d`) failure** — the images are already local, so `.env`
+  stays at the new tag and the sidecar is kept:
+
+  ```
+  ✗ web deploy failed after successful pull; images are local; .env left at 1.27.4; run 'ctmgr rollback web' or fix and re-run
+  rollback sidecar kept at containers/web/.ctmgr-rollback.env
+  ```
+
+- **Verification failure** — the stack may be running mixed versions; the
+  exact recovery commands are printed and the sidecar is kept:
+
+  ```
+  ✗ web verification failed — stack may be running mixed versions; recovery: 'ctmgr rollback web' (the pre-upgrade .env is preserved) or 'ctmgr backup web' first
+  cause: image(s) in the compose file but not running: nginx:1.27.4
+  rollback sidecar kept at containers/web/.ctmgr-rollback.env
+  ```
+
+### `ctmgr rollback <stack>`
+
+Restores `.env` from the sidecar (a remote `cp` — rollback tags never enter
+a remote command, so whatever the old `.env` held is restorable), re-runs
+the same pull / `up -d` / verify core, and on success consumes the sidecar:
+
+```
+$ ctmgr rollback web
+✓ web 1.27.4 → 1.27.3
+rollback sidecar consumed
+```
+
+With no sidecar present there is nothing to restore:
+
+```
+✗ web no rollback point for web (containers/web/.ctmgr-rollback.env does not exist); only the most recent upgrade is restorable
+```
+
+On **any** rollback failure (restore, pull, deploy, verification) the
+sidecar is kept — fix the cause and re-run `ctmgr rollback <stack>`.
+
+### Tag charset rule
+
+Every tag entering a remote command must match `^[A-Za-z0-9._-]+$`
+(letters, digits, dot, underscore, dash — **no colon**). This applies to
+the new `<tag>` argument and to the stack's current `IMG_TAG` alike.
+Digest-pinned stacks are explicitly unsupported: a value containing `:`
+(a full image reference or `sha256:…`) refuses loudly before anything is
+changed:
+
+```
+✗ web refusing to upgrade: invalid tag "1.27 4": character(s) " " not allowed; tags must match ^[A-Za-z0-9._-]+ (docker tag charset; no colon — full image refs with registries are not valid IMG_TAG values); nothing was changed
+```
+
+A digest-pinned current `IMG_TAG` hits the same gate and asks you to
+`fix the .env manually first`.
+
+### Manual fallback
+
+The manual equivalent, if you ever need it: edit the stack's `.env` on the
+host (set `IMG_TAG` to the new version), run `docker compose pull` then
+`docker compose up -d` in the stack directory, and verify with
+`docker compose ps` or `ctmgr status` — until the new tag is actually
+running, status reports **DRIFT** (`no running image ends in
+:<IMG_TAG>`), and it keeps reporting drift — ctmgr will not correct it for
+you. To roll back manually, set `IMG_TAG` back to the previous version and
+repeat.

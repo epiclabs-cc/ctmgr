@@ -36,9 +36,9 @@
 - [x] local backup dir gains a hostname level (~/backups/ctmgr/<hostname>/<stack>/) — multi-host-ready local layout; legacy local backups move manually
 
 ## M4 — Upgrades & rollback
-- [ ] `ctmgr upgrade <stack> <tag>` — verify tag exists remotely, rewrite .env, pull, up -d, verify
-- [ ] `ctmgr rollback <stack>` — restore previous IMG_TAG
-- [ ] Drift warning if running tag ≠ configured tag at upgrade time
+- [x] `ctmgr upgrade <stack> <tag>` — verify tag exists remotely, rewrite .env, pull, up -d, verify — implemented as pull-as-verify ([ADR-0005](docs/adr/0005-upgrade-and-rollback.md), amended 2026-12-07): the pull IS the tag-existence check; on pull failure `.env` is restored from the `.ctmgr-rollback.env` sidecar (full copy, 0600, written before the edit) and the stack is untouched; after a successful pull, deploy/verify failures keep the sidecar and name `ctmgr rollback` (no automatic rollback); tags entering remote commands are charset-gated `^[A-Za-z0-9._-]+$` (digest-pinned stacks refuse loudly); success reports affected vs untouched image refs (v1 upgrades the IMG_TAG variable only)
+- [x] `ctmgr rollback <stack>` — restore previous IMG_TAG — restores the full `.env` from the sidecar via a remote `cp` (rollback tags never enter remote commands), re-runs the shared deploy/verify core, and consumes the sidecar on success; the sidecar is kept on every rollback failure so the rollback can be re-attempted
+- [x] Drift warning if running tag ≠ configured tag at upgrade time — advisory `advisory: stack status is drift (…); continuing` note in the upgrade output ([ADR-0003](docs/adr/0003-stack-discovery-conventions.md)), never a blocker
 
 ## M5 — Hardening & release
 - [ ] Docker SSH+DinD integration harness in CI; include SSH keepalive (deferred from M1 review M2)
