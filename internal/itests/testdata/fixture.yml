@@ -1,0 +1,40 @@
+# ADR-0008 integration harness: three services on one compose network.
+#
+#   dind     — privileged docker-in-docker standing in for the remote engine;
+#              plain TCP 2375 (DOCKER_TLS_CERTDIR="") and trusting the
+#              fixture registry as an insecure registry
+#   host     — the machine ctmgr SSHes into (alpine + sshd + docker CLI,
+#              built from ./host); its docker CLI drives the dind daemon
+#   registry — insecure registry seeded by the suite (itests/web:1.0/:2.0)
+#
+# Per-run throwaway directories are injected by the suite as env vars when
+# it invokes `docker compose` (absolute paths to temp dirs):
+#
+#   CTMGR_IT_KEYS_DIR   — holds authorized_keys, mounted read-only at /keys
+#   CTMGR_IT_STACKS_DIR — mounted at /root/containers (the stacks_dir the
+#                         fixture config names)
+services:
+  dind:
+    image: docker:28-dind
+    privileged: true
+    environment:
+      # Empty: the dind entrypoint then starts dockerd on plain
+      # tcp://0.0.0.0:2375 (with the command args appended to dockerd).
+      DOCKER_TLS_CERTDIR: ""
+    command: ["--insecure-registry=registry:5000"]
+
+  registry:
+    image: registry:2
+
+  host:
+    build: ./host
+    depends_on: [dind, registry]
+    environment:
+      DOCKER_HOST: tcp://dind:2375
+    volumes:
+      - ${CTMGR_IT_KEYS_DIR:?set CTMGR_IT_KEYS_DIR to the per-run keys dir}:/keys:ro
+      - ${CTMGR_IT_STACKS_DIR:?set CTMGR_IT_STACKS_DIR to the per-run stacks dir}:/root/containers
+    ports:
+      # Dynamic mapped port on loopback only; the suite resolves it with
+      # `docker compose port host 22` and points the fixture config at it.
+      - "127.0.0.1::22"
