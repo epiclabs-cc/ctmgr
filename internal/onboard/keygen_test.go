@@ -24,8 +24,8 @@ func TestGenerateKeyRefusesExistingFiles(t *testing.T) {
 	dir := t.TempDir()
 	for _, existing := range []string{"key", "key.pub"} {
 		path := filepath.Join(dir, "key")
-		os.Remove(path)
-		os.Remove(path + ".pub")
+		_ = os.Remove(path)
+		_ = os.Remove(path + ".pub")
 		name := path
 		if existing == "key.pub" {
 			name = path + ".pub"
