@@ -49,6 +49,7 @@ func allPass() map[string]ssh.Result {
 		"command -v docker":      {Stdout: "/usr/bin/docker\n", ExitCode: 0},
 		"docker compose version": {Stdout: "Docker Compose version v2.29.1\n", ExitCode: 0},
 		"[ -d 'containers' ]":    {ExitCode: 0},
+		"command -v tar":         {Stdout: "/usr/bin/tar\n", ExitCode: 0},
 	}
 }
 
@@ -60,12 +61,12 @@ func TestRunChecksAllPass(t *testing.T) {
 	if err != nil {
 		t.Fatalf("runChecks = %v, want nil on an all-pass run", err)
 	}
-	for _, line := range []string{"✓ whoami", "✓ docker CLI", "✓ docker compose", "✓ stacks dir"} {
+	for _, line := range []string{"✓ whoami", "✓ docker CLI", "✓ docker compose", "✓ stacks dir", "✓ tar"} {
 		if !strings.Contains(out.String(), line) {
 			t.Errorf("output %q: missing %q", out.String(), line)
 		}
 	}
-	want := []string{"whoami", "command -v docker", "docker compose version", "[ -d 'containers' ]"}
+	want := []string{"whoami", "command -v docker", "docker compose version", "[ -d 'containers' ]", "command -v tar"}
 	if len(f.ran) != len(want) {
 		t.Fatalf("ran %v, want %v", f.ran, want)
 	}
@@ -115,5 +116,21 @@ func TestRunChecksWarnDoesNotFail(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "✗ stacks dir") {
 		t.Errorf("output %q: missing the stacks-dir warning line", out.String())
+	}
+}
+
+func TestRunChecksTarWarnDoesNotFail(t *testing.T) {
+	// The tar finding is a warning too: printed with ✗ but must NOT map to a
+	// non-zero exit.
+	f := &fakeRunner{results: allPass()}
+	f.results["command -v tar"] = ssh.Result{ExitCode: 1}
+	var out strings.Builder
+	err := runChecks(context.Background(), fakeCfg(), f, &out)
+
+	if err != nil {
+		t.Fatalf("runChecks = %v, want nil (warn-only)", err)
+	}
+	if !strings.Contains(out.String(), "✗ tar") || !strings.Contains(out.String(), "backups need it") {
+		t.Errorf("output %q: missing the tar warning line", out.String())
 	}
 }

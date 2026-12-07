@@ -73,7 +73,8 @@ func allPass(f *fakeRunner) *fakeRunner {
 		expect("whoami", result(0, "ctmgr\n", "")).
 		expect("command -v docker", result(0, "/usr/bin/docker\n", "")).
 		expect("docker compose version", result(0, "Docker Compose version v2.29.1\n", "")).
-		expect("[ -d 'containers' ]", result(0, "", ""))
+		expect("[ -d 'containers' ]", result(0, "", "")).
+		expect("command -v tar", result(0, "/usr/bin/tar\n", ""))
 }
 
 func runChecks(t *testing.T, f *fakeRunner) []CheckResult {
@@ -96,8 +97,8 @@ func TestHostCheckAllPass(t *testing.T) {
 	f := allPass(newFakeRunner())
 	checks := runChecks(t, f)
 
-	if len(checks) != 4 {
-		t.Fatalf("got %d checks, want 4", len(checks))
+	if len(checks) != 5 {
+		t.Fatalf("got %d checks, want 5", len(checks))
 	}
 	for _, c := range checks {
 		if !c.OK {
@@ -112,7 +113,7 @@ func TestHostCheckAllPass(t *testing.T) {
 	}
 
 	// Order and arguments as expected.
-	want := []string{"whoami", "command -v docker", "docker compose version", "[ -d 'containers' ]"}
+	want := []string{"whoami", "command -v docker", "docker compose version", "[ -d 'containers' ]", "command -v tar"}
 	if len(f.ran) != len(want) {
 		t.Fatalf("ran %v, want %v", f.ran, want)
 	}
@@ -246,6 +247,28 @@ func TestHostCheckStacksDirWarn(t *testing.T) {
 	}
 }
 
+func TestHostCheckTarMissingIsWarnOnly(t *testing.T) {
+	// tar is a warning, not a failure: status/onboard pass without it, only
+	// backup needs it — and the warn path must not touch the exit code.
+	f := allPass(newFakeRunner()).expect("command -v tar", result(1, "", ""))
+	checks := runChecks(t, f)
+
+	c := findCheck(t, checks, "tar")
+	if c.OK {
+		t.Error("tar OK=true when missing, want false")
+	}
+	if !c.Warn {
+		t.Error("tar Warn=false, want true (non-fatal)")
+	}
+	if want := "tar not found on the remote host; backups need it"; c.Detail != want {
+		t.Errorf("Detail = %q, want %q", c.Detail, want)
+	}
+	// The warn path must NOT affect the exit code.
+	if got := ExitCode(checks); got != 0 {
+		t.Errorf("ExitCode = %d, want 0 (warn-only)", got)
+	}
+}
+
 func TestHostCheckCustomStacksDir(t *testing.T) {
 	f := allPass(newFakeRunner()).
 		expect("[ -d 'services' ]", result(1, "", "")).
@@ -274,8 +297,10 @@ func TestHostCheckQuotesStacksDir(t *testing.T) {
 	if !c.OK {
 		t.Errorf("stacks dir OK=false, detail=%q", c.Detail)
 	}
-	if got := strings.Join(f.ran[len(f.ran)-1:], ""); got != "[ -d 'my stacks' ]" {
-		t.Errorf("last command = %q, want the quoted argument", got)
+	// The stacks-dir probe stays the 4th command; the tar probe runs after
+	// it, so find the dir command in the log rather than assuming last.
+	if got := f.ran[3]; got != "[ -d 'my stacks' ]" {
+		t.Errorf("command 4 = %q, want the quoted argument", got)
 	}
 }
 
@@ -293,8 +318,8 @@ func TestHostCheckQuotesStacksDirWithSingleQuote(t *testing.T) {
 	if !c.OK {
 		t.Errorf("stacks dir OK=false, detail=%q", c.Detail)
 	}
-	if got := f.ran[len(f.ran)-1]; got != want {
-		t.Errorf("command = %q, want %q", got, want)
+	if got := f.ran[3]; got != want {
+		t.Errorf("command 4 = %q, want %q", got, want)
 	}
 }
 
