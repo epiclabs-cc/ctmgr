@@ -41,11 +41,11 @@
 - [x] Drift warning if running tag ≠ configured tag at upgrade time — advisory `advisory: stack status is drift (…); continuing` note in the upgrade output ([ADR-0003](docs/adr/0003-stack-discovery-conventions.md)), never a blocker
 
 ## M5 — Hardening & release
-- [ ] Docker SSH+DinD integration harness in CI; include SSH keepalive (deferred from M1 review M2)
-- [ ] Error-handling & SSH security review (code-reviewer pass)
-- [ ] GoReleaser + tagged v0.1.0 release, README/docs polish — reworded 2026-12-07: GoReleaser config, release workflow, and the Alpine container image are implemented and verified (see the ticked line below); the tag itself lands only after M5.4 (`self-update`) is in, since it is the final act
+- [x] Docker SSH+DinD integration harness in CI; include SSH keepalive (deferred from M1 review M2)
+- [x] Error-handling & SSH security review (code-reviewer pass) — 2 HIGH + 4 MED + 5 LOW fixed, 3 deferred (see "Deferred to v0.2.0" below)
+- [x] GoReleaser + tagged v0.1.0 release, README/docs polish — reworded 2026-12-07: GoReleaser config, release workflow, and the Alpine container image are implemented and verified (see the ticked line below); the tag itself lands only after M5.4 (`self-update`) is in, since it is the final act — tag landed 2026-12-07, release published (binaries + checksums + ghcr image, release run 47947389829)
 - [x] GoReleaser config + release workflow + container image — implemented and verified (see [ADR-0011](docs/adr/0011-publishing-and-self-update.md)): `.goreleaser.yaml` (v2 schema), `.github/workflows/release.yml`, Alpine 3.25 image on ghcr.io/epiclabs-cc/ctmgr (version + latest; amd64 + arm64), build-only docker job in CI on ordinary pushes, `deploy/compose.yml` sample; archives keep GoReleaser's default `ctmgr_<tag>_<os>_<arch>.tar.gz` naming + `checksums.txt` because `ctmgr self-update` depends on them
-- [ ] Tag `v0.1.0` — the release act itself, after this pass (self-update is in; the tag was deliberately deferred so the release includes it)
+- [x] Tag `v0.1.0` — the release act itself, after this pass (self-update is in; the tag was deliberately deferred so the release includes it) — tagged and pushed 2026-12-07; release workflow ran clean on first contact (jobs: release ✅, container ✅)
 - [x] `ctmgr self-update` — check for (and optionally install) newer published releases from GitHub epiclabs-cc/ctmgr ([ADR-0011](docs/adr/0011-publishing-and-self-update.md)); named `self-update` because `ctmgr upgrade <stack> <tag>` is the M4 stack-upgrade command — implemented via `internal/selfupdate`: install-in-place in v0.1.0 (owner decision, few users → catch issues early) with sha256 verification against GoReleaser's `checksums.txt` before any replacement, single-member extraction (path-escape entries and symlinks rejected), atomic same-filesystem rename over the running binary, `--check` dry-run, dev-build note, container caveat warning (image tag is the upgrade path), 1 MiB/200 MB response caps, `GITHUB_TOKEN` sent only to the API; stdlib only (net/http, archive/tar, compress/gzip, crypto/sha256)
 
 ## Deferred to v0.2.0 (from the M5.2 review)
