@@ -6,16 +6,10 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"os"
 	"os/exec"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/epiclabs-cc/ctmgr/internal/config"
-	"github.com/epiclabs-cc/ctmgr/internal/core"
-	"github.com/epiclabs-cc/ctmgr/internal/ssh"
 )
 
 // TestHostCheckAllGreen runs the REAL ctmgr binary against the fixture host:
@@ -53,48 +47,12 @@ func TestHostCheckAllGreen(t *testing.T) {
 // (informational: exit code 0 per ADR-0003).
 func TestStatusRealStack(t *testing.T) {
 	fx := suite(t)
-	ctx := context.Background()
 
 	// A real stack under the mounted stacks dir: image :1.0 from the
-	// suite-seeded insecure registry, kept running by a long sleep (the
-	// alpine entrypoint would exit immediately otherwise).
-	web := filepath.Join(fx.stacksDir, "web")
-	if err := os.MkdirAll(web, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	composeYML := "services:\n" +
-		"  web:\n" +
-		"    image: registry:5000/itests/web:1.0\n" +
-		"    command: [\"sleep\", \"100000000\"]\n"
-	if err := os.WriteFile(filepath.Join(web, "compose.yml"), []byte(composeYML), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(web, ".env"), []byte("IMG_TAG=1.0\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	// Deploy through the SSH layer itself, with the same strict known_hosts
-	// verification ctmgr applies (config.Load + ssh.Connect). ctmgr v1 has
-	// no deploy verb, so the test deploys the way a user's own tooling
-	// would — the exact command core.ComposeCommand builds for the stacks
-	// ctmgr manages: cd '<dir>' && docker compose -f '<file>' up -d.
-	cfg, err := config.Load(fx.cfgPath)
-	if err != nil {
-		t.Fatalf("load fixture config: %v", err)
-	}
-	client, err := ssh.Connect(ctx, cfg.Host)
-	if err != nil {
-		t.Fatalf("ssh connect: %v", err)
-	}
-	defer func() { _ = client.Close() }()
-
-	res, err := client.Run(ctx, core.ComposeCommand(cfg.StacksDir+"/web", "compose.yml", "up -d"))
-	if err != nil {
-		t.Fatalf("deploy: %v (stderr: %s)", err, strings.TrimSpace(res.Stderr))
-	}
-	if res.ExitCode != 0 {
-		t.Fatalf("deploy exit = %d, want 0 (stderr: %s)", res.ExitCode, strings.TrimSpace(res.Stderr))
-	}
+	// suite-seeded insecure registry (kept running by a long sleep — the
+	// alpine entrypoint would exit immediately otherwise), deployed through
+	// the SSH layer exactly the way a user's own tooling would.
+	deployWebStack(t, fx, "1.0")
 
 	// status: web must report OK with 1.0 configured and running. The very
 	// first invocation may race the container's visible start, hence retry.
@@ -107,12 +65,12 @@ func TestStatusRealStack(t *testing.T) {
 		t.Errorf("status after deploy shows drift or failure:\n%s", out)
 	}
 
-	// Drift: IMG_TAG now says 2.0 while 1.0 is still running. Status never
-	// auto-corrects, drift is informational (exit 0), and the row must show
-	// the configured 2.0 against the running 1.0.
-	if err := os.WriteFile(filepath.Join(web, ".env"), []byte("IMG_TAG=2.0\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	// Drift: IMG_TAG now says 2.0 while 1.0 is still running (the .env is
+	// rewritten directly on the stacks mount; the running container keeps
+	// the image it was created with). Status never auto-corrects, drift is
+	// informational (exit 0), and the row must show the configured 2.0
+	// against the running 1.0.
+	writeStackFile(t, fx, ".env", "IMG_TAG=2.0\n")
 	out, code = fx.statusRetry(t, 2)
 	if code != 0 {
 		t.Fatalf("ctmgr status (drift) exit = %d, want 0 (drift is informational)\nstdout:\n%s", code, out)
@@ -171,9 +129,17 @@ func assertRow(t *testing.T, out, stack, configured, state string) {
 // mapped ExitError or otherwise) is returned for the caller to assert.
 func (f *fixture) runBinary(t *testing.T, args ...string) (stdout, stderr string, code int) {
 	t.Helper()
+	return f.runBinaryConfig(t, f.cfgPath, args...)
+}
+
+// runBinaryConfig is runBinary with an explicit config path: the fixture
+// config, or a per-test derivative carrying stack overrides (see
+// stackBackupOverrideConfig in e2e_test.go).
+func (f *fixture) runBinaryConfig(t *testing.T, cfgPath string, args ...string) (stdout, stderr string, code int) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	full := append([]string{"--config", f.cfgPath}, args...)
+	full := append([]string{"--config", cfgPath}, args...)
 	cmd := exec.CommandContext(ctx, f.binPath, full...)
 	var so, se bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &so, &se
