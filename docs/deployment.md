@@ -3,11 +3,11 @@
 A step-by-step guide to getting ctmgr running against one container host.
 
 **Current scope:** ctmgr is pre-alpha (v0.1 is the tagged-release target, see
-[TODO.md](../TODO.md)). Today the CLI ships exactly two operational commands:
-`ctmgr host check` and `ctmgr status`. Backups (M3) and upgrades/rollback (M4)
-do not exist yet, and there are no tagged releases yet (GoReleaser is M5);
-CI-built binaries exist today — see step 2. Everything below is
-about what works now.
+[TODO.md](../TODO.md)). Today the CLI ships three operational commands:
+`ctmgr host check`, `ctmgr status`, and `ctmgr backup` (section 7 below).
+Upgrades/rollback (M4) do not exist yet, and there are no tagged releases yet
+(GoReleaser is M5); CI-built binaries exist today — see step 2. Everything
+below is about what works now.
 
 ## 1. Prerequisites
 
@@ -292,7 +292,115 @@ so and points at `host check`:
 ctmgr: stacks dir "containers" not found on the remote host — run 'ctmgr host check' to diagnose
 ```
 
-## 7. Troubleshooting quick reference
+## 7. Backups
+
+`ctmgr backup <stack>` backs up one stack; `ctmgr backup --all` backs up
+every stack discovered under `stacks_dir` (one at a time, sequential, one
+result line per stack). What is backed up is the **stack directory on the
+container host** — the compose file and `.env`, tarred on the host and
+pulled to the control host ([ADR-0004](adr/0004-backup-model.md)).
+
+Two modes, per stack:
+
+- **`live`** (the default) — tar the stack directory **while the stack keeps
+  running**. Fast, best-effort consistency.
+- **`stop-start`** — `docker compose stop`, tar while the stack is down,
+  then `docker compose up -d` and verify at least one container is running
+  again (one automatic retry).
+
+Which mode for which stack: **databases need more than a live tar** — either
+the `stop-start` mode or the database's own dump tooling (`pg_dump`,
+`mysqldump`, …) scheduled alongside ctmgr. The ADR-0004 caveat, verbatim in
+spirit: *a running database backed up live should be restored via its own
+dump tools, not by restoring the tarball alone.* Stateless stacks are what
+the live mode is for.
+
+### Configuring backups
+
+Defaults are applied for anything left unset; per-stack overrides inherit
+unset fields from the top level:
+
+```yaml
+backup:                           # optional section; values shown are the defaults
+  dir: ~/backups/ctmgr            # local backup dir on the CONTROL host (~ expanded locally)
+  remote_dir: ~/backups/ctmgr     # backup dir on the CONTAINER host (~ expanded by the remote shell)
+  mode: live                      # "live" or "stop-start"
+  keep_remote: 7                  # tarballs kept per stack on the container host
+  timezone: local                 # "local", "UTC", or an IANA zone name (e.g. "Europe/Berlin")
+stacks:
+  db:                             # a per-stack override; unset fields inherit
+    backup:
+      mode: stop-start
+      keep_remote: 3
+```
+
+Notes on the two directory knobs:
+
+- `backup.dir` is a **local** path: a leading `~` is expanded against the
+  control host's user at load time.
+- `backup.remote_dir` is a **remote** path: its leading `~` must reach the
+  remote shell unexpanded, so it is **never expanded at load time** and is
+  embedded unquoted into remote commands. It is therefore strictly
+  allowlisted (letters, digits, dot, underscore, slash, an optional leading
+  `~`, never starting with `-`) — a path outside that charset is rejected at
+  load time rather than quoted ([ADR-0010](adr/0010-streaming-seam.md)).
+- `ctmgr backup --mode stop-start` (or `--mode live`) forces the mode for
+  that one run only, overriding the config — including per-stack overrides.
+
+A `keep_remote: 0` is treated as unset (it inherits the default 7); keeping
+zero remote copies is not expressible in v1.
+
+### What lands where
+
+Tarball name: `<hostname>_<stack>_<YYYYMMDD>-<HHmm>.tar.gz`, e.g.
+`host1_web_20261207-0905.tar.gz`. The hostname comes from the container
+host (`uname -n`, sanitized — remote output is untrusted); the timestamp
+follows `backup.timezone`, so the same instant names differently under
+different zones. Two copies of every tarball:
+
+- **On the container host:** `backup.remote_dir/<tarball>`, created by the
+  remote tar. Retention applies here.
+- **On the control host:** `<backup.dir>/<stack>/<tarball>` — the pulled
+  copy, written `0600` in a `0700` directory. **The tarball contains
+  plaintext secrets from `.env`; keep both copies private.**
+
+The pull streams the remote file over the SSH exec channel (a `cat`
+through `Runner.Stream` — no SCP, see [ADR-0010](adr/0010-streaming-seam.md))
+and the pulled file's gzip header is verified before the backup is reported
+good.
+
+### Retention
+
+- **On the container host:** the newest `keep_remote` tarballs **per stack**
+  are kept; older ones are pruned (oldest first). Prune failures are
+  warnings on a successful backup, never errors.
+- **On the control host:** everything pulled is kept — **local copies are
+  never auto-deleted in v1** ([ADR-0004](adr/0004-backup-model.md)); disk
+  management there is the admin's until a later policy change.
+
+### When things go wrong
+
+- **A backup of the same minute already exists** (possible after a DST
+  fall-back repeats a wall-clock minute, or two runs race): the command
+  fails loudly — `backup already exists for this minute; retry in a
+  minute` — and never overwrites.
+- **stop-start, and the stack does not come back up** (a failed restart
+  after one automatic retry): the backup itself already succeeded, and the
+  failure line names the safety-net tarball — a stack left down is never
+  silent ([ADR-0004](adr/0004-backup-model.md)):
+
+  ```
+  $ ctmgr backup db
+  ✗ db STACK MAY BE DOWN — the stack was stopped for the backup but did not come back up (exit 1: …)
+  the backup itself succeeded: the local tarball is safe at /home/you/backups/ctmgr/db/host1_db_20261207-0905.tar.gz; a remote copy is at ~/backups/ctmgr/host1_db_20261207-0905.tar.gz
+  0 ok, 1 failed
+  ```
+
+  The local tarball stays on disk (it is the safety net — fix the stack
+  with `docker compose up -d` in the stack directory, then check
+  `ctmgr status`).
+
+## 8. Troubleshooting quick reference
 
 | Symptom (message you see) | Likely cause | Fix |
 | --- | --- | --- |
@@ -312,7 +420,7 @@ ctmgr: stacks dir "containers" not found on the remote host — run 'ctmgr host 
 | `docker CLI not found on the remote host; install Docker` | Docker not installed / not on PATH for that user | Install Docker on the container host |
 | `docker compose plugin not found; install the compose plugin` | Compose plugin missing | Install the compose plugin |
 
-## 8. Updating / verifying a stack manually
+## 9. Updating / verifying a stack manually
 
 `ctmgr` does not perform upgrades yet — that is the M4 feature
 (`ctmgr upgrade` / `ctmgr rollback`, see [TODO.md](../TODO.md) and
