@@ -86,7 +86,7 @@ func discoverStacks(ctx context.Context, r ssh.Runner, stacksDir string) ([]stac
 
 	cands := make([]stackCandidate, 0, len(lines))
 	for _, name := range lines {
-		cf, err := probeComposeFile(ctx, r, stacksDir, name)
+		cf, err := probeComposeFile(ctx, r, stacksDir+"/"+name)
 		if err != nil {
 			return nil, err
 		}
@@ -102,24 +102,35 @@ func discoverStacks(ctx context.Context, r ssh.Runner, stacksDir string) ([]stac
 	return cands, nil
 }
 
+// ComposeFile asks the remote host which compose file the stack directory
+// holds, preferring compose.yml over docker-compose.yml (ADR-0003). It
+// returns the bare file name ("compose.yml", "docker-compose.yml"), or ""
+// when the directory holds neither (a plain directory, not a stack). It is
+// the exact probe discovery uses, exported for callers that address one
+// known stack directory directly (e.g. backup's stop-start mode) so the
+// picking rule lives in exactly one place.
+func ComposeFile(ctx context.Context, r ssh.Runner, stackDir string) (string, error) {
+	return probeComposeFile(ctx, r, stackDir)
+}
+
 // probeComposeFile asks the remote host which compose file a directory holds,
-// preferring compose.yml (ADR-0003). Both paths are built from stacksDir and
-// the candidate name and each is single-quoted, so any remote-derived
-// characters arrive at the shell inert. No match, or a non-zero exit, returns
-// "" (a plain directory): the exit code only means "[ -f ...] saw nothing" —
-// the shell has no reason to fail here, so anything else is treated the same.
-func probeComposeFile(ctx context.Context, r ssh.Runner, stacksDir, name string) (string, error) {
+// preferring compose.yml (ADR-0003). Both paths are built from stackDir and
+// each is single-quoted, so any remote-derived characters arrive at the
+// shell inert. No match, or a non-zero exit, returns "" (a plain directory):
+// the exit code only means "[ -f ...] saw nothing" — the shell has no reason
+// to fail here, so anything else is treated the same.
+func probeComposeFile(ctx context.Context, r ssh.Runner, stackDir string) (string, error) {
 	cmd := fmt.Sprintf(
 		"if [ -f %s ]; then echo compose.yml; elif [ -f %s ]; then echo docker-compose.yml; fi",
-		ssh.QuotePOSIX(stacksDir+"/"+name+"/compose.yml"),
-		ssh.QuotePOSIX(stacksDir+"/"+name+"/docker-compose.yml"),
+		ssh.QuotePOSIX(stackDir+"/compose.yml"),
+		ssh.QuotePOSIX(stackDir+"/docker-compose.yml"),
 	)
 	res, err := r.Run(ctx, cmd)
 	if err != nil {
-		return "", fmt.Errorf("probe compose file in %s/%s: %w", stacksDir, name, err)
+		return "", fmt.Errorf("probe compose file in %s: %w", stackDir, err)
 	}
 	if res.Truncated {
-		return "", truncatedErr("compose-file probe in " + stacksDir + "/" + name)
+		return "", truncatedErr("compose-file probe in " + stackDir)
 	}
 	switch strings.TrimSpace(res.Stdout) {
 	case "compose.yml", "docker-compose.yml":

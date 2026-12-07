@@ -10,6 +10,44 @@ import (
 	"github.com/epiclabs-cc/ctmgr/internal/ssh"
 )
 
+func TestComposeFileExportedProbe(t *testing.T) {
+	// The exported ComposeFile is the discovery probe under another name:
+	// compose.yml preferred (ADR-0003), docker-compose.yml as fallback, ""
+	// for a plain directory. The exact probe command is the contract.
+	const probe = "if [ -f 'containers/web/compose.yml' ]; then echo compose.yml; elif [ -f 'containers/web/docker-compose.yml' ]; then echo docker-compose.yml; fi"
+
+	t.Run("prefers compose.yml", func(t *testing.T) {
+		f := newFakeRunner().expect(probe, result(0, "compose.yml\n", ""))
+		cf, err := ComposeFile(context.Background(), f, "containers/web")
+		if err != nil || cf != "compose.yml" {
+			t.Errorf("ComposeFile = (%q, %v), want compose.yml", cf, err)
+		}
+		if len(f.ran) != 1 || f.ran[0] != probe {
+			t.Errorf("ran %v, want exactly the discovery probe command", f.ran)
+		}
+	})
+	t.Run("falls back to docker-compose.yml", func(t *testing.T) {
+		f := newFakeRunner().expect(probe, result(0, "docker-compose.yml\n", ""))
+		cf, err := ComposeFile(context.Background(), f, "containers/web")
+		if err != nil || cf != "docker-compose.yml" {
+			t.Errorf("ComposeFile = (%q, %v), want docker-compose.yml", cf, err)
+		}
+	})
+	t.Run("no compose file", func(t *testing.T) {
+		f := newFakeRunner().expect(probe, result(0, "", ""))
+		cf, err := ComposeFile(context.Background(), f, "containers/web")
+		if err != nil || cf != "" {
+			t.Errorf("ComposeFile = (%q, %v), want (\"\", nil)", cf, err)
+		}
+	})
+	t.Run("transport error surfaces", func(t *testing.T) {
+		f := newFakeRunner().expectErr(probe, errors.New("session closed"))
+		if _, err := ComposeFile(context.Background(), f, "containers/web"); err == nil || !strings.Contains(err.Error(), "session closed") {
+			t.Errorf("err = %v, want the transport failure", err)
+		}
+	})
+}
+
 func TestDiscoverStacksBothComposeFiles(t *testing.T) {
 	f := newFakeRunner().
 		expect("ls -1 'containers'", result(0, "web\napi\n", "")).

@@ -26,6 +26,7 @@ import (
 // transfer), optionally followed by an error or a non-zero Result.
 type fakeRunner struct {
 	results     map[string]ssh.Result
+	once        map[string][]ssh.Result
 	errs        map[string]error
 	streamBytes map[string][]byte
 	streamErrs  map[string]error
@@ -36,6 +37,7 @@ type fakeRunner struct {
 func newFakeRunner() *fakeRunner {
 	return &fakeRunner{
 		results:     map[string]ssh.Result{},
+		once:        map[string][]ssh.Result{},
 		errs:        map[string]error{},
 		streamBytes: map[string][]byte{},
 		streamErrs:  map[string]error{},
@@ -50,6 +52,16 @@ func (f *fakeRunner) expect(cmd string, res ssh.Result) *fakeRunner {
 
 func (f *fakeRunner) expectErr(cmd string, err error) *fakeRunner {
 	f.errs[cmd] = err
+	return f
+}
+
+// expectOnce queues a one-shot result for cmd: the next Run call matching
+// cmd consumes it; later calls fall through to the static canned results
+// (and then to the unexpected-command error). Lets one command vary across
+// repeated calls — e.g. the stop-start ps verification, which must see an
+// empty first answer drive the retry and a running second answer pass.
+func (f *fakeRunner) expectOnce(cmd string, res ssh.Result) *fakeRunner {
+	f.once[cmd] = append(f.once[cmd], res)
 	return f
 }
 
@@ -74,6 +86,10 @@ func (f *fakeRunner) Run(_ context.Context, cmd string) (ssh.Result, error) {
 	f.ran = append(f.ran, cmd)
 	if err, ok := f.errs[cmd]; ok {
 		return ssh.Result{}, err
+	}
+	if q, ok := f.once[cmd]; ok && len(q) > 0 {
+		f.once[cmd] = q[1:]
+		return q[0], nil
 	}
 	if res, ok := f.results[cmd]; ok {
 		return res, nil
@@ -266,47 +282,6 @@ func TestRunHappyPath(t *testing.T) {
 	wantDetail := fmt.Sprintf("backup of web ok: pulled host1_web_20261207-0905.tar.gz; 1 tarball(s), %d bytes total locally", len(gz))
 	if res.Detail != wantDetail {
 		t.Errorf("Detail = %q, want %q", res.Detail, wantDetail)
-	}
-}
-
-func TestRunStopStartNotImplemented(t *testing.T) {
-	// The interim guard: a stop-start config must fail loudly, before any
-	// remote command — a database stack must never be silently live-tarred.
-	cfg := testCfg(t)
-	cfg.Backup.Mode = config.ModeStopStart
-	f := newFakeRunner()
-
-	res, err := Run(context.Background(), f, cfg, "web")
-	if err == nil {
-		t.Fatal("Run = nil error, want the loud not-implemented error")
-	}
-	if res.State != StateError {
-		t.Errorf("State = %v, want error", res.State)
-	}
-	if !strings.Contains(err.Error(), "stop-start mode is not implemented yet") ||
-		!strings.Contains(err.Error(), "set mode: live for web") {
-		t.Errorf("err = %v, want the loud message naming the fix", err)
-	}
-	if len(f.ran) != 0 {
-		t.Errorf("ran %v, want no commands at all (the guard fires before any remote call)", f.ran)
-	}
-}
-
-func TestRunStopStartPerStackOverride(t *testing.T) {
-	// A per-stack mode override must reach the same guard: only web is
-	// stop-start; the effective (merged) mode decides.
-	cfg := testCfg(t)
-	cfg.Stacks = map[string]config.StackConfig{
-		"web": {Backup: &config.BackupConfig{Mode: config.ModeStopStart}},
-	}
-	f := newFakeRunner()
-
-	res, err := Run(context.Background(), f, cfg, "web")
-	if err == nil || !strings.Contains(err.Error(), "stop-start mode is not implemented yet") {
-		t.Fatalf("Run = (%v, %v), want the loud not-implemented error", res, err)
-	}
-	if len(f.ran) != 0 {
-		t.Errorf("ran %v, want no commands at all", f.ran)
 	}
 }
 

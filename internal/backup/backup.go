@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/epiclabs-cc/ctmgr/internal/config"
+	"github.com/epiclabs-cc/ctmgr/internal/core"
 	"github.com/epiclabs-cc/ctmgr/internal/ssh"
 )
 
@@ -23,9 +24,12 @@ const (
 	StateOK ResultState = iota
 	// StateError: the backup failed; err carries the cause.
 	StateError
-	// StateStackDown is reserved for the stop-tar-start mode: a stack left
-	// down after a failed restart must never be silent (ADR-0004). It is
-	// introduced together with that mode.
+	// StateStackDown: stop-start mode completed the backup, but the stack
+	// did not come back up after the restart (one automatic retry
+	// exhausted). The local tarball is the safety net and the Detail names
+	// it and the remote copy loudly — a stack left down must never be
+	// silent (ADR-0004). Callers must treat this as a failure (exit 1).
+	StateStackDown
 )
 
 // String renders the state for human output.
@@ -35,6 +39,8 @@ func (s ResultState) String() string {
 		return "ok"
 	case StateError:
 		return "error"
+	case StateStackDown:
+		return "stack-down"
 	default:
 		return fmt.Sprintf("ResultState(%d)", int(s))
 	}
@@ -87,9 +93,12 @@ type tarOutcome struct {
 //   - live (the default): tar the stack directory on the container host
 //     while it keeps running, pull the tarball through Stream, verify the
 //     gzip header, then enforce remote retention (liveBackup).
-//   - stop-start: not implemented yet — it errors loudly rather than
-//     silently live-tarring a database stack (the real stop-tar-start flow
-//     lands with M3).
+//   - stop-start: stop the stack's containers, run the same tar/pull/verify
+//     core, then bring the stack back up and verify it is running again
+//     (stopStartBackup). A stack that will not come back up is never
+//     silent: the Result is StateStackDown with a loud Detail naming the
+//     local tarball (the safety net) and the remote copy. Drift is
+//     advisory here and never blocks the backup (ADR-0003).
 //
 // cfg must be a config the caller loaded (defaults applied); stack names a
 // stack discovered under stacks_dir, and hostname output from the host are
@@ -163,12 +172,175 @@ func liveBackup(ctx context.Context, r ssh.Runner, spec backupSpec) (Result, err
 	return Result{Stack: spec.stack, State: StateOK, Detail: joinDetail(out.summary, out.warnings...)}, nil
 }
 
-// stopStartBackup is the stop-tar-start mode. It is not implemented yet: it
-// fails loudly so a configured stop-start stack is never silently backed up
-// live (ADR-0004 — a database caught mid-write by a live tar is worse than a
-// refused backup).
-func stopStartBackup(_ context.Context, _ ssh.Runner, _ config.Config, spec backupSpec) (Result, error) {
-	return Result{Stack: spec.stack, State: StateError}, fmt.Errorf("backup %s: stop-start mode is not implemented yet; set mode: live for %s", spec.stack, spec.stack)
+// stopStartBackup is the stop-tar-start mode (ADR-0004): stop the stack's
+// containers so the tarball is consistent, run the same tar/pull/verify/
+// retention core as the live mode, then bring the stack back up and verify
+// it is actually running again.
+//
+// Order is deliberate:
+//
+//  1. resolve the compose file (the discovery probe, exported as
+//     core.ComposeFile — compose.yml preferred, ADR-0003);
+//  2. drift advisory — informational only, never a blocker (ADR-0003);
+//  3. `docker compose stop` — a failure aborts BEFORE any tar: no remote
+//     file, no local file, and the stack keeps running as it was;
+//  4. the shared tar/pull/verify/retention core, while the stack is down —
+//     a failure here brings the stack back up best-effort before the loud
+//     error (a stopped stack is never left behind silently, ADR-0004);
+//  5. `docker compose up -d`, then 6. `docker compose ps` must report at
+//     least one running container. One failed attempt (a failed up, or a
+//     ps that reports nothing) buys ONE automatic retry; still failing →
+//     Result{State: StateStackDown} with a Detail that states STACK MAY BE
+//     DOWN and names the local tarball (the safety net, already pulled and
+//     verified) and the remote copy. The local file is never deleted on
+//     this path.
+func stopStartBackup(ctx context.Context, r ssh.Runner, cfg config.Config, spec backupSpec) (Result, error) {
+	res := Result{Stack: spec.stack, State: StateError}
+	stackDir := spec.stacksDir + "/" + spec.stack
+
+	// 1. Resolve the compose file. "" means the directory holds neither
+	// compose file: not a stack directory, nothing to stop or back up.
+	composeFile, err := core.ComposeFile(ctx, r, stackDir)
+	if err != nil {
+		return res, fmt.Errorf("backup %s: cannot probe the compose file in %s: %w", spec.stack, stackDir, err)
+	}
+	if composeFile == "" {
+		return res, fmt.Errorf("backup %s: no compose.yml or docker-compose.yml in %s; not a stack directory", spec.stack, stackDir)
+	}
+
+	// 2. Drift advisory — appended to Detail, never blocks (ADR-0003).
+	advisory := driftAdvisory(ctx, r, cfg, spec.stack)
+
+	// 3. Stop the stack before any tar. Quoting: stackDir is config- and
+	// discovery-derived (QuotePOSIX'd), composeFile is one of two literals
+	// the probe echoed — quoted anyway, per the standing rule.
+	if err := runCompose(ctx, r, stackDir, composeFile, "stop"); err != nil {
+		return res, fmt.Errorf("backup %s: docker compose stop failed; nothing was backed up and the stack is unchanged: %w", spec.stack, err)
+	}
+
+	// 4. The shared tar/pull/verify/retention core, stack stopped.
+	out, tarErr := tarPullRetain(ctx, r, spec)
+	if tarErr != nil {
+		// The stack is DOWN here and the backup failed: never leave it
+		// behind silently (ADR-0004). Bring it back up best-effort; the
+		// backup failure stays the headline.
+		if upErr := runCompose(ctx, r, stackDir, composeFile, "up -d"); upErr != nil {
+			return res, fmt.Errorf("backup %s: %w; the stack was stopped for the backup and COULD NOT be brought back up (STACK MAY BE DOWN — run `docker compose up -d` manually in %s): %v",
+				spec.stack, tarErr, stackDir, upErr)
+		}
+		return res, fmt.Errorf("backup %s: %w (the stack was stopped for the backup and has been brought back up)", spec.stack, tarErr)
+	}
+
+	// 5+6. Bring the stack back up and verify it is running again.
+	if err := restartAndVerify(ctx, r, stackDir, composeFile); err != nil {
+		res.State = StateStackDown
+		res.Detail = joinDetail(
+			fmt.Sprintf("backup of %s: STACK MAY BE DOWN — the stack was stopped for the backup but did not come back up (%v)", spec.stack, err),
+			fmt.Sprintf("the backup itself succeeded: the local tarball is safe at %s; a remote copy is at %s", out.localPath, out.remotePath),
+		)
+		if len(out.warnings) > 0 || advisory != "" {
+			rest := append(append([]string{}, out.warnings...), advisory)
+			res.Detail = joinDetail(res.Detail, rest...)
+		}
+		return res, nil
+	}
+
+	return Result{
+		Stack:  spec.stack,
+		State:  StateOK,
+		Detail: joinDetail(out.summary, append(out.warnings, advisory)...),
+	}, nil
+}
+
+// composeCmd renders one `docker compose` invocation for the stack. Both
+// paths are QuotePOSIX-quoted: stackDir is config- and discovery-derived,
+// composeFile a probe-echoed literal — quoting is the standing rule for
+// anything that travels into a remote command.
+func composeCmd(stackDir, composeFile, verb string) string {
+	return fmt.Sprintf("docker compose --project-directory %s -f %s %s",
+		ssh.QuotePOSIX(stackDir), ssh.QuotePOSIX(composeFile), verb)
+}
+
+// runCompose runs one `docker compose` verb for the stack and maps a failure
+// (transport, truncation, non-zero exit) to a loud error carrying the
+// remote's own stderr.
+func runCompose(ctx context.Context, r ssh.Runner, stackDir, composeFile, verb string) error {
+	res, err := r.Run(ctx, composeCmd(stackDir, composeFile, verb))
+	switch {
+	case err != nil:
+		return err
+	case res.Truncated:
+		// Truncated is an error, never a shrug: a clipped diagnostic is not
+		// a verified outcome.
+		return fmt.Errorf("remote output truncated; retry")
+	case res.ExitCode != 0:
+		return fmt.Errorf("exit %d: %s", res.ExitCode, strings.TrimSpace(res.Stderr))
+	}
+	return nil
+}
+
+// verifyRunning asks compose whether the stack is running again. It reuses
+// core.RunningImages (same command and parsing rules as status); "running"
+// means at least one container reported. Empty output is a verification
+// FAILURE here, not a valid state: a stack that came back with nothing
+// running is exactly the loud failure stop-start exists to catch.
+func verifyRunning(ctx context.Context, r ssh.Runner, stackDir, composeFile string) (bool, error) {
+	imgs, err := core.RunningImages(ctx, r, stackDir, composeFile)
+	if err != nil {
+		return false, err
+	}
+	return len(imgs) > 0, nil
+}
+
+// restartAndVerify brings the stack back up and verifies it is running: up
+// -d, then ps must report at least one container. A failed up skips the ps
+// (the attempt failed on its own terms) and a ps that reports nothing (or
+// fails) both buy ONE automatic retry; a second failure returns the last
+// cause for the caller's loud stack-down Detail.
+func restartAndVerify(ctx context.Context, r ssh.Runner, stackDir, composeFile string) error {
+	var lastErr error
+	for attempt := 0; attempt < 2; attempt++ {
+		if err := runCompose(ctx, r, stackDir, composeFile, "up -d"); err != nil {
+			lastErr = err
+			continue
+		}
+		running, err := verifyRunning(ctx, r, stackDir, composeFile)
+		switch {
+		case err != nil:
+			lastErr = err
+		case !running:
+			lastErr = fmt.Errorf("docker compose ps reports no running containers")
+		default:
+			return nil
+		}
+	}
+	return lastErr
+}
+
+// driftAdvisory runs the status probe for this one stack and returns an
+// advisory Detail line when the stack is not in its configured state —
+// DRIFT, UNCONFIGURED (ADR-0003: both are informational), or a probe that
+// failed outright (a broken status probe must not block a backup either).
+// "" means "no advisory". It reuses core.StackStatuses with a filter, so the
+// drift rules live in exactly one place.
+func driftAdvisory(ctx context.Context, r ssh.Runner, cfg config.Config, stack string) string {
+	stats, err := core.StackStatuses(ctx, r, cfg, stack)
+	switch {
+	case err != nil:
+		return "advisory: drift check skipped: " + err.Error()
+	case len(stats) != 1:
+		return "advisory: drift check skipped: stack not found by the status probe"
+	}
+	switch st := stats[0]; st.State {
+	case core.StateDrift:
+		return "advisory: drift detected: " + st.Detail
+	case core.StateUnconfigured:
+		return "advisory: " + st.Detail
+	case core.StateError:
+		return "advisory: drift check failed: " + st.Detail
+	default:
+		return "" // StateOK: no advisory
+	}
 }
 
 // tarPullRetain is the shared core of both backup modes: read the container
