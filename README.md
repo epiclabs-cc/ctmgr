@@ -66,3 +66,35 @@ host:
 ```
 ssh-keyscan -p 2222 host.example.com >> ~/.ssh/known_hosts
 ```
+
+## Status
+
+`ctmgr status` lists every stack in the configured `stacks_dir` and compares
+the configured image tag with what is actually running:
+
+```
+$ ctmgr status
+STACK     CONFIGURED  RUNNING    STATE
+nginx     1.27.4      1.27.4     OK
+grafana   11.3.0      11.2.2     DRIFT
+  ↳ no running image ends in :11.3.0
+pihole    -           2024.07    UNCONFIGURED
+```
+
+The RUNNING column shows the tag portion of each running image (or its
+digest form, e.g. `sha256:...`, for digest-pinned images), and non-OK rows
+are followed by an indented detail line explaining why.
+
+A stack is in `drift` when no running image ends in `:<IMG_TAG>` — this
+covers both a stale running tag and images running by digest. Drift is
+informational: the command still exits 0, because nothing needs fixing
+right now. `unconfigured` rows (missing `.env` or `IMG_TAG`) and `error`
+rows make the command exit 1. ctmgr never changes anything to resolve
+drift — status only reports (see
+[ADR-0003](docs/adr/0003-stack-discovery-conventions.md)).
+
+Stack conventions:
+
+- one directory per stack under `stacks_dir`,
+- `compose.yml` (preferred) or `docker-compose.yml` in the stack root,
+- `.env` with `IMG_TAG` in the stack root.

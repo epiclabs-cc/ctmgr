@@ -16,9 +16,9 @@
 - [x] `ctmgr host check` — connectivity + engine CLI presence probe (whoami, docker, docker compose, stacks-dir warning)
 
 ## M2 — Stack discovery & status
-- [ ] Scan stacks dir (configurable, default `containers/`) for compose.yml/docker-compose.yml
-- [ ] Parse .env → IMG_TAG; read running image digests via docker compose ps / inspect
-- [ ] `ctmgr status` — table: stack, configured tag, running tag(s), drift flag
+- [x] Scan stacks dir (configurable, default `containers/`) for compose.yml/docker-compose.yml — quoted ls -1 + per-candidate file probe, compose.yml preferred, missing dir → actionable sentinel
+- [x] Parse .env → IMG_TAG; read running image digests via docker compose ps / inspect — untrusted-input parsing (quotes/CRLF/export/last-wins); compose ps --format json, array + NDJSON shapes, last-colon image rule
+- [x] `ctmgr status` — table: stack, configured tag, running tag(s), drift flag — drift = no running image ends in :IMG_TAG; drift exits 0, unconfigured/error exit 1; --stack filter
 
 ## M3 — Backups
 - [ ] `ctmgr backup <stack|--all>` — live tar mode (remote tar → local backup dir)
