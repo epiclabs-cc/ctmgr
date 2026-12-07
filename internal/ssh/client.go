@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/crypto/ssh"
@@ -51,6 +52,20 @@ type Client struct {
 	// path; tests inject a fake here so Run's concurrency-sensitive logic
 	// can be exercised offline (ADR-0008).
 	newSession func() (session, error)
+
+	// keepaliveInterval is how often the connection monitor probes the
+	// peer. Connect sets defaultKeepaliveInterval; tests may override it
+	// before the monitor goroutine starts. Always-on, no config surface
+	// in v1 (review M2).
+	keepaliveInterval time.Duration
+	// done is closed exactly once, by Close, to stop the keepalive monitor
+	// and any in-flight probe goroutine. Tests that build a Client directly
+	// without Connect leave it nil; such a Client has no monitor.
+	done chan struct{}
+	// closeOnce makes Close idempotent and safe to call from both the
+	// caller and the keepalive monitor's dead-peer path.
+	closeOnce sync.Once
+	closeErr  error
 }
 
 // session is the slice of *ssh.Session that Run needs, expressed as methods
@@ -79,7 +94,12 @@ var _ Runner = (*Client)(nil)
 
 // Connect dials the configured host with public-key auth and strict
 // known_hosts host-key verification (no blind trust-on-first-use). The
-// connect timeout comes from ctx's deadline, defaulting to 10s.
+// connect timeout comes from ctx's deadline, defaulting to 10s. After a
+// successful handshake it starts the always-on keepalive monitor, which
+// probes the peer every keepaliveInterval (30s, fixed in v1) and
+// self-closes the Client if the peer goes silently dead (see
+// keepaliveLoop); until then the only signal was a hung half-open TCP
+// connection.
 func Connect(ctx context.Context, hc config.HostConfig) (*Client, error) {
 	keyBytes, err := os.ReadFile(hc.Key)
 	if err != nil {
@@ -133,7 +153,13 @@ func Connect(ctx context.Context, hc config.HostConfig) (*Client, error) {
 	// Handshake done: clear the deadline so normal command traffic is not
 	// cut off by it.
 	_ = conn.SetDeadline(time.Time{})
-	return &Client{client: ssh.NewClient(cconn, chans, reqs)}, nil
+	c := &Client{
+		client:            ssh.NewClient(cconn, chans, reqs),
+		keepaliveInterval: defaultKeepaliveInterval,
+		done:              make(chan struct{}),
+	}
+	go c.keepaliveLoop()
+	return c, nil
 }
 
 // Run executes cmd on the remote host, capturing stdout, stderr, and the
@@ -179,8 +205,6 @@ func (c *Client) exec(ctx context.Context, cmd string, stdoutW io.Writer, stderr
 	if err := ctx.Err(); err != nil {
 		return Result{}, err
 	}
-	// SSH keepalive (client.SendRequest keepalive@openssh.com) is deferred to
-	// M5 hardening.
 	ctx, cancelRun := withDefaultTimeout(ctx)
 	defer cancelRun()
 	newSession := c.newSession
@@ -328,12 +352,22 @@ func commandResult(cmd string, stdout, stderr *cappedBuffer, err error) (Result,
 	return res, fmt.Errorf("ssh: command %q failed: %w; stderr: %s", cmd, err, strings.TrimSpace(res.Stderr))
 }
 
-// Close closes the underlying SSH connection.
+// Close closes the underlying SSH connection and stops the keepalive
+// monitor. It is idempotent (safe to call more than once) and safe to call
+// from the monitor itself on the dead-peer path: the first call closes the
+// done channel — unblocking the monitor and any in-flight probe goroutine —
+// and closes the connection, so in-flight Run/Stream operations return
+// promptly with connection errors; later calls return the first result.
 func (c *Client) Close() error {
-	if c.client == nil {
-		return nil
-	}
-	return c.client.Close()
+	c.closeOnce.Do(func() {
+		if c.done != nil {
+			close(c.done)
+		}
+		if c.client != nil {
+			c.closeErr = c.client.Close()
+		}
+	})
+	return c.closeErr
 }
 
 // hostPort splits "host" or "host:port" into its parts, defaulting the port
