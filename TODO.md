@@ -20,6 +20,9 @@
 - [x] Parse .env → IMG_TAG; read running image digests via docker compose ps / inspect — untrusted-input parsing (quotes/CRLF/export/last-wins); compose ps --format json, array + NDJSON shapes, last-colon image rule
 - [x] `ctmgr status` — table: stack, configured tag, running tag(s), drift flag — drift = no running image ends in :IMG_TAG; drift exits 0, unconfigured/error exit 1; --stack filter
 
+## M2.5 — Binary artifacts (pulled forward from M5)
+- [x] CI build job: stamped linux/amd64 + linux/arm64 artifacts on every push to main (GoReleaser and tagged releases remain in M5)
+
 ## M3 — Backups
 - [ ] `ctmgr backup <stack|--all>` — live tar mode (remote tar → local backup dir)
 - [ ] stop-tar-start mode with restart-failure handling

@@ -5,7 +5,8 @@ A step-by-step guide to getting ctmgr running against one container host.
 **Current scope:** ctmgr is pre-alpha (v0.1 is the tagged-release target, see
 [TODO.md](../TODO.md)). Today the CLI ships exactly two operational commands:
 `ctmgr host check` and `ctmgr status`. Backups (M3) and upgrades/rollback (M4)
-do not exist yet; neither do published binaries (M5). Everything below is
+do not exist yet, and there are no tagged releases yet (GoReleaser is M5);
+CI-built binaries exist today — see step 2. Everything below is
 about what works now.
 
 ## 1. Prerequisites
@@ -35,8 +36,43 @@ SSH key access — there is no application-level auth yet, see
 
 ## 2. Get the binary
 
-There are no published binaries yet — releases via GoReleaser are planned for
-M5 ([TODO.md](../TODO.md)). Build from source:
+Three routes; the first two need no Go toolchain on the control host.
+
+**From CI artifacts (no Go toolchain needed).** Every push to `main`
+cross-compiles ctmgr and uploads a `ctmgr-binaries` artifact containing
+`ctmgr-linux-amd64` and `ctmgr-linux-arm64`, both stamped with the commit
+they were built from (`ctmgr version 0.0.0-dev.<sha>`). Download it from the
+newest green run on `main` (command verified end-to-end — it produced a
+working binary printing `ctmgr version 0.0.0-dev.a1a6157`):
+
+```console
+$ gh run download "$(gh run list --branch main --limit 1 --json databaseId --jq '.[0].databaseId')" \
+    -n ctmgr-binaries -D ctmgr-artifacts
+$ chmod +x ctmgr-artifacts/*
+$ sudo mv ctmgr-artifacts/ctmgr-linux-amd64 /usr/local/bin/ctmgr   # arm64: use ctmgr-linux-arm64
+```
+
+The same artifact is available from the GitHub Actions UI: pick the run →
+Artifacts → `ctmgr-binaries`. Verify the stamp — the sha printed must match
+the run's commit:
+
+```console
+$ ctmgr version
+ctmgr version 0.0.0-dev.a1a6157
+```
+
+Tagged, GoReleaser-produced releases remain future work (M5,
+[TODO.md](../TODO.md)).
+
+**Iterating on the build machine.** With Go installed, build straight into a
+`PATH` directory — `~/.local/bin` is typically on `PATH`, and every rebuild
+just overwrites the binary:
+
+```console
+$ go build -o ~/.local/bin/ctmgr ./cmd/ctmgr
+```
+
+**From source** (to inspect or modify the code first):
 
 ```console
 $ git clone https://github.com/epiclabs-cc/ctmgr
@@ -51,8 +87,8 @@ $ ./ctmgr version
 ctmgr version dev
 ```
 
-`dev` is the version baked into source builds; release builds will stamp it at
-build time. (`ctmgr --version` works too.)
+`dev` is the version baked into plain source builds; CI builds stamp the
+commit at build time (see above). (`ctmgr --version` works too.)
 
 ## 3. Set up SSH access
 
