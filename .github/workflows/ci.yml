@@ -75,6 +75,7 @@ jobs:
           file: Dockerfile
           platforms: linux/amd64
           load: true
+          tags: ctmgr:ci
       - name: Smoke-check the image
         run: docker run --rm ctmgr:ci version
 
