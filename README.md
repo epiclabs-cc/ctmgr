@@ -67,6 +67,8 @@ host:
 ssh-keyscan -p 2222 host.example.com >> ~/.ssh/known_hosts
 ```
 
+See [docs/deployment.md](docs/deployment.md) for a step-by-step single-host deployment guide.
+
 ## Status
 
 `ctmgr status` lists every stack in the configured `stacks_dir` and compares
