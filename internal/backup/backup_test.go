@@ -283,6 +283,11 @@ func TestRunHappyPath(t *testing.T) {
 	if res.Detail != wantDetail {
 		t.Errorf("Detail = %q, want %q", res.Detail, wantDetail)
 	}
+
+	// LocalPath names the pulled tarball on the local machine.
+	if res.LocalPath != lp {
+		t.Errorf("LocalPath = %q, want %q", res.LocalPath, lp)
+	}
 }
 
 func TestRunUnknownModeIsLoud(t *testing.T) {
@@ -322,6 +327,10 @@ func TestRunTarFailure(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "Cannot open: No such file or directory") {
 		t.Errorf("err = %v, want the remote stderr tail", err)
+	}
+	// A failure before any pull leaves no tarball behind: LocalPath stays "".
+	if res.LocalPath != "" {
+		t.Errorf("LocalPath = %q, want empty on the error path", res.LocalPath)
 	}
 
 	// A failed tar means no pull: no cat was ever issued.

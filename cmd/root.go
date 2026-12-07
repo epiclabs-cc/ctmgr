@@ -48,8 +48,12 @@ func Execute(version string) error {
 func init() {
 	rootCmd.PersistentFlags().StringVar(&cfgFile, "config", "",
 		"config file path (default: $CTMGR_CONFIG or ~/.config/ctmgr/config.yaml)")
-	rootCmd.AddCommand(hostCmd, statusCmd, initCmd, sshkeygenCmd, versionCmd)
+	rootCmd.AddCommand(hostCmd, statusCmd, initCmd, sshkeygenCmd, backupCmd, versionCmd)
 	hostCmd.AddCommand(hostCheckCmd)
 	statusCmd.Flags().StringVar(&statusStack, "stack", "",
 		"limit the report to a single stack (by directory name)")
+	backupCmd.Flags().BoolVar(&backupAll, "all", false,
+		"back up every stack discovered under stacks_dir")
+	backupCmd.Flags().StringVar(&backupMode, "mode", "",
+		`backup mode to force: "live" or "stop-start" (overrides backup.mode and every stacks.<name>.backup.mode in the config for this run)`)
 }

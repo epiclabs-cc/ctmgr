@@ -130,6 +130,9 @@ func TestRunStopStartHappyPath(t *testing.T) {
 	if res.Detail != wantDetail {
 		t.Errorf("Detail = %q, want %q", res.Detail, wantDetail)
 	}
+	if res.LocalPath != lp {
+		t.Errorf("LocalPath = %q, want %q", res.LocalPath, lp)
+	}
 }
 
 func TestRunStopStartNoComposeFile(t *testing.T) {
@@ -395,6 +398,12 @@ func TestRunStopStartEmptyPsTwiceIsStackDown(t *testing.T) {
 		t.Errorf("Detail = %q, want the remote copy named", res.Detail)
 	}
 
+	// The stack-down Result carries LocalPath so cmd can print the safety
+	// net's path (the safety-net print) without re-parsing Detail.
+	if res.LocalPath != localTarball(cfg) {
+		t.Errorf("LocalPath = %q, want %q (the safety net)", res.LocalPath, localTarball(cfg))
+	}
+
 	// THE safety net: the local file must still exist, with its bytes.
 	data, statErr := os.ReadFile(localTarball(cfg))
 	if statErr != nil {
@@ -441,6 +450,9 @@ func TestRunStopStartUpFailsTwiceIsStackDown(t *testing.T) {
 	}
 	if !strings.Contains(res.Detail, "up: daemon error") {
 		t.Errorf("Detail = %q, want the last up failure carried for diagnosis", res.Detail)
+	}
+	if res.LocalPath != localTarball(cfg) {
+		t.Errorf("LocalPath = %q, want %q (the safety net)", res.LocalPath, localTarball(cfg))
 	}
 	// Exactly two up -d calls; the only ps is the pre-stop status probe.
 	if got := countCmd(f.ran, cmdUp); got != 2 {

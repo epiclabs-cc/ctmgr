@@ -258,6 +258,29 @@ stacks:
 	}
 }
 
+func TestOverrideBackupModeWinsOverEverything(t *testing.T) {
+	// A CLI --mode flag overrides both the top-level backup.mode and every
+	// per-stack stacks.<name>.backup.mode override.
+	cfg := Config{
+		Backup: BackupConfig{Mode: ModeStopStart},
+		Stacks: map[string]StackConfig{
+			"web": {Backup: &BackupConfig{Mode: ModeStopStart, KeepRemote: 3}},
+			"api": {}, // no backup override at all
+		},
+	}
+	cfg.OverrideBackupMode(ModeLive)
+	if got := cfg.EffectiveBackup("web"); got.Mode != ModeLive {
+		t.Errorf("EffectiveBackup(web).Mode = %q, want %q (per-stack override cleared)", got.Mode, ModeLive)
+	}
+	if got := cfg.EffectiveBackup("api"); got.Mode != ModeLive {
+		t.Errorf("EffectiveBackup(api).Mode = %q, want %q", got.Mode, ModeLive)
+	}
+	// Non-mode override fields survive the clearing.
+	if got := cfg.EffectiveBackup("web").KeepRemote; got != 3 {
+		t.Errorf("EffectiveBackup(web).KeepRemote = %d, want 3 (only mode is cleared)", got)
+	}
+}
+
 func TestValidateRemoteDir(t *testing.T) {
 	valid := []string{
 		"~/backups/ctmgr",

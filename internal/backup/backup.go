@@ -49,11 +49,14 @@ func (s ResultState) String() string {
 // Result is one stack's backup outcome. Detail carries the human-readable
 // summary line (tarball name, local count and size) plus any best-effort
 // warnings (e.g. retention failures), one per line; callers print it
-// verbatim.
+// verbatim. LocalPath is the pulled tarball's path on the local machine
+// ("" when no tarball was produced — every error path leaves none behind
+// except the stack-down path, where it names the safety net).
 type Result struct {
-	Stack  string
-	State  ResultState
-	Detail string
+	Stack     string
+	State     ResultState
+	Detail    string
+	LocalPath string
 }
 
 // stackNameRe is the allowlist for stack names entering this package: a
@@ -169,7 +172,12 @@ func liveBackup(ctx context.Context, r ssh.Runner, spec backupSpec) (Result, err
 	if err != nil {
 		return Result{Stack: spec.stack, State: StateError}, err
 	}
-	return Result{Stack: spec.stack, State: StateOK, Detail: joinDetail(out.summary, out.warnings...)}, nil
+	return Result{
+		Stack:     spec.stack,
+		State:     StateOK,
+		Detail:    joinDetail(out.summary, out.warnings...),
+		LocalPath: out.localPath,
+	}, nil
 }
 
 // stopStartBackup is the stop-tar-start mode (ADR-0004): stop the stack's
@@ -234,6 +242,9 @@ func stopStartBackup(ctx context.Context, r ssh.Runner, cfg config.Config, spec 
 	// 5+6. Bring the stack back up and verify it is running again.
 	if err := restartAndVerify(ctx, r, stackDir, composeFile); err != nil {
 		res.State = StateStackDown
+		// The safety net: the pulled tarball exists and stays — name it in
+		// LocalPath so cmd can print the path even though Detail is long.
+		res.LocalPath = out.localPath
 		res.Detail = joinDetail(
 			fmt.Sprintf("backup of %s: STACK MAY BE DOWN — the stack was stopped for the backup but did not come back up (%v)", spec.stack, err),
 			fmt.Sprintf("the backup itself succeeded: the local tarball is safe at %s; a remote copy is at %s", out.localPath, out.remotePath),
@@ -246,9 +257,10 @@ func stopStartBackup(ctx context.Context, r ssh.Runner, cfg config.Config, spec 
 	}
 
 	return Result{
-		Stack:  spec.stack,
-		State:  StateOK,
-		Detail: joinDetail(out.summary, append(out.warnings, advisory)...),
+		Stack:     spec.stack,
+		State:     StateOK,
+		Detail:    joinDetail(out.summary, append(out.warnings, advisory)...),
+		LocalPath: out.localPath,
 	}, nil
 }
 

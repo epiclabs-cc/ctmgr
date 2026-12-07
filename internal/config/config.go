@@ -488,6 +488,24 @@ func (c Config) EffectiveBackup(stack string) BackupConfig {
 	return merged
 }
 
+// OverrideBackupMode forces mode as the effective backup mode for EVERY
+// stack in the config: the top-level backup.mode is set and every
+// stacks.<name>.backup.mode override is cleared. A CLI --mode flag wins over
+// any config choice, including a per-stack one. Exported so cmd applies the
+// flag through the same rule the config layer owns (one home for it).
+func (c *Config) OverrideBackupMode(mode string) {
+	c.Backup.Mode = mode
+	for name, sc := range c.Stacks {
+		if sc.Backup == nil {
+			continue
+		}
+		o := *sc.Backup
+		o.Mode = ""
+		sc.Backup = &o
+		c.Stacks[name] = sc
+	}
+}
+
 // ExpandPath expands a leading ~ to the user's home directory. Exported so
 // other packages resolve ~ paths the same way config does.
 func ExpandPath(p string) (string, error) {
