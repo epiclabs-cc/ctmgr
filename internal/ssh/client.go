@@ -10,6 +10,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/crypto/ssh"
@@ -23,9 +24,21 @@ const connectTimeout = 10 * time.Second
 
 // defaultRunTimeout bounds Run when the caller's context carries no deadline,
 // so a hung remote command invoked with a bare Background context cannot
-// block forever. Callers running long remote operations (M2/M3 backups) must
-// set their own ctx deadline, which then takes precedence.
+// block forever. It applies to Run only (quick commands): Stream is exempt —
+// a long transfer is legitimate, and its liveness signal is progress, not a
+// wall-clock cap (see defaultStreamIdleTimeout). Callers running long remote
+// operations (M2/M3 backups) must set their own ctx deadline, which then
+// takes precedence.
 const defaultRunTimeout = 5 * time.Minute
+
+// defaultStreamIdleTimeout is Stream's liveness bound: when no stdout byte
+// arrives for this long, the remote is presumed stalled and the stream is
+// canceled — a silent remote still cannot hang the caller forever (the
+// CWE-400 concern Run's fixed timeout answers), while a slow-but-alive
+// transfer runs as long as it keeps making progress. Connect sets it on
+// every Client; tests may override the field to inject a tiny interval.
+// Callers wanting a hard total limit set their own ctx deadline.
+const defaultStreamIdleTimeout = 5 * time.Minute
 
 // maxOutput caps each captured stream at 8 MiB (CWE-770): beyond the cap the
 // bytes are discarded from the Result, but the stream is always drained so a
@@ -58,6 +71,12 @@ type Client struct {
 	// before the monitor goroutine starts. Always-on, no config surface
 	// in v1 (review M2).
 	keepaliveInterval time.Duration
+	// streamIdleTimeout is Stream's idle timeout: the stream is canceled
+	// when no stdout byte has arrived for this long. Connect sets
+	// defaultStreamIdleTimeout; tests may override it before the stream
+	// starts. A zero value (Clients built outside Connect) resolves to the
+	// default (see effectiveIdleTimeout).
+	streamIdleTimeout time.Duration
 	// done is closed exactly once, by Close, to stop the keepalive monitor
 	// and any in-flight probe goroutine. Tests that build a Client directly
 	// without Connect leave it nil; such a Client has no monitor.
@@ -156,6 +175,7 @@ func Connect(ctx context.Context, hc config.HostConfig) (*Client, error) {
 	c := &Client{
 		client:            ssh.NewClient(cconn, chans, reqs),
 		keepaliveInterval: defaultKeepaliveInterval,
+		streamIdleTimeout: defaultStreamIdleTimeout,
 		done:              make(chan struct{}),
 	}
 	go c.keepaliveLoop()
@@ -172,10 +192,13 @@ func Connect(ctx context.Context, hc config.HostConfig) (*Client, error) {
 // When ctx carries no deadline, Run applies a default 5-minute timeout so a
 // hung command invoked with a bare Background context cannot block forever;
 // callers running long remote operations must set their own ctx deadline,
-// which takes precedence. Each captured stream is capped at 8 MiB (see
-// Result.Truncated); file transfers must use Stream (Runner's doc comment,
-// ADR-0004), never Run.
+// which takes precedence. Stream is exempt from this fixed cap: its
+// liveness signal is progress, not total duration (see Stream). Each
+// captured stream is capped at 8 MiB (see Result.Truncated); file transfers
+// must use Stream (Runner's doc comment, ADR-0004), never Run.
 func (c *Client) Run(ctx context.Context, cmd string) (Result, error) {
+	ctx, cancelRun := withDefaultTimeout(ctx)
+	defer cancelRun()
 	var stdout, stderr cappedBuffer
 	return c.exec(ctx, cmd, &stdout, &stderr)
 }
@@ -188,25 +211,127 @@ func (c *Client) Run(ctx context.Context, cmd string) (Result, error) {
 // command and stderr, and cancellation closes the session and returns the
 // wrapped ctx error — unless the command already finished, whose result then
 // wins. The returned Result's Stdout is always empty: the bytes went to w.
+//
+// Stream is exempt from Run's fixed 5-minute default: a transfer's total
+// duration is unbounded, and progress — bytes flowing to w — is the
+// liveness signal. When ctx carries no deadline, Stream watches for
+// progress instead: if no stdout byte arrives for streamIdleTimeout (5m,
+// fixed in v1), the stream is canceled and the error names the idle
+// timeout, so a silent remote cannot hang the caller forever (CWE-400)
+// while a slow-but-alive transfer runs as long as it keeps making progress.
+// Callers wanting a hard total limit set their own ctx deadline, which then
+// wins outright and disables the idle watch.
 func (c *Client) Stream(ctx context.Context, cmd string, stdout io.Writer) (Result, error) {
 	if stdout == nil {
 		return Result{}, fmt.Errorf("ssh: stream %q: nil stdout writer", cmd)
 	}
 	var stderr cappedBuffer
-	return c.exec(ctx, cmd, stdout, &stderr)
+	if _, ok := ctx.Deadline(); ok {
+		// The caller set a deadline: their choice is the hard limit and
+		// wins outright — an idle watch could only ever fire second, so
+		// none is started.
+		return c.exec(ctx, cmd, stdout, &stderr)
+	}
+	return c.streamIdleWatched(ctx, cmd, stdout, &stderr)
+}
+
+// progressWriter tracks the time of the last successful Write, so the idle
+// monitor can tell a slow stream from a stalled one. x/crypto's stdout copy
+// goroutine writes sequentially (one Write at a time), so the write path
+// needs no lock; the monitor reads the timestamp atomically (sync/atomic).
+// The wrapped writer's errors surface unchanged — progress tracking must
+// never mask a failing disk.
+type progressWriter struct {
+	w    io.Writer
+	last atomic.Int64 // unix nanos of the last successful Write
+}
+
+func newProgressWriter(w io.Writer) *progressWriter {
+	p := &progressWriter{w: w}
+	p.last.Store(time.Now().UnixNano())
+	return p
+}
+
+func (p *progressWriter) Write(b []byte) (int, error) {
+	n, err := p.w.Write(b)
+	if err == nil {
+		p.last.Store(time.Now().UnixNano())
+	}
+	return n, err
+}
+
+// effectiveIdleTimeout resolves the stream idle timeout for Clients built
+// outside Connect (tests): a zero field means the default.
+func (c *Client) effectiveIdleTimeout() time.Duration {
+	if c.streamIdleTimeout <= 0 {
+		return defaultStreamIdleTimeout
+	}
+	return c.streamIdleTimeout
+}
+
+// streamIdleWatched is Stream's deadline-less path: stdout is wrapped in a
+// progress writer and a monitor goroutine — started with the stream,
+// joined before Stream returns — cancels the derived context when no byte
+// has arrived for the idle timeout. The cancel goes through the usual
+// cancellation path (session closed, Wait goroutine reaped, completed
+// result still preferred), and the returned error names the real cause
+// instead of a bare "context canceled". A stream that never delivers a
+// byte is caught by the first idle check too: silence is not liveness.
+func (c *Client) streamIdleWatched(ctx context.Context, cmd string, stdout io.Writer, stderr *cappedBuffer) (Result, error) {
+	idle := c.effectiveIdleTimeout()
+	pw := newProgressWriter(stdout)
+	runCtx, cancel := context.WithCancel(ctx)
+	fired := make(chan struct{}) // closed iff the monitor canceled for idleness
+	monitorDone := make(chan struct{})
+	go func() {
+		defer close(monitorDone)
+		tick := idle / 2
+		if tick <= 0 {
+			tick = time.Millisecond
+		}
+		t := time.NewTicker(tick)
+		defer t.Stop()
+		for {
+			select {
+			case <-runCtx.Done():
+				return
+			case <-t.C:
+				if time.Since(time.Unix(0, pw.last.Load())) > idle {
+					close(fired)
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+
+	res, err := c.exec(runCtx, cmd, pw, stderr)
+	cancel()
+	<-monitorDone
+	select {
+	case <-fired:
+		// The idle watch canceled the stream and the command did not
+		// complete on its own (the completed-result-preferred rule leaves
+		// err nil there): name the situation. A concurrently canceled
+		// caller ctx keeps the caller's own error instead.
+		if err != nil && ctx.Err() == nil {
+			err = fmt.Errorf("ssh: %q: no output for %s (idle timeout)", cmd, idle)
+		}
+	default:
+	}
+	return res, err
 }
 
 // exec is the shared execution path of Run and Stream: it starts cmd with
 // stdout written to stdoutW and stderr captured into stderrCap, then awaits
 // completion with the shared cancellation/reaping semantics. Callers pass
-// their own capture choice: Run harvests stdout from a cappedBuffer, Stream
-// hands the caller's writer straight to the session.
+// their own capture choice AND their own context discipline: Run wraps a
+// deadline-less ctx in defaultRunTimeout, Stream passes either the caller's
+// deadline or its idle-watched derived context (see streamIdleWatched).
 func (c *Client) exec(ctx context.Context, cmd string, stdoutW io.Writer, stderrCap *cappedBuffer) (Result, error) {
 	if err := ctx.Err(); err != nil {
 		return Result{}, err
 	}
-	ctx, cancelRun := withDefaultTimeout(ctx)
-	defer cancelRun()
 	newSession := c.newSession
 	if newSession == nil {
 		newSession = func() (session, error) {

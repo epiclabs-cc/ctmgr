@@ -38,6 +38,9 @@ type Runner interface {
 	// Stream runs cmd remotely with stdout written incrementally to w.
 	// stdout is never buffered in memory; stderr is captured (capped like
 	// Run). Result.Truncated reports stderr clipping; large stdout is
-	// expected here and never reported as truncation.
+	// expected here and never reported as truncation. Stream has no fixed
+	// total-duration cap: progress (bytes flowing) is the liveness signal,
+	// so on a deadline-less ctx a silent remote is cut by an idle timeout
+	// instead — a slow-but-alive transfer runs as long as it needs.
 	Stream(ctx context.Context, cmd string, stdout io.Writer) (Result, error)
 }

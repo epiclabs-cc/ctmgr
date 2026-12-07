@@ -495,6 +495,216 @@ func TestStreamNilWriter(t *testing.T) {
 	}
 }
 
+// errWriter always fails with its sentinel: the caller-side "disk full".
+type errWriter struct{ err error }
+
+func (e *errWriter) Write([]byte) (int, error) { return 0, e.err }
+
+func TestStreamIdleTimeoutDefaults(t *testing.T) {
+	// Stream's idle default is 5m (the same bound Run's fixed cap used to
+	// impose), and a Client built outside Connect resolves a zero field to
+	// that default.
+	if defaultStreamIdleTimeout != 5*time.Minute {
+		t.Errorf("defaultStreamIdleTimeout = %v, want 5m", defaultStreamIdleTimeout)
+	}
+	c := &Client{}
+	if got := c.effectiveIdleTimeout(); got != defaultStreamIdleTimeout {
+		t.Errorf("zero-field Client idle timeout = %v, want the default %v", got, defaultStreamIdleTimeout)
+	}
+}
+
+func TestStreamIdleTimeoutLetsSlowTransferFinish(t *testing.T) {
+	// M5.2 review M3: Stream's liveness signal is progress, not a
+	// wall-clock cap. With a 200ms idle timeout, a remote that delivers a
+	// byte every 50ms for ~300ms must complete: the gaps never reach the
+	// timeout, so the watch never fires — under the old fixed 5-minute cap
+	// this shape was fine too, but a SLOW transfer (each byte 10s apart)
+	// would have failed forever. The injected interval just makes the
+	// point in milliseconds.
+	f := newFakeSession()
+	gate := make(chan struct{})
+	f.waitGate = gate
+	started := make(chan struct{})
+	f.onStart = func() { close(started) }
+
+	c := clientWith(f)
+	c.streamIdleTimeout = 200 * time.Millisecond
+
+	ch := make(chan runOut, 1)
+	var buf bytes.Buffer
+	go func() {
+		res, err := c.Stream(context.Background(), "cat slow.tar.gz", &buf)
+		ch <- runOut{res, err}
+	}()
+	<-started
+	for i := 0; i < 6; i++ { // ~300ms total: 6 bytes, one every 50ms
+		if _, err := f.stdoutW.Write([]byte{'x'}); err != nil {
+			t.Fatalf("write %d: %v", i, err)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	close(gate)
+
+	o := <-ch
+	if o.err != nil {
+		t.Fatalf("Stream = %v, want success (progress keeps the idle watch quiet)", o.err)
+	}
+	if buf.Len() != 6 {
+		t.Errorf("streamed %d bytes, want 6", buf.Len())
+	}
+	if o.res.Stdout != "" {
+		t.Errorf("Result.Stdout = %q, want empty (never buffered)", o.res.Stdout)
+	}
+}
+
+func TestStreamIdleTimeoutFiresOnStalledStream(t *testing.T) {
+	// A stream that goes silent — a few bytes, then nothing, forever — must
+	// be cut by the idle watch: the error names the idle timeout and the
+	// command, the session is torn down, and no goroutine leaks. Silence is
+	// not liveness: the original CWE-400 concern survives the cap's removal.
+	before := runtime.NumGoroutine()
+
+	f := newFakeSession()
+	f.closeGate = true // Wait unblocks only via Close: a genuinely stuck session
+	f.waitErr = errors.New("session aborted by close")
+	started := make(chan struct{})
+	f.onStart = func() { close(started) }
+
+	c := clientWith(f)
+	c.streamIdleTimeout = 200 * time.Millisecond
+
+	ch := make(chan runOut, 1)
+	var buf bytes.Buffer
+	go func() {
+		res, err := c.Stream(context.Background(), "cat stalled.tar.gz", &buf)
+		ch <- runOut{res, err}
+	}()
+	<-started
+	if _, err := f.stdoutW.Write([]byte("a few")); err != nil { // then silence
+		t.Fatalf("write: %v", err)
+	}
+
+	began := time.Now()
+	var o runOut
+	select {
+	case o = <-ch:
+	case <-time.After(10 * c.streamIdleTimeout):
+		t.Fatal("Stream did not return; the idle watch never fired")
+	}
+	if elapsed := time.Since(began); elapsed > 10*c.streamIdleTimeout {
+		t.Errorf("Stream returned after %v, want within a few idle intervals (200ms)", elapsed)
+	}
+	if o.err == nil {
+		t.Fatal("Stream = nil error, want the idle-timeout error")
+	}
+	if !strings.Contains(o.err.Error(), `ssh: "cat stalled.tar.gz": no output for 200ms (idle timeout)`) {
+		t.Errorf("error = %v, want the idle-timeout error naming the command", o.err)
+	}
+	if (o.res != Result{}) {
+		t.Errorf("res = %+v, want empty on the cancellation path", o.res)
+	}
+	// The existing cancellation path applied: the session was closed.
+	select {
+	case <-f.closed:
+	default:
+		t.Error("session was not closed by the idle timeout")
+	}
+	settleGoroutines(t, before)
+}
+
+func TestStreamCallerDeadlineSkipsIdleWatch(t *testing.T) {
+	// A caller-set deadline is the hard limit and wins outright: no idle
+	// monitor may fire first. A stalled stream with a 500ms caller deadline
+	// and a (would-fire-at-~100ms) idle timeout must return the CALLER's
+	// deadline error — proof the idle watch never started.
+	f := newFakeSession()
+	f.closeGate = true
+	f.waitErr = errors.New("session aborted by close")
+	started := make(chan struct{})
+	f.onStart = func() { close(started) }
+
+	c := clientWith(f)
+	c.streamIdleTimeout = 50 * time.Millisecond
+
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	ch := make(chan runOut, 1)
+	var buf bytes.Buffer
+	go func() {
+		res, err := c.Stream(ctx, "cat stalled.tar.gz", &buf)
+		ch <- runOut{res, err}
+	}()
+	<-started
+	if _, err := f.stdoutW.Write([]byte("a few")); err != nil { // then silence
+		t.Fatalf("write: %v", err)
+	}
+
+	var o runOut
+	select {
+	case o = <-ch:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Stream did not return at the caller's deadline")
+	}
+	if !errors.Is(o.err, context.DeadlineExceeded) {
+		t.Fatalf("Stream = %v, want the caller's deadline error (the idle watch must not fire)", o.err)
+	}
+	if strings.Contains(o.err.Error(), "idle timeout") {
+		t.Errorf("error = %v, want no idle-timeout wording (no monitor on a deadline ctx)", o.err)
+	}
+}
+
+func TestStreamSurfacesCallerWriteErrors(t *testing.T) {
+	// The progress wrapper must be invisible on the error path: a caller
+	// writer that fails (disk full) has its error surfaced unchanged — the
+	// stream's liveness tracking must never mask a failing disk.
+	sentinel := errors.New("disk full")
+	f := newFakeSession()
+	gate := make(chan struct{})
+	f.waitGate = gate
+	started := make(chan struct{})
+	f.onStart = func() { close(started) }
+
+	c := clientWith(f)
+	ch := make(chan runOut, 1)
+	go func() {
+		res, err := c.Stream(context.Background(), "cat big.tar.gz", &errWriter{err: sentinel})
+		ch <- runOut{res, err}
+	}()
+	<-started
+	n, err := f.stdoutW.Write([]byte("some bytes"))
+	close(gate)
+
+	if n != 0 || !errors.Is(err, sentinel) {
+		t.Errorf("write through the progress wrapper = (%d, %v), want (0, disk full) unchanged", n, err)
+	}
+	o := <-ch
+	if o.err != nil {
+		t.Fatalf("Stream = %v, want the session's own outcome (nil) — the write error belongs to the writer", o.err)
+	}
+}
+
+func TestProgressWriterTracksProgressAtomically(t *testing.T) {
+	// A successful write advances the liveness timestamp; a failed one is
+	// not progress and must not move it.
+	pw := newProgressWriter(io.Discard)
+	t0 := pw.last.Load()
+	if _, err := pw.Write([]byte("progress")); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	if pw.last.Load() == t0 {
+		t.Error("successful write did not advance the progress timestamp")
+	}
+
+	failing := newProgressWriter(&errWriter{err: errors.New("disk full")})
+	t1 := failing.last.Load()
+	if _, err := failing.Write([]byte("no progress")); err == nil {
+		t.Fatal("failing writer returned nil error")
+	}
+	if failing.last.Load() != t1 {
+		t.Error("failed write advanced the progress timestamp; a failed write is not progress")
+	}
+}
+
 func TestRunPrefersCompletedResultOverCancel(t *testing.T) {
 	// The command finishes at the same instant ctx is canceled: the
 	// completed result must win, deterministically, on every run.
