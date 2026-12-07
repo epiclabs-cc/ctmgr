@@ -406,6 +406,14 @@ good.
   with `docker compose up -d` in the stack directory, then check
   `ctmgr status`).
 
+### Listing local backups
+
+`ctmgr list backups` lists every backup pulled to this machine, grouped per
+stack, with sizes and timestamps. `ctmgr list backups <stack>` narrows to one
+stack. The listing is purely local — it needs no SSH connection and works
+when the container host is unreachable. An empty result (no backups yet) is
+informational, not an error.
+
 ## 8. Troubleshooting quick reference
 
 | Symptom (message you see) | Likely cause | Fix |
