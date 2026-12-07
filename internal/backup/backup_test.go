@@ -21,6 +21,11 @@ import (
 // command string, unexpected commands fail the test, and every command is
 // recorded in order so callers can assert the full sequence.
 //
+// Like the real ssh.Client, a command whose context is already done fails
+// with the wrapped ctx error before any canned answer — so a test that
+// cancels the caller's ctx mid-flow exercises exactly what production
+// would see.
+//
 // Stream is canned separately: streamBytes are written to the caller's
 // writer (real bytes, so the 0600 file/gzip assertions exercise the actual
 // transfer), optionally followed by an error or a non-zero Result.
@@ -32,6 +37,10 @@ type fakeRunner struct {
 	streamErrs  map[string]error
 	streamRes   map[string]ssh.Result
 	ran         []string
+	// onCmd, when set, runs when a command (Run or Stream) is issued,
+	// before the ctx check — e.g. to cancel the caller's ctx as a keepalive
+	// dead-peer self-close would, mid-flow.
+	onCmd func(cmd string)
 }
 
 func newFakeRunner() *fakeRunner {
@@ -82,8 +91,14 @@ func (f *fakeRunner) expectStreamRes(cmd string, data []byte, res ssh.Result) *f
 	return f
 }
 
-func (f *fakeRunner) Run(_ context.Context, cmd string) (ssh.Result, error) {
+func (f *fakeRunner) Run(ctx context.Context, cmd string) (ssh.Result, error) {
 	f.ran = append(f.ran, cmd)
+	if f.onCmd != nil {
+		f.onCmd(cmd)
+	}
+	if err := ctx.Err(); err != nil {
+		return ssh.Result{}, fmt.Errorf("ssh: %q: %w", cmd, err)
+	}
 	if err, ok := f.errs[cmd]; ok {
 		return ssh.Result{}, err
 	}
@@ -97,8 +112,14 @@ func (f *fakeRunner) Run(_ context.Context, cmd string) (ssh.Result, error) {
 	return ssh.Result{}, errors.New("fakeRunner: unexpected command: " + cmd)
 }
 
-func (f *fakeRunner) Stream(_ context.Context, cmd string, w io.Writer) (ssh.Result, error) {
+func (f *fakeRunner) Stream(ctx context.Context, cmd string, w io.Writer) (ssh.Result, error) {
 	f.ran = append(f.ran, cmd)
+	if f.onCmd != nil {
+		f.onCmd(cmd)
+	}
+	if err := ctx.Err(); err != nil {
+		return ssh.Result{}, fmt.Errorf("ssh: %q: %w", cmd, err)
+	}
 	if data, ok := f.streamBytes[cmd]; ok {
 		if _, err := w.Write(data); err != nil {
 			return ssh.Result{}, fmt.Errorf("fakeRunner: writing canned bytes: %w", err)

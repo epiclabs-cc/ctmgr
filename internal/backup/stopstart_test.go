@@ -574,3 +574,168 @@ func countCmd(ran []string, cmd string) int {
 	}
 	return n
 }
+
+// TestRunStopStartRecoverySurvivesCallerCancel pins M5.2 review M4: the
+// caller's ctx is canceled while the stack is stopped and the tar fails —
+// as SIGINT or a keepalive dead-peer self-close would — and the best-effort
+// recovery `up -d` must STILL be issued (on its independent, 2-minute-
+// bounded context) and succeed. Previously the recovery ran on the canceled
+// ctx and failed instantly: the ADR-promised automatic restart was dead
+// exactly when it mattered most. The injected failure is the tar command
+// whose runner call cancels the caller ctx and returns the wrapped ctx
+// error, exactly what the real ssh.Client does on a dead context.
+func TestRunStopStartRecoverySurvivesCallerCancel(t *testing.T) {
+	pinNow(t, fixedAt)
+	cfg := stopStartCfg(t)
+	psOut := psLine("nginx:1.2.3")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	f := stopStartBase(envIMGTag, psOut).
+		expect(cmdStop, result(0, "", "")).
+		expect(cmdUname, result(0, "host1\n", "")).
+		expect(cmdMkdir, result(0, "", "")).
+		expect(cmdProbe, result(1, "", "")).
+		expect(cmdUp, result(0, "", "")) // the recovery restart, on its own context
+	f.onCmd = func(cmd string) {
+		if cmd == cmdTar { // the "connection dies" mid-backup
+			cancel()
+		}
+	}
+
+	res, err := Run(ctx, f, cfg, "web")
+	if err == nil {
+		t.Fatal("Run = nil error, want the tar failure as the headline")
+	}
+	// The recovery up -d WAS issued despite the canceled caller ctx, and it
+	// succeeded: the error says the stack came back up, loudly about the
+	// backup failure but not about the stack.
+	if got := countCmd(f.ran, cmdUp); got != 1 {
+		t.Fatalf("up -d issued %d times, want exactly the one recovery restart", got)
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("err = %v, want it to wrap context.Canceled (the tar died with the ctx)", err)
+	}
+	if !strings.Contains(err.Error(), "tar failed") {
+		t.Errorf("err = %v, want the tar failure as the headline", err)
+	}
+	if !strings.Contains(err.Error(), "the stack was stopped for the backup and has been brought back up") {
+		t.Errorf("err = %v, want the recovery-succeeded notice", err)
+	}
+	if strings.Contains(err.Error(), "COULD NOT be brought back up") {
+		t.Errorf("err = %v, want no stack-down warning (the recovery worked)", err)
+	}
+	if res.State != StateError {
+		t.Errorf("State = %v, want error", res.State)
+	}
+	// The tar failed, so no tarball exists anywhere: the honest outcome.
+	if res.LocalPath != "" {
+		t.Errorf("LocalPath = %q, want empty (no tarball was produced)", res.LocalPath)
+	}
+	if _, statErr := os.Stat(localTarball(cfg)); !os.IsNotExist(statErr) {
+		t.Errorf("local tarball exists after the failed tar (stat err %v), want none", statErr)
+	}
+}
+
+// TestRunStopStartRecoveryFailsAfterCancelStillLoud: even when the caller's
+// ctx is canceled AND the recovery restart itself fails (on its independent
+// context — the canned `up -d` failure proves the attempt ran on a live
+// ctx, not the canceled one), the error is loud: STACK MAY BE DOWN and the
+// manual `docker compose up -d` guidance. A dead SSH connection fails the
+// recovery the same way — the manual command remains the fallback.
+func TestRunStopStartRecoveryFailsAfterCancelStillLoud(t *testing.T) {
+	pinNow(t, fixedAt)
+	cfg := stopStartCfg(t)
+	psOut := psLine("nginx:1.2.3")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	f := stopStartBase(envIMGTag, psOut).
+		expect(cmdStop, result(0, "", "")).
+		expect(cmdUname, result(0, "host1\n", "")).
+		expect(cmdMkdir, result(0, "", "")).
+		expect(cmdProbe, result(1, "", "")).
+		expect(cmdUp, result(1, "", "up: network unreachable")) // the recovery attempt fails on its own ctx
+	f.onCmd = func(cmd string) {
+		if cmd == cmdTar {
+			cancel()
+		}
+	}
+
+	res, err := Run(ctx, f, cfg, "web")
+	if err == nil {
+		t.Fatal("Run = nil error, want the combined failure")
+	}
+	// The attempt ran — its own failure ("up: network unreachable") is what
+	// surfaced, not a "context canceled" from the dead caller ctx.
+	if got := countCmd(f.ran, cmdUp); got != 1 {
+		t.Fatalf("up -d issued %d times, want the one recovery attempt", got)
+	}
+	if !strings.Contains(err.Error(), "up: network unreachable") {
+		t.Errorf("err = %v, want the recovery attempt's own failure surfaced", err)
+	}
+	if !strings.Contains(err.Error(), "tar failed") ||
+		!strings.Contains(err.Error(), "STACK MAY BE DOWN") ||
+		!strings.Contains(err.Error(), "COULD NOT be brought back up") ||
+		!strings.Contains(err.Error(), "run `docker compose up -d` manually in containers/web") {
+		t.Errorf("err = %v, want the tar headline plus the loud stack warning with the manual command", err)
+	}
+	if res.State != StateError {
+		t.Errorf("State = %v, want error", res.State)
+	}
+}
+
+// TestRunStopStartRestartSurvivesCallerCancel pins the other half of M4:
+// the backup itself SUCCEEDS, the caller's ctx is canceled right after the
+// pull (during retention), and restartAndVerify's `up -d` + `ps` verify
+// must still run on their independent context — ending StateOK. Previously
+// the restart ran on the canceled ctx and failed instantly, turning a good
+// backup into a phantom stack-down.
+func TestRunStopStartRestartSurvivesCallerCancel(t *testing.T) {
+	pinNow(t, fixedAt)
+	cfg := stopStartCfg(t)
+	gz := gzBytes(t, []byte("z"))
+	psOK := psLine("nginx:1.2.3")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	f := stopStartBase(envIMGTag, psOK).
+		expect(cmdStop, result(0, "", "")).
+		expect(cmdUname, result(0, "host1\n", "")).
+		expect(cmdMkdir, result(0, "", "")).
+		expect(cmdProbe, result(1, "", "")).
+		expect(cmdTar, result(0, "", "")).
+		expectStream(cmdCat, gz).
+		expect(cmdUp, result(0, "", "")).
+		expect(cmdPs, result(0, psOK, "")) // verification passes on its own ctx
+	f.onCmd = func(cmd string) {
+		if cmd == cmdLs { // cancel after the pull, during retention
+			cancel()
+		}
+	}
+
+	res, err := Run(ctx, f, cfg, "web")
+	if err != nil {
+		t.Fatalf("Run = error %v, want nil (the restart must survive the canceled caller ctx)", err)
+	}
+	if res.State != StateOK {
+		t.Errorf("State = %v, want ok", res.State)
+	}
+	if got := countCmd(f.ran, cmdUp); got != 1 {
+		t.Errorf("up -d issued %d times, want exactly one (on the independent context)", got)
+	}
+	// The verification ps ran (status probe + one verification): the
+	// recovery did not just skip its checks.
+	if got := countCmd(f.ran, cmdPs); got != 2 {
+		t.Errorf("ps issued %d times, want 2 (status probe + restart verification)", got)
+	}
+	// The backup succeeded: the safety net is the pulled tarball.
+	if res.LocalPath != localTarball(cfg) {
+		t.Errorf("LocalPath = %q, want %q", res.LocalPath, localTarball(cfg))
+	}
+	// The retention ls died with the caller's ctx — reported honestly as a
+	// warning, never silently swallowed.
+	if !strings.Contains(res.Detail, "warning: could not list ~/backups/ctmgr for retention") {
+		t.Errorf("Detail = %q, want the honest retention-skipped warning", res.Detail)
+	}
+}

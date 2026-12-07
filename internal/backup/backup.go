@@ -183,6 +183,15 @@ func liveBackup(ctx context.Context, r ssh.Runner, spec backupSpec) (Result, err
 	}, nil
 }
 
+// recoveryTimeout bounds every post-failure recovery attempt (the tar-
+// failure best-effort `up -d`, and restartAndVerify's `up -d` + verify).
+// Recovery runs on a context derived with context.WithoutCancel, so it
+// survives the caller's cancellation (SIGINT, a keepalive dead-peer
+// self-close) — exactly when the stack is down is when the automatic
+// recovery matters most — but never indefinitely: 2 minutes, then it fails
+// loudly like any other attempt.
+const recoveryTimeout = 2 * time.Minute
+
 // stopStartBackup is the stop-tar-start mode (ADR-0004): stop the stack's
 // containers so the tarball is consistent, run the same tar/pull/verify/
 // retention core as the live mode, then bring the stack back up and verify
@@ -198,6 +207,8 @@ func liveBackup(ctx context.Context, r ssh.Runner, spec backupSpec) (Result, err
 //  4. the shared tar/pull/verify/retention core, while the stack is down —
 //     a failure here brings the stack back up best-effort before the loud
 //     error (a stopped stack is never left behind silently, ADR-0004);
+//     that recovery runs on an independent, 2-minute-bounded context that
+//     survives caller-context cancellation (see recoveryTimeout);
 //  5. `docker compose up -d`, then 6. `docker compose ps` must report at
 //     least one running container. One failed attempt (a failed up, or a
 //     ps that reports nothing) buys ONE automatic retry; still failing →
@@ -229,13 +240,27 @@ func stopStartBackup(ctx context.Context, r ssh.Runner, cfg config.Config, spec 
 		return res, fmt.Errorf("backup %s: docker compose stop failed; nothing was backed up and the stack is unchanged: %w", spec.stack, err)
 	}
 
-	// 4. The shared tar/pull/verify/retention core, stack stopped.
+	// 4. The shared tar/pull/verify/retention core, stack stopped. It stays
+	// on the caller ctx on purpose: cancellation must abort the tar/pull
+	// promptly — that is correct behavior, not a bug to route around.
 	out, tarErr := tarPullRetain(ctx, r, spec)
 	if tarErr != nil {
 		// The stack is DOWN here and the backup failed: never leave it
 		// behind silently (ADR-0004). Bring it back up best-effort; the
 		// backup failure stays the headline.
-		if upErr := runCompose(ctx, r, stackDir, composeFile, "up -d"); upErr != nil {
+		//
+		// The recovery runs on an independent context (recoveryTimeout):
+		// the caller's ctx may be canceled already — SIGINT, or a keepalive
+		// dead-peer self-close mid-backup — and a canceled ctx would fail
+		// the recovery instantly, leaving the ADR-promised automatic
+		// restart dead exactly when it matters most. The bound does not
+		// conjure a dead SSH connection back to life: recovery commands
+		// travel over the same Runner, so connection loss still fails the
+		// recovery loudly and the manual `docker compose up -d` in the
+		// error remains the fallback.
+		rc, cancel := context.WithTimeout(context.WithoutCancel(ctx), recoveryTimeout)
+		defer cancel()
+		if upErr := runCompose(rc, r, stackDir, composeFile, "up -d"); upErr != nil {
 			return res, fmt.Errorf("backup %s: %w; the stack was stopped for the backup and COULD NOT be brought back up (STACK MAY BE DOWN — run `docker compose up -d` manually in %s): %v",
 				spec.stack, tarErr, stackDir, upErr)
 		}
@@ -314,7 +339,23 @@ func verifyRunning(ctx context.Context, r ssh.Runner, stackDir, composeFile stri
 // (the attempt failed on its own terms) and a ps that reports nothing (or
 // fails) both buy ONE automatic retry; a second failure returns the last
 // cause for the caller's loud stack-down Detail.
+//
+// Every attempt runs on an independent context (recoveryTimeout, 2 minutes,
+// via context.WithoutCancel): a caller whose ctx was canceled — SIGINT or a
+// keepalive dead-peer self-close — while the stack is stopped must still
+// get the ADR-0004 automatic recovery, not an instant failure of the up/ps
+// calls. The independence is bounded in two ways: recovery never outlives
+// its own 2-minute budget, and it does NOT survive a dead SSH connection —
+// recovery commands travel over the same Runner, so a dead connection (or a
+// stream/dead-conn reality on an independently-canceled parent) still fails
+// the recovery loudly, leaving the manual command in the caller's error as
+// the fallback.
 func restartAndVerify(ctx context.Context, r ssh.Runner, stackDir, composeFile string) error {
+	// Recovery outlives caller cancellation (WithoutCancel) but not
+	// forever: bounded at recoveryTimeout, then it fails loudly like any
+	// other attempt.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), recoveryTimeout)
+	defer cancel()
 	var lastErr error
 	for attempt := 0; attempt < 2; attempt++ {
 		if err := runCompose(ctx, r, stackDir, composeFile, "up -d"); err != nil {
