@@ -42,9 +42,9 @@ func TestRunListBackupsFullListingRender(t *testing.T) {
 	dir := cfg.Backup.Dir
 	// Out-of-order creation on disk: the listing must still come out sorted
 	// by name (lexical == chronological for our tarball names).
-	writeBackup(t, filepath.Join(dir, "web"), "host1_web_20261207-0905_UTC.tar.gz", 12_700_000) // 12.1 MB
-	writeBackup(t, filepath.Join(dir, "web"), "host1_web_20261206-0905_UTC.tar.gz", 15_000)     // 14.6 KB
-	writeBackup(t, filepath.Join(dir, "db"), "host1_db_20261207-0910_UTC.tar.gz", 500)          // 500 B
+	writeBackup(t, filepath.Join(dir, "host1", "web"), "host1_web_20261207-0905_UTC.tar.gz", 12_700_000) // 12.1 MB
+	writeBackup(t, filepath.Join(dir, "host1", "web"), "host1_web_20261206-0905_UTC.tar.gz", 15_000)     // 14.6 KB
+	writeBackup(t, filepath.Join(dir, "host1", "db"), "host1_db_20261207-0910_UTC.tar.gz", 500)          // 500 B
 
 	groups, err := localBackupsForTest(cfg, "")
 	if err != nil {
@@ -56,11 +56,11 @@ func TestRunListBackupsFullListingRender(t *testing.T) {
 	}
 
 	got := out.String()
-	if !strings.Contains(got, "db: 1 backups, 500 B") {
-		t.Errorf("output %q: want db's header", got)
+	if !strings.Contains(got, "host1/db: 1 backups, 500 B") {
+		t.Errorf("output %q: want db's host/stack header", got)
 	}
-	if !strings.Contains(got, "web: 2 backups, "+humanSize(12_715_000)) {
-		t.Errorf("output %q: want web's header with the summed total", got)
+	if !strings.Contains(got, "host1/web: 2 backups, "+humanSize(12_715_000)) {
+		t.Errorf("output %q: want web's host/stack header with the summed total", got)
 	}
 	// Rows are sorted by name, indented two spaces, and name/size-aligned.
 	if !strings.Contains(got, "  host1_web_20261206-0905_UTC.tar.gz   14.6 KB   ") {
@@ -74,21 +74,54 @@ func TestRunListBackupsFullListingRender(t *testing.T) {
 	if !strings.Contains(got, "   "+time.Now().Format("2006-01-02")+" ") {
 		t.Errorf("output %q: want the local-date column", got)
 	}
-	// The two stacks come out in lexical order: db before web.
-	if strings.Index(got, "db: 1 backups") > strings.Index(got, "web: 2 backups") {
-		t.Errorf("output %q: groups not in lexical stack order", got)
+	// The two groups come out in host-major lexical order: db before web.
+	if strings.Index(got, "host1/db: 1 backups") > strings.Index(got, "host1/web: 2 backups") {
+		t.Errorf("output %q: groups not in lexical (host, stack) order", got)
+	}
+}
+
+func TestRunListBackupsHostMajorGroupsRender(t *testing.T) {
+	// Backups pulled from two hosts: each (host, stack) group renders its
+	// own host/stack header, all of host1 before he-ct02.
+	cfg := listCfgs(t)
+	dir := cfg.Backup.Dir
+	writeBackup(t, filepath.Join(dir, "he-ct01", "web"), "he-ct01_web_20261207-0905_UTC.tar.gz", 1024)
+	writeBackup(t, filepath.Join(dir, "he-ct01", "db"), "he-ct01_db_20261207-0905_UTC.tar.gz", 1024)
+	writeBackup(t, filepath.Join(dir, "he-ct02", "web"), "he-ct02_web_20261207-0905_UTC.tar.gz", 1024)
+
+	groups, err := localBackupsForTest(cfg, "")
+	if err != nil {
+		t.Fatalf("localBackupsForTest = %v, want nil", err)
+	}
+	var out strings.Builder
+	if err := printBackupGroups(&out, groups); err != nil {
+		t.Fatal(err)
+	}
+	got := out.String()
+	for _, want := range []string{
+		"he-ct01/db: 1 backups, 1.0 KB",
+		"he-ct01/web: 1 backups, 1.0 KB",
+		"he-ct02/web: 1 backups, 1.0 KB",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("output %q: want the header %q", got, want)
+		}
+	}
+	idx := func(s string) int { return strings.Index(got, s) }
+	if idx("he-ct01/db") >= idx("he-ct01/web") || idx("he-ct01/web") >= idx("he-ct02/web") {
+		t.Errorf("output %q: groups not in host-major (host, stack) order", got)
 	}
 }
 
 func TestRunListBackupsFilterMatch(t *testing.T) {
 	cfg := listCfgs(t)
 	for _, s := range []string{"web", "api"} {
-		writeBackup(t, filepath.Join(cfg.Backup.Dir, s), "host1_"+s+"_20261207-0905_UTC.tar.gz", 1024)
+		writeBackup(t, filepath.Join(cfg.Backup.Dir, "host1", s), "host1_"+s+"_20261207-0905_UTC.tar.gz", 1024)
 	}
 
 	groups, err := localBackupsForTest(cfg, "web")
-	if err != nil || len(groups) != 1 || groups[0].Stack != "web" || len(groups[0].Entries) != 1 {
-		t.Fatalf("filter(web) = (%+v, %v), want exactly web's group", groups, err)
+	if err != nil || len(groups) != 1 || groups[0].Host != "host1" || groups[0].Stack != "web" || len(groups[0].Entries) != 1 {
+		t.Fatalf("filter(web) = (%+v, %v), want exactly host1/web's group", groups, err)
 	}
 	var out strings.Builder
 	if err := printBackupGroups(&out, groups); err != nil {
@@ -127,7 +160,7 @@ func TestRunListBackupsMissingDirMessage(t *testing.T) {
 
 func TestRunListBackupsFilterMissMessage(t *testing.T) {
 	cfg := listCfgs(t)
-	writeBackup(t, filepath.Join(cfg.Backup.Dir, "web"), "host1_web_20261207-0905_UTC.tar.gz", 1024)
+	writeBackup(t, filepath.Join(cfg.Backup.Dir, "host1", "web"), "host1_web_20261207-0905_UTC.tar.gz", 1024)
 
 	groups, err := localBackupsForTest(cfg, "nope")
 	if err != nil || len(groups) != 0 {
@@ -144,7 +177,7 @@ func TestRunListBackupsFilterMissMessage(t *testing.T) {
 
 func TestRunListBackupsForeignFilesExcluded(t *testing.T) {
 	cfg := listCfgs(t)
-	web := filepath.Join(cfg.Backup.Dir, "web")
+	web := filepath.Join(cfg.Backup.Dir, "host1", "web")
 	writeBackup(t, web, "host1_web_20261207-0905_UTC.tar.gz", 1024) // the real backup
 	writeBackup(t, web, "host1_web_20261206-0905.tar", 999)         // .tar, not .tar.gz
 	writeBackup(t, web, "host1_web_20261205-0905.tgz", 999)         // .tgz
@@ -179,7 +212,7 @@ func TestRunListBackupsRealErrorExitsOne(t *testing.T) {
 	dir := t.TempDir()
 	backupDir := filepath.Join(dir, "backups")
 	cfgPath := writeListConfig(t, dir, backupDir)
-	stackDir := filepath.Join(backupDir, "web")
+	stackDir := filepath.Join(backupDir, "host1", "web")
 	if err := os.MkdirAll(stackDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -205,13 +238,13 @@ func TestRunListBackupsEndToEnd(t *testing.T) {
 	dir := t.TempDir()
 	backupDir := filepath.Join(dir, "backups")
 	cfgPath := writeListConfig(t, dir, backupDir)
-	writeBackup(t, filepath.Join(backupDir, "web"), "host1_web_20261207-0905_UTC.tar.gz", 1024)
+	writeBackup(t, filepath.Join(backupDir, "host1", "web"), "host1_web_20261207-0905_UTC.tar.gz", 1024)
 
 	var out strings.Builder
 	if err := runListBackups(cfgPath, "", &out); err != nil {
 		t.Fatalf("runListBackups = %v, want nil", err)
 	}
-	if got := out.String(); !strings.Contains(got, "web: 1 backups, 1.0 KB") ||
+	if got := out.String(); !strings.Contains(got, "host1/web: 1 backups, 1.0 KB") ||
 		!strings.Contains(got, "host1_web_20261207-0905_UTC.tar.gz") {
 		t.Errorf("output %q: want web's rendered group", got)
 	}
@@ -251,7 +284,7 @@ func TestPrintBackupGroupsSizeLadder(t *testing.T) {
 	// One group whose entries span the B/KB/MB ladder: the size column is
 	// right-aligned on the widest cell.
 	cfg := listCfgs(t)
-	web := filepath.Join(cfg.Backup.Dir, "web")
+	web := filepath.Join(cfg.Backup.Dir, "host1", "web")
 	writeBackup(t, web, "host1_web_20261207-0900_UTC.tar.gz", 500)
 	writeBackup(t, web, "host1_web_20261207-0910_UTC.tar.gz", 15_000)
 	writeBackup(t, web, "host1_web_20261207-0920_UTC.tar.gz", 12_700_000)

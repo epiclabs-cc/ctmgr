@@ -366,9 +366,18 @@ before the suffix existed keep their plain names and are still pruned
 
 - **On the container host:** `backup.remote_dir/<tarball>`, created by the
   remote tar. Retention applies here.
-- **On the control host:** `<backup.dir>/<stack>/<tarball>` — the pulled
-  copy, written `0600` in a `0700` directory. **The tarball contains
-  plaintext secrets from `.env`; keep both copies private.**
+- **On the control host:** `<backup.dir>/<hostname>/<stack>/<tarball>` — the
+  pulled copy, written `0600` in a `0700` directory. The local layout is
+  **host-major**: the hostname level matches the hostname already embedded
+  in the tarball name, so backups pulled from several container hosts
+  aggregate cleanly under one local dir ([ADR-0004](adr/0004-backup-model.md),
+  amended 2026-12-07). The remote layout is unchanged — it is per-host by
+  construction (each container host has its own `backup.remote_dir`).
+  **Migrating legacy local backups** (pulled before the hostname level
+  existed): `mkdir -p ~/backups/ctmgr/<hostname> && mv ~/backups/ctmgr/<stack> ~/backups/ctmgr/<hostname>/` —
+  files left under the old layout stay invisible to `ctmgr list` until moved.
+  **The tarball contains plaintext secrets from `.env`; keep both copies
+  private.**
 
 The pull streams the remote file over the SSH exec channel (a `cat`
 through `Runner.Stream` — no SCP, see [ADR-0010](adr/0010-streaming-seam.md))
@@ -398,7 +407,7 @@ good.
   ```
   $ ctmgr backup db
   ✗ db STACK MAY BE DOWN — the stack was stopped for the backup but did not come back up (exit 1: …)
-  the backup itself succeeded: the local tarball is safe at /home/you/backups/ctmgr/db/host1_db_20261207-0905_+0100.tar.gz; a remote copy is at ~/backups/ctmgr/host1_db_20261207-0905_+0100.tar.gz
+  the backup itself succeeded: the local tarball is safe at /home/you/backups/ctmgr/host1/db/host1_db_20261207-0905_+0100.tar.gz; a remote copy is at ~/backups/ctmgr/host1_db_20261207-0905_+0100.tar.gz
   0 ok, 1 failed
   ```
 
@@ -409,8 +418,9 @@ good.
 ### Listing local backups
 
 `ctmgr list backups` lists every backup pulled to this machine, grouped per
-stack, with sizes and timestamps. `ctmgr list backups <stack>` narrows to one
-stack. The listing is purely local — it needs no SSH connection and works
+container host and stack (`host/stack` headers), with sizes and timestamps.
+`ctmgr list backups <stack>` narrows to one stack — across every host that
+has it. The listing is purely local — it needs no SSH connection and works
 when the container host is unreachable. An empty result (no backups yet) is
 informational, not an error.
 

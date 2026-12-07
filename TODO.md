@@ -33,6 +33,7 @@
 - [x] Naming: hostname_stack_YYYYMMDD-HHmm.tar.gz; SCP pull; retention (7 daily default, per-stack override) — names are built locally from the sanitized hostname, the allowlisted stack name, and a `backup.timezone`-aware timestamp (a same-minute collision fails loudly instead of overwriting — DST fall-back documented, not worked around); the pull is NOT SCP: a remote `cat` streamed through the new `Runner.Stream` seam (no third-party SCP dependency, ADR-0001 allowlist holds — see [ADR-0010](docs/adr/0010-streaming-seam.md)); retention prunes on the container host only (`keep_remote`, 7 daily default, per-stack override, prune hiccups are warnings) — local copies are never auto-deleted in v1
 - [x] Backup of stack dir incl. .env (documented: contains secrets, 0600 perms) — the remote tar takes the whole stack directory; the pulled file lands `0600` in a `0700` per-stack dir (`backup.dir/<stack>/`); plaintext-secrets risk documented in the deployment guide's Backups section
 - [x] `ctmgr list backups [stack]` — local-only backup listing (no SSH; works when the host is down)
+- [x] local backup dir gains a hostname level (~/backups/ctmgr/<hostname>/<stack>/) — multi-host-ready local layout; legacy local backups move manually
 
 ## M4 — Upgrades & rollback
 - [ ] `ctmgr upgrade <stack> <tag>` — verify tag exists remotely, rewrite .env, pull, up -d, verify

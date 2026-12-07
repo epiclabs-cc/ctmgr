@@ -437,8 +437,12 @@ func tarPullRetain(ctx context.Context, r ssh.Runner, spec backupSpec) (tarOutco
 	// truncate a tarball (Truncated is an error, never partial data), while
 	// Stream writes incrementally and never buffers. The local file is
 	// created 0600 in a 0700 directory: tarballs contain plaintext secrets
-	// from .env (ADR-0004).
-	localPath := filepath.Join(spec.localDir, stack, name)
+	// from .env (ADR-0004). The local layout is host-major —
+	// <localDir>/<hostname>/<stack>/<name> — matching the hostname already
+	// embedded in the tarball name (one source, one sanitizer: dir and
+	// filename always agree; ADR-0004), so backups from several container
+	// hosts aggregate cleanly under one local dir.
+	localPath := filepath.Join(spec.localDir, hostname, stack, name)
 	if err := os.MkdirAll(filepath.Dir(localPath), 0o700); err != nil {
 		return tarOutcome{}, fmt.Errorf("backup %s: cannot create the local backup directory: %w", stack, err)
 	}
@@ -474,8 +478,8 @@ func tarPullRetain(ctx context.Context, r ssh.Runner, spec backupSpec) (tarOutco
 	warnings := pruneRemote(ctx, r, hostname, stack, remoteDir, spec.keep)
 
 	// Local summary: ctmgr keeps everything it pulls (ADR-0004), so report
-	// how much is on disk after this run.
-	n, size, err := localSummary(filepath.Join(spec.localDir, stack))
+	// how much is on disk after this run (this host's copy of this stack).
+	n, size, err := localSummary(filepath.Join(spec.localDir, hostname, stack))
 	if err != nil {
 		warnings = append(warnings, "warning: could not summarize the local backup directory: "+err.Error())
 	}

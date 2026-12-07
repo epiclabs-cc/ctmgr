@@ -25,9 +25,10 @@ container host, so they work when the host is unreachable.`,
 var listBackupsCmd = &cobra.Command{
 	Use:   "backups [stack]",
 	Short: "List pulled backups on the control host (local-only, no SSH)",
-	Long: `List the pulled backups under backup.dir, one group per stack, plus
-sizes and times. Purely local: it reads the control host's filesystem and
-never contacts the container host, so it works when the host is down.
+	Long: `List the pulled backups under backup.dir, one group per container
+host and stack, plus sizes and times. Purely local: it reads the control
+host's filesystem and never contacts the container host, so it works when
+the host is down.
 
 With an optional stack argument the listing is limited to that one stack.
 An empty listing is not an error — it tells you there is nothing yet.`,
@@ -77,15 +78,16 @@ func renderListBackups(cfg config.Config, stack string, groups []backup.StackBac
 	return printBackupGroups(out, groups)
 }
 
-// printBackupGroups renders one header line per stack followed by its
-// entries (name, human-readable size, local mod time), name- and
-// size-aligned within each group:
+// printBackupGroups renders one header line per (host, stack) group followed
+// by its entries (name, human-readable size, local mod time), name- and
+// size-aligned within each group. Groups are host-major
+// (<backup.dir>/<hostname>/<stack>/, ADR-0004), so the header names both:
 //
-//	web: 3 backups, 45.2 MB
+//	he-ct01/web: 3 backups, 45.2 MB
 //	  host1_web_20261207-0905_UTC.tar.gz   12.1 MB   2026-12-07 09:05
 func printBackupGroups(out io.Writer, groups []backup.StackBackups) error {
 	for _, g := range groups {
-		if _, err := fmt.Fprintf(out, "%s: %d backups, %s\n", g.Stack, len(g.Entries), humanSize(g.TotalSize)); err != nil {
+		if _, err := fmt.Fprintf(out, "%s/%s: %d backups, %s\n", g.Host, g.Stack, len(g.Entries), humanSize(g.TotalSize)); err != nil {
 			return err
 		}
 		// Align the size (and time) columns on the widest name/size cell.

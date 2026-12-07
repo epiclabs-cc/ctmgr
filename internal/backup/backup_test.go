@@ -174,9 +174,11 @@ func gzBytes(t *testing.T, payload []byte) []byte {
 	return buf.Bytes()
 }
 
-// localTarball is the local path Run writes the pulled tarball to.
+// localTarball is the local path Run writes the pulled tarball to:
+// host-major — <dir>/<hostname>/<stack>/<name> (ADR-0004, amended
+// 2026-12-07).
 func localTarball(cfg config.Config) string {
-	return filepath.Join(cfg.Backup.Dir, "web", "host1_web_20261207-0905_UTC.tar.gz")
+	return filepath.Join(cfg.Backup.Dir, "host1", "web", "host1_web_20261207-0905_UTC.tar.gz")
 }
 
 // assertNoTildeQuoted fails if any issued command wrapped the ~-leading
@@ -230,8 +232,9 @@ func TestRunHappyPath(t *testing.T) {
 	}
 	assertNoTildeQuoted(t, f.ran)
 
-	// The local file landed at <dir>/<stack>/<name>, holds exactly the
-	// pulled bytes, and is 0600 (tarballs carry plaintext secrets, ADR-0004).
+	// The local file landed at <dir>/<hostname>/<stack>/<name>, holds
+	// exactly the pulled bytes, and is 0600 (tarballs carry plaintext
+	// secrets, ADR-0004).
 	lp := localTarball(cfg)
 	fi, err := os.Stat(lp)
 	if err != nil {
@@ -266,8 +269,8 @@ func TestRunHappyPath(t *testing.T) {
 		t.Errorf("gzip payload = %q, want %q", decoded, payload)
 	}
 
-	// The local stack directory was created 0700.
-	sdi, err := os.Stat(filepath.Join(cfg.Backup.Dir, "web"))
+	// The local hostname/stack directory was created 0700.
+	sdi, err := os.Stat(filepath.Join(cfg.Backup.Dir, "host1", "web"))
 	if err != nil {
 		t.Fatalf("local stack dir: %v", err)
 	}
@@ -276,6 +279,15 @@ func TestRunHappyPath(t *testing.T) {
 	}
 	if perm := sdi.Mode().Perm(); perm != 0o700 {
 		t.Errorf("local stack dir mode = %v, want 0700", perm)
+	}
+
+	// REGRESSION (host-major local layout): the local dir's hostname level
+	// ALWAYS equals the tarball-name hostname prefix — dir and name are
+	// derived from the same sanitized value, so they can never disagree.
+	dirHost := filepath.Base(filepath.Dir(filepath.Dir(lp)))
+	nameHost, _, _ := strings.Cut(filepath.Base(lp), "_")
+	if dirHost != nameHost {
+		t.Errorf("local dir hostname %q != tarball-name hostname %q", dirHost, nameHost)
 	}
 
 	// Detail names the tarball and summarizes the local state (count/size).
@@ -468,6 +480,41 @@ func TestRunSanitizesRemoteHostname(t *testing.T) {
 	}
 }
 
+func TestRunHostnameFallbackLocalDirNaming(t *testing.T) {
+	// `uname -n` that sanitizes to nothing: the fallback (the sanitized host
+	// address) must name BOTH the tarball and the local dir's hostname
+	// level — one source, one sanitizer, dir and filename always agree.
+	pinNow(t, fixedAt)
+	cfg := testCfg(t) // address host.example.com:2222 → fallback host-example-com-2222
+	const name = "host-example-com-2222_web_20261207-0905_UTC.tar.gz"
+	gz := gzBytes(t, []byte("z"))
+	f := newFakeRunner().
+		expect(cmdUname, result(0, "  \n", "")). // sanitizes to ""
+		expect(cmdMkdir, result(0, "", "")).
+		expect("[ -f ~/backups/ctmgr/"+name+" ]", result(1, "", "")).
+		expect("tar czf ~/backups/ctmgr/"+name+" -C 'containers/web' .", result(0, "", "")).
+		expectStream("cat ~/backups/ctmgr/"+name, gz).
+		expect(cmdLs, result(0, "", ""))
+
+	res, err := Run(context.Background(), f, cfg, "web")
+	if err != nil {
+		t.Fatalf("Run = error %v, want nil", err)
+	}
+	wantLocal := filepath.Join(cfg.Backup.Dir, "host-example-com-2222", "web", name)
+	if res.LocalPath != wantLocal {
+		t.Errorf("LocalPath = %q, want the fallback-hostname dir %q", res.LocalPath, wantLocal)
+	}
+	if _, statErr := os.Stat(wantLocal); statErr != nil {
+		t.Errorf("local tarball under the fallback hostname dir: %v", statErr)
+	}
+	// Dir hostname and name hostname agree, even on the fallback path.
+	dirHost := filepath.Base(filepath.Dir(filepath.Dir(res.LocalPath)))
+	nameHost, _, _ := strings.Cut(filepath.Base(res.LocalPath), "_")
+	if dirHost != nameHost {
+		t.Errorf("fallback: local dir hostname %q != tarball-name hostname %q", dirHost, nameHost)
+	}
+}
+
 func TestRunTimezoneHonored(t *testing.T) {
 	// timezone: Europe/Berlin (UTC+1 in December) shifts the stamp to 10:05;
 	// every derived command must use the shifted name.
@@ -494,7 +541,7 @@ func TestRunTimezoneHonored(t *testing.T) {
 	if !strings.Contains(res.Detail, "pulled "+name) {
 		t.Errorf("Detail = %q, want the Berlin-timestamped name", res.Detail)
 	}
-	if _, statErr := os.Stat(filepath.Join(cfg.Backup.Dir, "web", name)); statErr != nil {
+	if _, statErr := os.Stat(filepath.Join(cfg.Backup.Dir, "host1", "web", name)); statErr != nil {
 		t.Errorf("local file at the Berlin-timestamped name: %v", statErr)
 	}
 }

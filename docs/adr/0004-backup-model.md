@@ -4,6 +4,17 @@ Date: 2026-12-06
 Status: Accepted
 Amended: 2026-12-07 — tarball naming gains an optional `_<TZ>` suffix (see
 Naming and transfer); retention accepts both name formats.
+Amended: 2026-12-07 — the LOCAL backup dir is host-major:
+`<backup.dir>/<hostname>/<stack>/`. The hostname level matches the hostname
+already embedded in every tarball name (same sanitized value, one source —
+dir and filename always agree; when hostname resolution falls back to the
+sanitized host address, the directory uses the same fallback). Rationale:
+the local dir is where backups from multiple container hosts aggregate, so
+the hierarchy is pre-built for them; the REMOTE layout is unchanged — it is
+per-host by construction (each container host has its own `remote_dir`).
+Consequence: local files under the legacy `<backup.dir>/<stack>/` layout
+become invisible to `ctmgr list` and must be moved manually:
+`mkdir -p ~/backups/ctmgr/<hostname> && mv ~/backups/ctmgr/<stack> ~/backups/ctmgr/<hostname>/`.
 
 ## Context
 

@@ -20,61 +20,77 @@ type BackupEntry struct {
 	ModTime time.Time
 }
 
-// StackBackups is one stack's group of local backups. Entries are sorted by
-// Name — for our tarball names (<host>_<stack>_<YYYYMMDD-HHmm>_<TZ>.tar.gz)
-// lexical order equals chronological order, the same invariant the retention
-// prune relies on. TotalSize is the sum of the entries' sizes.
+// StackBackups is one stack's group of local backups on one container host.
+// Groups are per (hostname, stack): the local backup dir is host-major —
+// <backup.dir>/<hostname>/<stack>/ — so backups pulled from several hosts
+// aggregate without colliding (ADR-0004). Entries are sorted by Name — for
+// our tarball names (<host>_<stack>_<YYYYMMDD-HHmm>_<TZ>.tar.gz) lexical
+// order equals chronological order, the same invariant the retention prune
+// relies on. TotalSize is the sum of the entries' sizes.
 type StackBackups struct {
+	Host      string
 	Stack     string
 	Entries   []BackupEntry
 	TotalSize int64
 }
 
 // LocalBackups lists pulled backups under cfg.Backup.Dir (already expanded
-// by config.Load), one group per stack directory. Purely local: no SSH, no
-// connection — it works when the container host is unreachable (that is the
-// point of the command).
+// by config.Load), one group per (hostname, stack) directory pair. Purely
+// local: no SSH, no connection — it works when the container host is
+// unreachable (that is the point of the command).
 //
-// stack == "" lists every stack; a stack filter matches one directory
-// exactly. A missing backup dir, an unknown/nonexistent stack filter, or a
+// The traversal is two-level: <dir>/<hostname>/<stack>/*.tar.gz. Group
+// order is host-major (lexical hostname, then lexical stack — os.ReadDir
+// sorts). stack == "" lists every stack across every host; a stack filter
+// matches stack directories across hosts (the same stack name under two
+// hosts yields two groups). A missing backup dir, an unknown/nonexistent
+// stack filter, a host directory containing no stack directories, or a
 // stack without backups yields ZERO groups — an empty listing is not an
-// error (the caller renders an informative message). Only regular files with
-// the .tar.gz suffix are collected: this is a listing tool, not a validator,
-// so foreign files (.tar, stray READMEs, partial uploads) are ignored rather
-// than flagged. A real filesystem failure (e.g. an unreadable directory) is
-// a wrapped error naming the path.
+// error (the caller renders an informative message). Only regular files
+// with the .tar.gz suffix are collected: this is a listing tool, not a
+// validator, so foreign files (.tar, stray READMEs, partial uploads) are
+// ignored rather than flagged. A real filesystem failure (e.g. an
+// unreadable directory) is a wrapped error naming the path.
 func LocalBackups(cfg config.Config, stack string) ([]StackBackups, error) {
 	dir := cfg.Backup.Dir
-	stacks, err := listStackDirs(dir)
+	hosts, err := listSubDirs(dir)
 	if err != nil {
 		return nil, err
 	}
 
 	var groups []StackBackups
-	for _, s := range stacks {
-		if stack != "" && s != stack {
-			continue
-		}
-		entries, err := listTarballs(filepath.Join(dir, s))
+	for _, h := range hosts {
+		stacks, err := listSubDirs(filepath.Join(dir, h))
 		if err != nil {
 			return nil, err
 		}
-		if len(entries) == 0 {
-			continue // a stack without backups is not a group
+		for _, s := range stacks {
+			if stack != "" && s != stack {
+				continue
+			}
+			entries, err := listTarballs(filepath.Join(dir, h, s))
+			if err != nil {
+				return nil, err
+			}
+			if len(entries) == 0 {
+				continue // a stack without backups is not a group
+			}
+			var total int64
+			for _, e := range entries {
+				total += e.Size
+			}
+			groups = append(groups, StackBackups{Host: h, Stack: s, Entries: entries, TotalSize: total})
 		}
-		var total int64
-		for _, e := range entries {
-			total += e.Size
-		}
-		groups = append(groups, StackBackups{Stack: s, Entries: entries, TotalSize: total})
 	}
 	return groups, nil
 }
 
-// listStackDirs returns the stack names: the subdirectories of dir, sorted
-// (os.ReadDir sorts lexically). A missing dir is "no backups yet", not an
-// error; any other read failure (e.g. permission denied) is a real error.
-func listStackDirs(dir string) ([]string, error) {
+// listSubDirs returns the subdirectories of dir, sorted (os.ReadDir sorts
+// lexically). Used at both traversal levels: the hostname dirs under the
+// backup dir, and the stack dirs under a hostname dir. A missing dir is "no
+// backups yet", not an error; any other read failure (e.g. permission
+// denied) is a real error.
+func listSubDirs(dir string) ([]string, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
