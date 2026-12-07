@@ -1,6 +1,8 @@
 # Go
 /ctmgr
 /dist/
+# docker build context with staged per-arch binaries (release.yml / ci.yml)
+/docker/
 *.test
 *.out
 coverage.*

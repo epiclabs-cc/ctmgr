@@ -43,7 +43,8 @@
 ## M5 — Hardening & release
 - [ ] Docker SSH+DinD integration harness in CI; include SSH keepalive (deferred from M1 review M2)
 - [ ] Error-handling & SSH security review (code-reviewer pass)
-- [ ] GoReleaser + tagged v0.1.0 release, README/docs polish
+- [ ] GoReleaser + tagged v0.1.0 release, README/docs polish — reworded 2026-12-07: GoReleaser config, release workflow, and the Alpine container image are implemented and verified (see the ticked line below); the tag itself lands only after M5.4 (`self-update`) is in, since it is the final act
+- [x] GoReleaser config (`.goreleaser.yaml`, v2 schema) + tagged-release workflow (`.github/workflows/release.yml`) + Alpine 3.25 container image published to ghcr.io/epiclabs-cc/ctmgr on version tags (version + latest; amd64 + arm64) + build-only docker job in CI on ordinary pushes + `deploy/compose.yml` sample — the tag still awaits M5.4; archives keep GoReleaser's default `ctmgr_<tag>_<os>_<arch>.tar.gz` naming + `checksums.txt` because `ctmgr self-update` (M5.4) depends on them
 - [ ] `ctmgr self-update` — check for (and optionally install) newer published releases from GitHub epiclabs-cc/ctmgr; requires the GoReleaser release item above; named `self-update` because `ctmgr upgrade <stack> <tag>` is the M4 stack-upgrade command; check-only vs. install-in-place is a design decision to make when implemented (possibly ADR-worthy)
 
 ## Deferred to v0.2.0 (from the M5.2 review)

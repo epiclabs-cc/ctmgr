@@ -1,0 +1,21 @@
+# Container image for ctmgr: Alpine, the ctmgr binary (mounted volumes hold
+# the config, SSH keys, and backups — see docs/deployment.md §10), ssh-keygen,
+# and ca-certificates. No docker CLI: ctmgr drives the REMOTE host's docker
+# over SSH, so the container is a CLI runner (Phase 1 has no daemon).
+#
+# Example (from this directory):
+#
+#   docker compose run --rm ctmgr host check
+#   docker compose run --rm ctmgr status
+#
+# For an interactive one-off (config hasn't been written yet):
+#
+#   docker compose run --rm -it ctmgr init
+#
+services:
+  ctmgr:
+    image: ghcr.io/epiclabs-cc/ctmgr:v0.1.0
+    volumes:
+      - ./config:/root/.config/ctmgr
+      - ./ssh:/root/.ssh
+      - ./backups:/root/backups/ctmgr

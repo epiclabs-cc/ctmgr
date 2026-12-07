@@ -67,7 +67,7 @@ host:
 ssh-keyscan -p 2222 host.example.com >> ~/.ssh/known_hosts
 ```
 
-See [docs/deployment.md](docs/deployment.md) for a step-by-step single-host deployment guide — including the [Backups section](docs/deployment.md#7-backups).
+See [docs/deployment.md](docs/deployment.md) for a step-by-step single-host deployment guide — including the [Backups section](docs/deployment.md#7-backups). A container image (`ghcr.io/epiclabs-cc/ctmgr`, Alpine) is published on release tags; see [Running ctmgr from a container](docs/deployment.md#10-running-ctmgr-from-a-container).
 
 ## Status
 

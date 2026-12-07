@@ -1,0 +1,46 @@
+# GoReleaser v2 configuration for ctmgr (https://goreleaser.com).
+#
+# IMPORTANT: `ctmgr self-update` (M5.4) depends on GoReleaser's DEFAULT
+# artifact naming — archives named `ctmgr_<tag>_<os>_<arch>.tar.gz` and the
+# sha256 file literally named `checksums.txt` at the release root. Do not
+# rename either without updating self-update.
+version: 2
+
+project_name: ctmgr
+
+builds:
+  - id: ctmgr
+    main: ./cmd/ctmgr
+    binary: ctmgr
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - linux
+    goarch:
+      - amd64
+      - arm64
+    ldflags:
+      # Stamps the version reported by `ctmgr version` / `--version`.
+      - -s -w -X main.version={{.Version}}
+
+archives:
+  # `files` only: the archive naming stays GoReleaser's default
+  # (ctmgr_<tag>_<os>_<arch>.tar.gz) — self-update depends on it.
+  - files:
+      - LICENSE
+      - README.md
+
+checksum:
+  # Default template; kept explicit because self-update consumes this file.
+  name_template: checksums.txt
+
+changelog:
+  # Mechanical housekeeping commits stay out of the release notes.
+  sort: asc
+  filters:
+    exclude:
+      - ^chore
+      - ^docs
+
+# GitHub release with the archives + checksums; defaults are fine.
+release: {}

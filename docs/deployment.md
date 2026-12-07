@@ -567,3 +567,47 @@ running, status reports **DRIFT** (`no running image ends in
 :<IMG_TAG>`), and it keeps reporting drift — ctmgr will not correct it for
 you. To roll back manually, set `IMG_TAG` back to the previous version and
 repeat.
+
+## 10. Running ctmgr from a container
+
+For hosts where you'd rather not install a binary at all, an Alpine-based
+image is published to `ghcr.io/epiclabs-cc/ctmgr` on every version tag
+(version tags plus a rolling `latest`; multi-arch: `linux/amd64` +
+`linux/arm64`).
+
+**What's inside.** Alpine 3.25, the ctmgr binary at
+`/usr/local/bin/ctmgr`, `ssh-keygen` (from `openssh-client`, for
+`ctmgr ssh-keygen`), and CA certificates. There is deliberately **no docker
+CLI in the image** — ctmgr drives the *remote* host's docker over SSH, so
+the container is a CLI runner: it SSHes out to the container host just like
+the standalone binary would (Phase 1 has no daemon).
+
+**Volumes.** The image runs as root with `HOME=/root`, so the state that the
+bare-metal layout keeps under `$HOME` must be mounted:
+
+| Container path             | Holds                                   |
+| -------------------------- | --------------------------------------- |
+| `/root/.config/ctmgr`      | `config.yaml` (see §5)                  |
+| `/root/.ssh`               | the SSH key, `known_hosts` (see §3)     |
+| `/root/backups/ctmgr`      | local backup copies (see §7)            |
+
+`deploy/compose.yml` in the repository wires exactly those mounts. Copy it
+somewhere persistent, then:
+
+```console
+$ docker compose run --rm ctmgr host check
+$ docker compose run --rm ctmgr status
+```
+
+Since every invocation is a fresh `run --rm` container, an interactive
+one-off works too — useful for the initial `ctmgr init`:
+
+```console
+$ docker compose run --rm -it ctmgr init
+```
+
+**Upgrading ctmgr in a container.** Container users should NOT plan on
+`ctmgr self-update` (M5.4): the file being replaced lives in the image, and
+an image layer is the wrong place to mutate. Upgrade by pulling the newer
+image tag instead (`docker compose pull` after bumping the version in
+`deploy/compose.yml`) — M5.4 finalizes this wording.
