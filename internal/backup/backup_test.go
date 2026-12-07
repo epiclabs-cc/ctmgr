@@ -1,0 +1,623 @@
+package backup
+
+import (
+	"bytes"
+	"compress/gzip"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/epiclabs-cc/ctmgr/internal/config"
+	"github.com/epiclabs-cc/ctmgr/internal/ssh"
+)
+
+// fakeRunner is the canned Runner for backup package tests, matching the
+// core package's pattern (ADR-0008): Run results are matched by exact
+// command string, unexpected commands fail the test, and every command is
+// recorded in order so callers can assert the full sequence.
+//
+// Stream is canned separately: streamBytes are written to the caller's
+// writer (real bytes, so the 0600 file/gzip assertions exercise the actual
+// transfer), optionally followed by an error or a non-zero Result.
+type fakeRunner struct {
+	results     map[string]ssh.Result
+	errs        map[string]error
+	streamBytes map[string][]byte
+	streamErrs  map[string]error
+	streamRes   map[string]ssh.Result
+	ran         []string
+}
+
+func newFakeRunner() *fakeRunner {
+	return &fakeRunner{
+		results:     map[string]ssh.Result{},
+		errs:        map[string]error{},
+		streamBytes: map[string][]byte{},
+		streamErrs:  map[string]error{},
+		streamRes:   map[string]ssh.Result{},
+	}
+}
+
+func (f *fakeRunner) expect(cmd string, res ssh.Result) *fakeRunner {
+	f.results[cmd] = res
+	return f
+}
+
+func (f *fakeRunner) expectErr(cmd string, err error) *fakeRunner {
+	f.errs[cmd] = err
+	return f
+}
+
+func (f *fakeRunner) expectStream(cmd string, data []byte) *fakeRunner {
+	f.streamBytes[cmd] = data
+	return f
+}
+
+func (f *fakeRunner) expectStreamErr(cmd string, data []byte, err error) *fakeRunner {
+	f.streamBytes[cmd] = data
+	f.streamErrs[cmd] = err
+	return f
+}
+
+func (f *fakeRunner) expectStreamRes(cmd string, data []byte, res ssh.Result) *fakeRunner {
+	f.streamBytes[cmd] = data
+	f.streamRes[cmd] = res
+	return f
+}
+
+func (f *fakeRunner) Run(_ context.Context, cmd string) (ssh.Result, error) {
+	f.ran = append(f.ran, cmd)
+	if err, ok := f.errs[cmd]; ok {
+		return ssh.Result{}, err
+	}
+	if res, ok := f.results[cmd]; ok {
+		return res, nil
+	}
+	return ssh.Result{}, errors.New("fakeRunner: unexpected command: " + cmd)
+}
+
+func (f *fakeRunner) Stream(_ context.Context, cmd string, w io.Writer) (ssh.Result, error) {
+	f.ran = append(f.ran, cmd)
+	if data, ok := f.streamBytes[cmd]; ok {
+		if _, err := w.Write(data); err != nil {
+			return ssh.Result{}, fmt.Errorf("fakeRunner: writing canned bytes: %w", err)
+		}
+	}
+	if err, ok := f.streamErrs[cmd]; ok {
+		return ssh.Result{}, err
+	}
+	if res, ok := f.streamRes[cmd]; ok {
+		return res, nil
+	}
+	if _, ok := f.streamBytes[cmd]; ok {
+		return ssh.Result{}, nil
+	}
+	return ssh.Result{}, errors.New("fakeRunner: unexpected Stream call: " + cmd)
+}
+
+// result is the canned-Result helper (same shape as core's tests).
+func result(exit int, stdout, stderr string) ssh.Result {
+	return ssh.Result{Stdout: stdout, Stderr: stderr, ExitCode: exit}
+}
+
+// testCfg returns a config with the loaded-config defaults applied by hand
+// (Run does not apply them — the caller is expected to have loaded through
+// config.Load). Dir is a per-test temp dir so tests never write into the
+// user's home; RemoteDir keeps the raw ~ that must reach the remote shell
+// unexpanded.
+func testCfg(t *testing.T) config.Config {
+	t.Helper()
+	return config.Config{
+		Host:      config.HostConfig{Address: "host.example.com:2222", User: "ctmgr", Key: "/k", KnownHosts: "/kh"},
+		StacksDir: "containers",
+		Backup: config.BackupConfig{
+			Dir:        t.TempDir(), // absolute: ExpandPath passes it through
+			RemoteDir:  "~/backups/ctmgr",
+			Mode:       config.ModeLive,
+			Timezone:   "UTC",
+			KeepRemote: 7,
+		},
+	}
+}
+
+// The remote command contract (ADR-0004, ADR-0002/CWE-78 rules):
+//   - remote_dir is allowlisted (config.ValidateRemoteDir: optional leading
+//     ~, then [A-Za-z0-9._/-]+), so it is embedded UNQUOTED on purpose —
+//     quoting would defeat the remote shell's tilde expansion.
+//   - everything else derived from untrusted input is either sanitized
+//     (hostname), allowlisted (stack), or QuotePOSIX-quoted.
+//
+// The exact strings are the contract; a change here must be deliberate.
+const (
+	cmdUname = "uname -n"
+	cmdMkdir = "[ -d ~/backups/ctmgr ] || mkdir -p ~/backups/ctmgr"
+	cmdProbe = "[ -f ~/backups/ctmgr/host1_web_20261207-0905.tar.gz ]"
+	cmdTar   = "tar czf ~/backups/ctmgr/host1_web_20261207-0905.tar.gz -C 'containers/web' ."
+	cmdCat   = "cat ~/backups/ctmgr/host1_web_20261207-0905.tar.gz"
+	cmdLs    = "ls -1 ~/backups/ctmgr"
+)
+
+// gzBytes gzips payload into real gzip bytes: the pull assertions must run
+// against a genuine gzip stream, not arbitrary data that merely passes a
+// magic-byte check.
+func gzBytes(t *testing.T, payload []byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := gzip.NewWriter(&buf)
+	if _, err := zw.Write(payload); err != nil {
+		t.Fatalf("gzip write: %v", err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatalf("gzip close: %v", err)
+	}
+	return buf.Bytes()
+}
+
+// localTarball is the local path Run writes the pulled tarball to.
+func localTarball(cfg config.Config) string {
+	return filepath.Join(cfg.Backup.Dir, "web", "host1_web_20261207-0905.tar.gz")
+}
+
+// assertNoTildeQuoted fails if any issued command wrapped the ~-leading
+// remote_dir in quotes: quoting would break tilde expansion on the remote
+// shell, so the standing rule is that the allowlisted path stays unquoted.
+func assertNoTildeQuoted(t *testing.T, ran []string) {
+	t.Helper()
+	for _, c := range ran {
+		if strings.Contains(c, `'~`) || strings.Contains(c, `"~`) {
+			t.Errorf("command %q quotes the tilde-leading remote dir; quoting defeats tilde expansion", c)
+		}
+	}
+}
+
+func TestRunHappyPath(t *testing.T) {
+	pinNow(t, fixedAt)
+	cfg := testCfg(t)
+	payload := []byte("hello tarball\n")
+	gz := gzBytes(t, payload)
+
+	f := newFakeRunner().
+		expect(cmdUname, result(0, "host1\n", "")).
+		expect(cmdMkdir, result(0, "", "")).
+		expect(cmdProbe, result(1, "", "")). // no collision
+		expect(cmdTar, result(0, "", "")).
+		expectStream(cmdCat, gz).
+		expect(cmdLs, result(0, "", "")) // retention: nothing to prune
+
+	res, err := Run(context.Background(), f, cfg, "web")
+	if err != nil {
+		t.Fatalf("Run = error %v, want nil", err)
+	}
+	if res.State != StateOK {
+		t.Errorf("State = %v, want ok", res.State)
+	}
+	if res.Stack != "web" {
+		t.Errorf("Stack = %q, want web", res.Stack)
+	}
+
+	// The exact command sequence is the contract. In particular cmdMkdir
+	// must keep the tilde path UNQUOTED (asserted byte-for-byte above, and
+	// again below over the whole log).
+	wantSeq := []string{cmdUname, cmdMkdir, cmdProbe, cmdTar, cmdCat, cmdLs}
+	if len(f.ran) != len(wantSeq) {
+		t.Fatalf("ran %v, want %v", f.ran, wantSeq)
+	}
+	for i, c := range wantSeq {
+		if f.ran[i] != c {
+			t.Errorf("command %d = %q, want %q", i, f.ran[i], c)
+		}
+	}
+	assertNoTildeQuoted(t, f.ran)
+
+	// The local file landed at <dir>/<stack>/<name>, holds exactly the
+	// pulled bytes, and is 0600 (tarballs carry plaintext secrets, ADR-0004).
+	lp := localTarball(cfg)
+	fi, err := os.Stat(lp)
+	if err != nil {
+		t.Fatalf("local tarball: %v", err)
+	}
+	if fi.Mode().Perm() != 0o600 {
+		t.Errorf("local file mode = %v, want 0600", fi.Mode().Perm())
+	}
+	data, err := os.ReadFile(lp)
+	if err != nil {
+		t.Fatalf("read local tarball: %v", err)
+	}
+	if !bytes.Equal(data, gz) {
+		t.Errorf("local file content differs from the canned pull (%d vs %d bytes)", len(data), len(gz))
+	}
+
+	// The bytes on disk are a real gzip stream that decodes to the payload.
+	lf, err := os.Open(lp)
+	if err != nil {
+		t.Fatalf("open local tarball: %v", err)
+	}
+	defer func() { _ = lf.Close() }()
+	zr, err := gzip.NewReader(lf)
+	if err != nil {
+		t.Fatalf("local file is not a valid gzip stream: %v", err)
+	}
+	decoded, err := io.ReadAll(zr)
+	if err != nil {
+		t.Fatalf("gzip decode: %v", err)
+	}
+	if !bytes.Equal(decoded, payload) {
+		t.Errorf("gzip payload = %q, want %q", decoded, payload)
+	}
+
+	// The local stack directory was created 0700.
+	sdi, err := os.Stat(filepath.Join(cfg.Backup.Dir, "web"))
+	if err != nil {
+		t.Fatalf("local stack dir: %v", err)
+	}
+	if !sdi.IsDir() {
+		t.Fatalf("local stack path is not a directory")
+	}
+	if perm := sdi.Mode().Perm(); perm != 0o700 {
+		t.Errorf("local stack dir mode = %v, want 0700", perm)
+	}
+
+	// Detail names the tarball and summarizes the local state (count/size).
+	wantDetail := fmt.Sprintf("backup of web ok: pulled host1_web_20261207-0905.tar.gz; 1 tarball(s), %d bytes total locally", len(gz))
+	if res.Detail != wantDetail {
+		t.Errorf("Detail = %q, want %q", res.Detail, wantDetail)
+	}
+}
+
+func TestRunTarFailure(t *testing.T) {
+	pinNow(t, fixedAt)
+	cfg := testCfg(t)
+	f := newFakeRunner().
+		expect(cmdUname, result(0, "host1\n", "")).
+		expect(cmdMkdir, result(0, "", "")).
+		expect(cmdProbe, result(1, "", "")).
+		expect(cmdTar, result(1, "", "tar: containers/web: Cannot open: No such file or directory"))
+
+	res, err := Run(context.Background(), f, cfg, "web")
+	if err == nil {
+		t.Fatal("Run = nil error, want the tar failure")
+	}
+	if res.State != StateError {
+		t.Errorf("State = %v, want error", res.State)
+	}
+	if !strings.Contains(err.Error(), "tar failed (exit 1)") {
+		t.Errorf("err = %v, want the tar exit code", err)
+	}
+	if !strings.Contains(err.Error(), "Cannot open: No such file or directory") {
+		t.Errorf("err = %v, want the remote stderr tail", err)
+	}
+
+	// A failed tar means no pull: no cat was ever issued.
+	for _, c := range f.ran {
+		if strings.HasPrefix(c, "cat ") {
+			t.Errorf("cat issued after tar failure: %q", c)
+		}
+	}
+	if _, statErr := os.Stat(filepath.Dir(localTarball(cfg))); !os.IsNotExist(statErr) {
+		t.Errorf("local backup dir exists after tar failure (stat err %v), want none", statErr)
+	}
+}
+
+func TestRunPullStreamError(t *testing.T) {
+	pinNow(t, fixedAt)
+	cfg := testCfg(t)
+	f := newFakeRunner().
+		expect(cmdUname, result(0, "host1\n", "")).
+		expect(cmdMkdir, result(0, "", "")).
+		expect(cmdProbe, result(1, "", "")).
+		expect(cmdTar, result(0, "", "")).
+		expectStreamErr(cmdCat, []byte("partial-bytes"), errors.New("connection reset by peer"))
+
+	res, err := Run(context.Background(), f, cfg, "web")
+	if err == nil {
+		t.Fatal("Run = nil error, want the pull failure")
+	}
+	if res.State != StateError {
+		t.Errorf("State = %v, want error", res.State)
+	}
+	if !strings.Contains(err.Error(), "pull of host1_web_20261207-0905.tar.gz failed") ||
+		!strings.Contains(err.Error(), "connection reset by peer") {
+		t.Errorf("err = %v, want the pull cause", err)
+	}
+	if !strings.Contains(err.Error(), "partial local file removed; remote tarball left in place") {
+		t.Errorf("err = %v, want the loud partial-file notice", err)
+	}
+
+	// The partial local file must be GONE.
+	if _, statErr := os.Stat(localTarball(cfg)); !os.IsNotExist(statErr) {
+		t.Errorf("partial local file still exists (stat err %v), want it removed", statErr)
+	}
+	// The remote tarball is untouched: no rm, and retention never started.
+	for _, c := range f.ran {
+		if strings.HasPrefix(c, "rm -f") || strings.HasPrefix(c, "ls -1") {
+			t.Errorf("retention ran after a failed pull: %q", c)
+		}
+	}
+}
+
+func TestRunPullExitNonZero(t *testing.T) {
+	pinNow(t, fixedAt)
+	cfg := testCfg(t)
+	// cat exits 2 (e.g. the file vanished between tar and cat); bytes may
+	// still have streamed before the failure — they must not survive.
+	f := newFakeRunner().
+		expect(cmdUname, result(0, "host1\n", "")).
+		expect(cmdMkdir, result(0, "", "")).
+		expect(cmdProbe, result(1, "", "")).
+		expect(cmdTar, result(0, "", "")).
+		expectStreamRes(cmdCat, []byte("partial-bytes"), result(2, "", "cat: missing file"))
+
+	res, err := Run(context.Background(), f, cfg, "web")
+	if err == nil {
+		t.Fatal("Run = nil error, want the pull failure")
+	}
+	if res.State != StateError {
+		t.Errorf("State = %v, want error", res.State)
+	}
+	if !strings.Contains(err.Error(), "pull of host1_web_20261207-0905.tar.gz failed (exit 2)") {
+		t.Errorf("err = %v, want the exit code and stderr", err)
+	}
+	if _, statErr := os.Stat(localTarball(cfg)); !os.IsNotExist(statErr) {
+		t.Errorf("partial local file still exists (stat err %v), want it removed", statErr)
+	}
+}
+
+func TestRunNameCollision(t *testing.T) {
+	pinNow(t, fixedAt)
+	cfg := testCfg(t)
+	// `[ -f ]` exits 0: a tarball with this minute's name already exists.
+	f := newFakeRunner().
+		expect(cmdUname, result(0, "host1\n", "")).
+		expect(cmdMkdir, result(0, "", "")).
+		expect(cmdProbe, result(0, "", ""))
+
+	res, err := Run(context.Background(), f, cfg, "web")
+	if err == nil {
+		t.Fatal("Run = nil error, want the collision refusal")
+	}
+	if res.State != StateError {
+		t.Errorf("State = %v, want error", res.State)
+	}
+	if !strings.Contains(err.Error(), "already exists for this minute") {
+		t.Errorf("err = %v, want the loud collision message", err)
+	}
+
+	// Refusal happens BEFORE any tar: the log must end at the probe.
+	for _, c := range f.ran {
+		if strings.Contains(c, "tar czf") {
+			t.Errorf("tar issued despite a name collision: %q", c)
+		}
+	}
+	wantSeq := []string{cmdUname, cmdMkdir, cmdProbe}
+	if len(f.ran) != len(wantSeq) {
+		t.Fatalf("ran %v, want exactly %v", f.ran, wantSeq)
+	}
+}
+
+func TestRunSanitizesRemoteHostname(t *testing.T) {
+	// `uname -n` output is untrusted: it must reach the tarball name (and
+	// thus the commands) sanitized, never raw. A hostname carrying shell
+	// substitution must never appear in any issued command.
+	pinNow(t, fixedAt)
+	cfg := testCfg(t)
+	probe := "[ -f ~/backups/ctmgr/htouchtmppwned_web_20261207-0905.tar.gz ]"
+	f := newFakeRunner().
+		expect(cmdUname, result(0, "h;$(touch /tmp/pwned)\n", "")).
+		expect(cmdMkdir, result(0, "", "")).
+		expect(probe, result(0, "", "")) // collision ends the flow
+
+	if _, err := Run(context.Background(), f, cfg, "web"); err == nil {
+		t.Fatal("Run = nil error, want the (deliberate) collision refusal")
+	}
+	if len(f.ran) == 0 || f.ran[0] != cmdUname {
+		t.Fatalf("ran %v, want uname -n first", f.ran)
+	}
+	for _, c := range f.ran {
+		if strings.Contains(c, "$(") || strings.Contains(c, "touch /tmp") {
+			t.Errorf("raw remote output reached a command: %q", c)
+		}
+	}
+	if len(f.ran) < 2 || f.ran[1] != cmdMkdir {
+		t.Errorf("second command = %v[1], want the mkdir", f.ran)
+	}
+}
+
+func TestRunTimezoneHonored(t *testing.T) {
+	// timezone: Europe/Berlin (UTC+1 in December) shifts the stamp to 10:05;
+	// every derived command must use the shifted name.
+	pinNow(t, fixedAt)
+	cfg := testCfg(t)
+	cfg.Backup.Timezone = "Europe/Berlin"
+	const name = "host1_web_20261207-1005.tar.gz"
+	gz := gzBytes(t, []byte("z"))
+	f := newFakeRunner().
+		expect(cmdUname, result(0, "host1\n", "")).
+		expect(cmdMkdir, result(0, "", "")).
+		expect("[ -f ~/backups/ctmgr/"+name+" ]", result(1, "", "")).
+		expect("tar czf ~/backups/ctmgr/"+name+" -C 'containers/web' .", result(0, "", "")).
+		expectStream("cat ~/backups/ctmgr/"+name, gz).
+		expect(cmdLs, result(0, "", ""))
+
+	res, err := Run(context.Background(), f, cfg, "web")
+	if err != nil {
+		t.Fatalf("Run = error %v, want nil", err)
+	}
+	if res.State != StateOK {
+		t.Errorf("State = %v, want ok", res.State)
+	}
+	if !strings.Contains(res.Detail, "pulled "+name) {
+		t.Errorf("Detail = %q, want the Berlin-timestamped name", res.Detail)
+	}
+	if _, statErr := os.Stat(filepath.Join(cfg.Backup.Dir, "web", name)); statErr != nil {
+		t.Errorf("local file at the Berlin-timestamped name: %v", statErr)
+	}
+}
+
+func TestRunHostnameErrors(t *testing.T) {
+	tests := []struct {
+		name    string
+		setup   func(*fakeRunner)
+		wantErr string
+	}{
+		{
+			"transport error",
+			func(f *fakeRunner) { f.expectErr(cmdUname, errors.New("connection refused")) },
+			"cannot read the container host's hostname",
+		},
+		{
+			"non-zero exit",
+			func(f *fakeRunner) { f.expect(cmdUname, result(127, "", "sh: uname: not found")) },
+			"uname -n failed (exit 127)",
+		},
+		{
+			"truncated output",
+			func(f *fakeRunner) {
+				r := result(0, "some-hostname", "")
+				r.Truncated = true
+				f.expect(cmdUname, r)
+			},
+			"hostname output was truncated",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			pinNow(t, fixedAt)
+			cfg := testCfg(t)
+			f := newFakeRunner()
+			tt.setup(f)
+			res, err := Run(context.Background(), f, cfg, "web")
+			if err == nil {
+				t.Fatal("Run = nil error, want a hostname error")
+			}
+			if res.State != StateError {
+				t.Errorf("State = %v, want error", res.State)
+			}
+			if !strings.Contains(err.Error(), tt.wantErr) {
+				t.Errorf("err = %v, want %q", err, tt.wantErr)
+			}
+			if len(f.ran) != 1 || f.ran[0] != cmdUname {
+				t.Errorf("ran %v, want only uname -n (fail fast, before any mutation)", f.ran)
+			}
+		})
+	}
+}
+
+func TestRunValidationBeforeAnyCommand(t *testing.T) {
+	tests := []struct {
+		name    string
+		stack   string
+		mutate  func(*config.Config)
+		wantErr string
+	}{
+		{"invalid stack name", "web;rm -rf /", func(c *config.Config) {}, "invalid stack name"},
+		{"empty stack name", "", func(c *config.Config) {}, "invalid stack name"},
+		{
+			"invalid remote_dir",
+			"web",
+			func(c *config.Config) { c.Backup.RemoteDir = "~/bad;dir" },
+			"remote_dir",
+		},
+		{
+			"negative keep_remote",
+			"web",
+			func(c *config.Config) { c.Backup.KeepRemote = -1 },
+			"keep_remote -1 is negative",
+		},
+		{
+			"empty stacks_dir",
+			"web",
+			func(c *config.Config) { c.StacksDir = "" },
+			"stacks_dir is empty",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			pinNow(t, fixedAt)
+			cfg := testCfg(t)
+			tt.mutate(&cfg)
+			f := newFakeRunner()
+			res, err := Run(context.Background(), f, cfg, tt.stack)
+			if err == nil {
+				t.Fatal("Run = nil error, want a validation error")
+			}
+			if res.State != StateError {
+				t.Errorf("State = %v, want error", res.State)
+			}
+			if !strings.Contains(err.Error(), tt.wantErr) {
+				t.Errorf("err = %v, want %q", err, tt.wantErr)
+			}
+			if len(f.ran) != 0 {
+				t.Errorf("ran %v before validation, want no commands at all", f.ran)
+			}
+		})
+	}
+}
+
+func TestRunTruncatedLsIsWarningOnly(t *testing.T) {
+	// A truncated retention listing must never decide deletions — pruning is
+	// skipped with a warning, and the backup itself stays ok.
+	pinNow(t, fixedAt)
+	cfg := testCfg(t)
+	gz := gzBytes(t, []byte("z"))
+	ls := result(0, "host1_web_20261201-0900.tar.gz\n", "") // partial data
+	ls.Truncated = true
+	f := newFakeRunner().
+		expect(cmdUname, result(0, "host1\n", "")).
+		expect(cmdMkdir, result(0, "", "")).
+		expect(cmdProbe, result(1, "", "")).
+		expect(cmdTar, result(0, "", "")).
+		expectStream(cmdCat, gz).
+		expect(cmdLs, ls)
+
+	res, err := Run(context.Background(), f, cfg, "web")
+	if err != nil {
+		t.Fatalf("Run = error %v, want nil", err)
+	}
+	if res.State != StateOK {
+		t.Errorf("State = %v, want ok (retention hiccups are warnings)", res.State)
+	}
+	if !strings.Contains(res.Detail, "warning: listing ~/backups/ctmgr was truncated; skipping retention") {
+		t.Errorf("Detail = %q, want the truncated-listing warning", res.Detail)
+	}
+	for _, c := range f.ran {
+		if strings.HasPrefix(c, "rm -f") {
+			t.Errorf("rm issued from a truncated listing: %q", c)
+		}
+	}
+}
+
+func TestRunPruneFailureIsWarningOnly(t *testing.T) {
+	// A failing rm must not fail the already-successful backup; the warning
+	// lands in Detail next to the summary line.
+	pinNow(t, fixedAt)
+	cfg := testCfg(t)
+	cfg.Backup.KeepRemote = 1
+	gz := gzBytes(t, []byte("z"))
+	f := newFakeRunner().
+		expect(cmdUname, result(0, "host1\n", "")).
+		expect(cmdMkdir, result(0, "", "")).
+		expect(cmdProbe, result(1, "", "")).
+		expect(cmdTar, result(0, "", "")).
+		expectStream(cmdCat, gz).
+		expect(cmdLs, result(0, "host1_web_20261201-0900.tar.gz\nhost1_web_20261207-0905.tar.gz\n", "")).
+		expect("rm -f 'host1_web_20261201-0900.tar.gz'", result(1, "", "rm: permission denied"))
+
+	res, err := Run(context.Background(), f, cfg, "web")
+	if err != nil {
+		t.Fatalf("Run = error %v, want nil", err)
+	}
+	if res.State != StateOK {
+		t.Errorf("State = %v, want ok", res.State)
+	}
+	if !strings.Contains(res.Detail, "warning: could not delete old backup host1_web_20261201-0900.tar.gz (exit 1)") {
+		t.Errorf("Detail = %q, want the rm warning", res.Detail)
+	}
+	if !strings.Contains(res.Detail, "backup of web ok: pulled host1_web_20261207-0905.tar.gz") {
+		t.Errorf("Detail = %q, want the summary line first", res.Detail)
+	}
+}

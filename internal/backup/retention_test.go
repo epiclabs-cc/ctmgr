@@ -1,0 +1,202 @@
+package backup
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+)
+
+// pruneListings builds an ls -1 stdout body from the given lines.
+func pruneListings(lines ...string) string {
+	return strings.Join(lines, "\n") + "\n"
+}
+
+func TestPruneRemoteDeletesOnlyMatchingOldestFirst(t *testing.T) {
+	// 6 of ours (fresh one included), keep 4 → the 2 oldest are pruned,
+	// oldest first. Everything else in the listing is noise of the kinds
+	// retention must never touch (see TestPruneRemoteNeverTouchesForeignNames).
+	f := newFakeRunner().
+		expect(cmdLs, result(0, pruneListings(
+			"host1_web_20261201-0900.tar.gz",
+			"host1_web_20261202-0900.tar.gz",
+			"host1_web_20261203-0900.tar.gz",
+			"host1_web_20261204-0900.tar.gz",
+			"host1_web_20261205-0900.tar.gz",
+			"host1_web_20261207-0905.tar.gz", // the fresh backup
+			"other_web_20261201-0900.tar.gz", // other host
+			"host1_db_20261201-0900.tar.gz",  // other stack
+			"host1_web_20261201-0900.tar.gz2",
+		), "")).
+		expect("rm -f 'host1_web_20261201-0900.tar.gz'", result(0, "", "")).
+		expect("rm -f 'host1_web_20261202-0900.tar.gz'", result(0, "", ""))
+
+	warnings := pruneRemote(context.Background(), f, "host1", "web", "~/backups/ctmgr", 4)
+	if len(warnings) != 0 {
+		t.Errorf("warnings = %v, want none", warnings)
+	}
+	// Exact sequence: ls, then exactly the two oldest deletions in order.
+	wantSeq := []string{
+		cmdLs,
+		"rm -f 'host1_web_20261201-0900.tar.gz'",
+		"rm -f 'host1_web_20261202-0900.tar.gz'",
+	}
+	if len(f.ran) != len(wantSeq) {
+		t.Fatalf("ran %v, want %v", f.ran, wantSeq)
+	}
+	for i, c := range wantSeq {
+		if f.ran[i] != c {
+			t.Errorf("command %d = %q, want %q", i, f.ran[i], c)
+		}
+	}
+}
+
+func TestPruneRemoteNeverTouchesForeignNames(t *testing.T) {
+	// Hostile and foreign names are never prune candidates — anchored
+	// hostname/stack/timestamp/extension matching only. Below the keep
+	// threshold, nothing is deleted at all.
+	f := newFakeRunner().expect(cmdLs, result(0, pruneListings(
+		"../../etc/passwd",
+		"other-host_web_20261201-0900.tar.gz",        // other host
+		"host1_db_20261201-0900.tar.gz",              // other stack
+		"host1_web_20261201-0900.tar.gz2",            // wrong extension
+		"host1_web_20261201-0900.tar.gz.bak",         // suffix sneaks past a sloppy regex
+		"host1Xexample.com_web_20261201-0900.tar.gz", // dot must not match any char
+		" host1_web_20261201-0900.tar.gz",            // leading whitespace breaks the anchor
+		"host1_web_20261201-0900.tar.gz ",            // trailing whitespace breaks the anchor
+		"junk",
+		"",                               // empty line
+		"host1_web_20261206-0900.tar.gz", // ours (1 of 2, keep 7 → no pruning)
+		"host1_web_20261207-0905.tar.gz",
+	), ""))
+
+	warnings := pruneRemote(context.Background(), f, "host1", "web", "~/backups/ctmgr", 7)
+	if len(warnings) != 0 {
+		t.Errorf("warnings = %v, want none", warnings)
+	}
+	if len(f.ran) != 1 || f.ran[0] != cmdLs {
+		t.Errorf("ran %v, want only the ls (no rm for foreign names, ever)", f.ran)
+	}
+}
+
+func TestPruneRemoteDottedHostnameEscaping(t *testing.T) {
+	// A hostname containing dots must match exactly (QuoteMeta), so a name
+	// that differs only at a dot position can never sneak through.
+	f := newFakeRunner().
+		expect("ls -1 ~/rbk", result(0, pruneListings(
+			"host.example.com_web_20261201-0900.tar.gz",
+			"hostXexample.com_web_20261201-0900.tar.gz",
+			"hostaexample.com_web_20261201-0900.tar.gz",
+		), "")).
+		expect("rm -f 'host.example.com_web_20261201-0900.tar.gz'", result(0, "", ""))
+
+	warnings := pruneRemote(context.Background(), f, "host.example.com", "web", "~/rbk", 0)
+	if len(warnings) != 0 {
+		t.Errorf("warnings = %v, want none", warnings)
+	}
+	if len(f.ran) != 2 || f.ran[1] != "rm -f 'host.example.com_web_20261201-0900.tar.gz'" {
+		t.Errorf("ran %v, want ls plus exactly the one matching rm", f.ran)
+	}
+}
+
+func TestPruneRemoteRmFailureWarnsAndContinues(t *testing.T) {
+	// Each rm failure is a warning; the loop must continue pruning the rest.
+	f := newFakeRunner().
+		expect(cmdLs, result(0, pruneListings(
+			"host1_web_20261201-0900.tar.gz",
+			"host1_web_20261202-0900.tar.gz",
+			"host1_web_20261203-0900.tar.gz",
+			"host1_web_20261204-0900.tar.gz",
+		), "")).
+		expect("rm -f 'host1_web_20261201-0900.tar.gz'", result(1, "", "rm: permission denied")).
+		expectErr("rm -f 'host1_web_20261202-0900.tar.gz'", errors.New("connection dropped")).
+		expect("rm -f 'host1_web_20261203-0900.tar.gz'", result(0, "", ""))
+
+	warnings := pruneRemote(context.Background(), f, "host1", "web", "~/backups/ctmgr", 1)
+	if len(warnings) != 2 {
+		t.Fatalf("warnings = %v, want exactly 2", warnings)
+	}
+	if !strings.Contains(warnings[0], "warning: could not delete old backup host1_web_20261201-0900.tar.gz (exit 1)") ||
+		!strings.Contains(warnings[0], "permission denied") {
+		t.Errorf("warnings[0] = %q, want the exit-code warning with stderr", warnings[0])
+	}
+	if !strings.Contains(warnings[1], "warning: could not delete old backup host1_web_20261202-0900.tar.gz") ||
+		!strings.Contains(warnings[1], "connection dropped") {
+		t.Errorf("warnings[1] = %q, want the transport-error warning", warnings[1])
+	}
+	// The successful third deletion still ran after the two failures.
+	if len(f.ran) != 4 {
+		t.Fatalf("ran %v, want ls plus all three rms", f.ran)
+	}
+	if f.ran[3] != "rm -f 'host1_web_20261203-0900.tar.gz'" {
+		t.Errorf("last command = %q, want the third rm", f.ran[3])
+	}
+}
+
+func TestPruneRemoteLsFailuresSkipPruning(t *testing.T) {
+	tests := []struct {
+		name     string
+		setup    func(*fakeRunner)
+		wantWarn string
+	}{
+		{
+			"transport error",
+			func(f *fakeRunner) { f.expectErr(cmdLs, errors.New("connection reset")) },
+			"warning: could not list ~/backups/ctmgr for retention",
+		},
+		{
+			"non-zero exit",
+			func(f *fakeRunner) { f.expect(cmdLs, result(2, "", "ls: cannot access")) },
+			"warning: listing ~/backups/ctmgr failed (exit 2)",
+		},
+		{
+			"truncated listing",
+			func(f *fakeRunner) {
+				r := result(0, "host1_web_20261201-0900.tar.gz\n", "")
+				r.Truncated = true
+				f.expect(cmdLs, r)
+			},
+			"warning: listing ~/backups/ctmgr was truncated; skipping retention",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newFakeRunner()
+			tt.setup(f)
+			// A listing below the keep threshold would otherwise prune
+			// nothing either — feed data that WOULD trigger deletions if
+			// it were trusted, to prove the skip is what held them back.
+			if res, ok := f.results[cmdLs]; ok && !res.Truncated && res.ExitCode == 0 {
+				t.Fatal("setup must make the listing unusable for this test")
+			}
+			warnings := pruneRemote(context.Background(), f, "host1", "web", "~/backups/ctmgr", 1)
+			if len(warnings) != 1 || !strings.Contains(warnings[0], tt.wantWarn) {
+				t.Errorf("warnings = %v, want one containing %q", warnings, tt.wantWarn)
+			}
+			for _, c := range f.ran {
+				if strings.HasPrefix(c, "rm -f") {
+					t.Errorf("rm issued despite an unusable listing: %q", c)
+				}
+			}
+			if len(f.ran) != 1 || f.ran[0] != cmdLs {
+				t.Errorf("ran %v, want only the ls", f.ran)
+			}
+		})
+	}
+}
+
+func TestPruneRemoteKeepThreshold(t *testing.T) {
+	// keep >= len(ours): nothing to delete, no rm commands at all.
+	f := newFakeRunner().expect(cmdLs, result(0, pruneListings(
+		"host1_web_20261201-0900.tar.gz",
+		"host1_web_20261202-0900.tar.gz",
+		"host1_web_20261203-0900.tar.gz",
+	), ""))
+
+	if warnings := pruneRemote(context.Background(), f, "host1", "web", "~/backups/ctmgr", 3); len(warnings) != 0 {
+		t.Errorf("warnings = %v, want none", warnings)
+	}
+	if len(f.ran) != 1 || f.ran[0] != cmdLs {
+		t.Errorf("ran %v, want only the ls (at-threshold means no deletions)", f.ran)
+	}
+}
