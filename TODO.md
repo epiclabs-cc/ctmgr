@@ -2,7 +2,7 @@
 
 ## M0 — Scaffolding
 - [x] git init (SHA-256, matching the remote) + README stub + .gitignore; pushed to epiclabs-cc/ctmgr; Apache-2.0 LICENSE came from the remote's initial commit
-- [x] go.mod (github.com/epiclabs-cc/ctmgr, go 1.25), project layout (cmd/ctmgr, internal/{core,ssh,backup,upgrade})
+- [x] go.mod (github.com/epiclabs-cc/ctmgr, go 1.26.0), project layout (cmd/ctmgr, internal/{core,ssh,backup,upgrade})
 - [x] CI skeleton (GitHub Actions: golangci-lint + build/vet/test on push and PR)
 - [x] Owner: clone mattpocock/skills to ~/dev/skills/mattpocock-skills + register in global opencode.json skills array (global install, outside repo)
 - [x] Run setup-matt-pocock-skills once in this repo (local-file ticket tracker for now)
@@ -23,6 +23,10 @@
 ## M2.5 — Binary artifacts (pulled forward from M5)
 - [x] CI build job: stamped linux/amd64 + linux/arm64 artifacts on every push to main (GoReleaser and tagged releases remain in M5)
 
+## M2.6 — Onboarding commands (small insert before M3)
+- [ ] `ctmgr init` — scaffold `~/.config/ctmgr/config.yaml` if absent (never overwrite): prompt for address / user / key path / known_hosts path / stacks_dir, validate with the existing `internal/config` rules, write 0600; point at the deployment guide for the rest
+- [ ] `ctmgr ssh-keygen` — generate a dedicated ed25519 keypair for ctmgr when none is configured: shell out to the local `ssh-keygen` binary (no passphrase, v1 constraint — x/crypto cannot *write* OpenSSH private-key format); print the ready-to-run `ssh-copy-id` command for the configured user/address
+
 ## M3 — Backups
 - [ ] `ctmgr backup <stack|--all>` — live tar mode (remote tar → local backup dir)
 - [ ] stop-tar-start mode with restart-failure handling
@@ -38,3 +42,4 @@
 - [ ] Docker SSH+DinD integration harness in CI; include SSH keepalive (deferred from M1 review M2)
 - [ ] Error-handling & SSH security review (code-reviewer pass)
 - [ ] GoReleaser + tagged v0.1.0 release, README/docs polish
+- [ ] `ctmgr self-update` — check for (and optionally install) newer published releases from GitHub epiclabs-cc/ctmgr; requires the GoReleaser release item above; named `self-update` because `ctmgr upgrade <stack> <tag>` is the M4 stack-upgrade command; check-only vs. install-in-place is a design decision to make when implemented (possibly ADR-worthy)
