@@ -264,13 +264,15 @@ func stopStartBackup(ctx context.Context, r ssh.Runner, cfg config.Config, spec 
 	}, nil
 }
 
-// composeCmd renders one `docker compose` invocation for the stack. Both
-// paths are QuotePOSIX-quoted: stackDir is config- and discovery-derived,
-// composeFile a probe-echoed literal — quoting is the standing rule for
-// anything that travels into a remote command.
+// composeCmd renders one `docker compose` invocation for the stack. It
+// delegates to core.ComposeCommand, which runs the command from INSIDE the
+// stack directory (docker compose resolves -f against the process working
+// directory, not --project-directory). Both paths are QuotePOSIX-quoted:
+// stackDir is config- and discovery-derived, composeFile a probe-echoed
+// literal — quoting is the standing rule for anything that travels into a
+// remote command.
 func composeCmd(stackDir, composeFile, verb string) string {
-	return fmt.Sprintf("docker compose --project-directory %s -f %s %s",
-		ssh.QuotePOSIX(stackDir), ssh.QuotePOSIX(composeFile), verb)
+	return core.ComposeCommand(stackDir, composeFile, verb)
 }
 
 // runCompose runs one `docker compose` verb for the stack and maps a failure

@@ -37,8 +37,8 @@ func catEnvCmd(name string) string {
 }
 
 func psStackCmd(name string) string {
-	return "docker compose --project-directory " + ssh.QuotePOSIX("containers/"+name) +
-		" -f 'compose.yml' ps --format json"
+	return "cd " + ssh.QuotePOSIX("containers/"+name) +
+		" && docker compose -f 'compose.yml' ps --format json"
 }
 
 func runStackStatuses(t *testing.T, fx *statusFixture, filter string) []StackStatus {

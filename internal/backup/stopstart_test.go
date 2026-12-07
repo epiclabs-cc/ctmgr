@@ -23,9 +23,9 @@ const (
 	cmdProbeCompose = "if [ -f 'containers/web/compose.yml' ]; then echo compose.yml; elif [ -f 'containers/web/docker-compose.yml' ]; then echo docker-compose.yml; fi"
 	cmdLSStacks     = "ls -1 'containers'"
 	cmdCatEnv       = "cat 'containers/web/.env'"
-	cmdPs           = "docker compose --project-directory 'containers/web' -f 'compose.yml' ps --format json"
-	cmdStop         = "docker compose --project-directory 'containers/web' -f 'compose.yml' stop"
-	cmdUp           = "docker compose --project-directory 'containers/web' -f 'compose.yml' up -d"
+	cmdPs           = "cd 'containers/web' && docker compose -f 'compose.yml' ps --format json"
+	cmdStop         = "cd 'containers/web' && docker compose -f 'compose.yml' stop"
+	cmdUp           = "cd 'containers/web' && docker compose -f 'compose.yml' up -d"
 )
 
 // stopStartCfg is testCfg with the stop-start mode selected.

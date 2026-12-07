@@ -20,8 +20,8 @@ func statusFixture() *fakeRunner {
 			" ]; then echo compose.yml; elif [ -f "+ssh.QuotePOSIX("containers/"+name+"/docker-compose.yml")+
 			" ]; then echo docker-compose.yml; fi"] = ssh.Result{Stdout: "compose.yml\n", ExitCode: 0}
 		f.results["cat "+ssh.QuotePOSIX("containers/"+name+"/.env")] = ssh.Result{Stdout: "IMG_TAG=1.0\n", ExitCode: 0}
-		f.results["docker compose --project-directory "+ssh.QuotePOSIX("containers/"+name)+
-			" -f 'compose.yml' ps --format json"] =
+		f.results["cd "+ssh.QuotePOSIX("containers/"+name)+
+			" && docker compose -f 'compose.yml' ps --format json"] =
 			ssh.Result{Stdout: `[{"Service":"app","Image":"app:1.0"}]`, ExitCode: 0}
 	}
 	return f
@@ -31,8 +31,8 @@ func TestRunStatusTableHappyPath(t *testing.T) {
 	f := statusFixture()
 	// api runs an older tag → drift, which is informational (exit stays 0).
 	f.results["cat "+ssh.QuotePOSIX("containers/api/.env")] = ssh.Result{Stdout: "IMG_TAG=2.0\n", ExitCode: 0}
-	f.results["docker compose --project-directory "+ssh.QuotePOSIX("containers/api")+
-		" -f 'compose.yml' ps --format json"] =
+	f.results["cd "+ssh.QuotePOSIX("containers/api")+
+		" && docker compose -f 'compose.yml' ps --format json"] =
 		ssh.Result{Stdout: `[{"Service":"app","Image":"app:1.9"}]`, ExitCode: 0}
 
 	var out strings.Builder
@@ -83,8 +83,8 @@ func TestRunStatusTableErrorRowDoesNotStopOthers(t *testing.T) {
 	// api's compose ps probe failing (the fake errors on a missing command)
 	// → ERROR row + exit 1; web is still probed and stays OK.
 	f := statusFixture()
-	delete(f.results, "docker compose --project-directory "+ssh.QuotePOSIX("containers/api")+
-		" -f 'compose.yml' ps --format json")
+	delete(f.results, "cd "+ssh.QuotePOSIX("containers/api")+
+		" && docker compose -f 'compose.yml' ps --format json")
 
 	var out strings.Builder
 	err := runStatusTable(context.Background(), fakeCfg(), f, "", &out)
@@ -176,8 +176,8 @@ func TestRunStatusTableDigestRow(t *testing.T) {
 	// Digest-pinned images are shown as-is in the RUNNING column and always
 	// read as drift against a plain configured tag.
 	f := statusFixture()
-	f.results["docker compose --project-directory "+ssh.QuotePOSIX("containers/web")+
-		" -f 'compose.yml' ps --format json"] =
+	f.results["cd "+ssh.QuotePOSIX("containers/web")+
+		" && docker compose -f 'compose.yml' ps --format json"] =
 		ssh.Result{Stdout: `[{"Service":"app","Image":"app@sha256:abc123"}]`, ExitCode: 0}
 
 	var out strings.Builder

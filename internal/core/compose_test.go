@@ -10,7 +10,25 @@ import (
 )
 
 func psCmd(dir, file string) string {
-	return "docker compose --project-directory '" + dir + "' -f '" + file + "' ps --format json"
+	return "cd '" + dir + "' && docker compose -f '" + file + "' ps --format json"
+}
+
+func TestComposeCommandRunsInStackDir(t *testing.T) {
+	// The real-host regression: docker compose resolves -f against the
+	// process working directory, NOT --project-directory, so the command must
+	// cd into the stack dir first — and must not carry --project-directory
+	// at all (it pointed at the remote HOME and failed there).
+	got := ComposeCommand("containers/web", "compose.yml", "ps --format json")
+	wantPrefix := "cd 'containers/web' && docker compose -f 'compose.yml'"
+	if !strings.HasPrefix(got, wantPrefix) {
+		t.Errorf("ComposeCommand = %q, want it to start with %q", got, wantPrefix)
+	}
+	if !strings.HasSuffix(got, "ps --format json") {
+		t.Errorf("ComposeCommand = %q, want the subcommand last", got)
+	}
+	if strings.Contains(got, "--project-directory") {
+		t.Errorf("ComposeCommand = %q, want no --project-directory flag", got)
+	}
 }
 
 func TestRunningImagesArrayShape(t *testing.T) {

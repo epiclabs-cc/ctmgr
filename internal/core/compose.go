@@ -9,6 +9,15 @@ import (
 	"github.com/epiclabs-cc/ctmgr/internal/ssh"
 )
 
+// ComposeCommand returns a remote shell command that runs `docker compose <subcommand>`
+// from INSIDE the stack directory. cd matters: docker compose resolves -f relative to
+// the process working directory, not --project-directory; project-dir and .env both
+// then resolve to the compose file's directory.
+func ComposeCommand(stackDir, composeFile, subcommand string) string {
+	return fmt.Sprintf("cd %s && docker compose -f %s %s",
+		ssh.QuotePOSIX(stackDir), ssh.QuotePOSIX(composeFile), subcommand)
+}
+
 // ServiceImage is one running container as compose reports it: the compose
 // service name and the image reference it runs (e.g. "nginx:1.2.3",
 // "registry:5000/app@sha256:...").
@@ -29,8 +38,7 @@ type ServiceImage struct {
 // (imageRepoTag), compared, and displayed — never re-interpolated into a
 // remote command.
 func RunningImages(ctx context.Context, r ssh.Runner, stackDir, composeFile string) ([]ServiceImage, error) {
-	cmd := fmt.Sprintf("docker compose --project-directory %s -f %s ps --format json",
-		ssh.QuotePOSIX(stackDir), ssh.QuotePOSIX(composeFile))
+	cmd := ComposeCommand(stackDir, composeFile, "ps --format json")
 	res, err := r.Run(ctx, cmd)
 	if err != nil {
 		return nil, fmt.Errorf("docker compose ps in %s: %w", stackDir, err)
