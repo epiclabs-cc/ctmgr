@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -57,7 +58,11 @@ func TestLoadConfigDefaultsEmptyFileWrapsErrNotExist(t *testing.T) {
 
 func TestLoadConfigDefaultsMatchesLoad(t *testing.T) {
 	// With the referenced files present, the defaults loader must agree with
-	// config.Load on every field (except the file-existence requirement).
+	// config.Load on every field it promises to mirror (host + stacks_dir).
+	// Backup is deliberately NOT compared field-for-field since M3: Load
+	// applies the backup defaults (dir/remote_dir/mode/keep_remote/timezone),
+	// while LoadConfigDefaults is lenient and shape-only — it carries backup
+	// fields through as written and defaults nothing.
 	dir := t.TempDir()
 	key := filepath.Join(dir, "key")
 	kh := filepath.Join(dir, "kh")
@@ -77,8 +82,13 @@ func TestLoadConfigDefaultsMatchesLoad(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadConfigDefaults: %v", err)
 	}
-	if fromLoad != fromDefaults {
-		t.Errorf("LoadConfigDefaults = %+v, want config.Load's %+v", fromDefaults, fromLoad)
+	// reflect.DeepEqual (not ==): Config gained a map field (stacks, M3),
+	// making the struct non-comparable. Compare the mirrored subsets only.
+	if !reflect.DeepEqual(fromLoad.Host, fromDefaults.Host) {
+		t.Errorf("LoadConfigDefaults.Host = %+v, want config.Load's %+v", fromDefaults.Host, fromLoad.Host)
+	}
+	if fromLoad.StacksDir != fromDefaults.StacksDir {
+		t.Errorf("LoadConfigDefaults.StacksDir = %q, want config.Load's %q", fromDefaults.StacksDir, fromLoad.StacksDir)
 	}
 }
 

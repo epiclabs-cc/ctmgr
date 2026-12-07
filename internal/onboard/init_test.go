@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -268,7 +269,24 @@ func TestInitConfigModesAndRoundTrip(t *testing.T) {
 	}
 	cfg.Host.Key = key // loaded form has ~ expanded; ours was already absolute
 	cfg.Host.KnownHosts = kh
-	if loaded != cfg {
+	// M3: config.Load applies the backup defaults (dir/remote_dir/mode/
+	// keep_remote/timezone); fullCfg writes no backup section, so mirror those
+	// defaults onto the want side. DefaultBackupDir is ~-prefixed and gets
+	// expanded locally by Load.
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Backup = config.BackupConfig{
+		Dir:        filepath.Join(home, "backups", "ctmgr"),
+		RemoteDir:  config.DefaultBackupRemoteDir,
+		Mode:       config.DefaultBackupMode,
+		Timezone:   config.DefaultBackupTimezone,
+		KeepRemote: config.DefaultBackupKeep,
+	}
+	// reflect.DeepEqual (not ==): Config gained a map field (stacks, M3),
+	// making the struct non-comparable.
+	if !reflect.DeepEqual(loaded, cfg) {
 		t.Errorf("round trip mismatch:\n got %+v\nwant %+v", loaded, cfg)
 	}
 }

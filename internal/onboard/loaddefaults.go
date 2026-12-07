@@ -17,8 +17,11 @@ import (
 // The CTMGR_SSH_KEY environment variable is honored; user/key/known_hosts
 // are trimmed and ~ paths in key/known_hosts are expanded against the home
 // directory; the result must pass config.ValidateShape (format rules only).
-// stacks_dir is carried through but not defaulted here — it plays no role in
-// key generation.
+// stacks_dir is carried through but not defaulted here — it plays no role
+// in key generation. The same goes for the backup policy (M3): config.Load
+// applies the backup defaults at normalize time, but this loader leaves
+// those fields exactly as written (lenient, shape-only; key generation
+// reads none of them).
 //
 // A missing or empty config file is not fatal: the returned error wraps
 // os.ErrNotExist so the cmd layer can fall back to flag-only defaults

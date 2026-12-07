@@ -10,14 +10,71 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"gopkg.in/yaml.v3"
 )
 
 // DefaultStacksDir is used when stacks_dir is not set in the config file.
 const DefaultStacksDir = "containers"
+
+// Backup default values, applied in normalizeAndValidate (ADR-0004, M3).
+const (
+	DefaultBackupDir       = "~/backups/ctmgr"
+	DefaultBackupRemoteDir = "~/backups/ctmgr"
+	DefaultBackupMode      = "live"
+	DefaultBackupKeep      = 7
+	DefaultBackupTimezone  = "local"
+)
+
+// Backup modes. ModeLive tars the stack while it keeps running; ModeStopStart
+// stops the stack (docker compose stop), tars it, and brings it back up with
+// verification (ADR-0004).
+const (
+	ModeLive      = "live"
+	ModeStopStart = "stop-start"
+)
+
+// BackupConfig is the backup policy (ADR-0004): where tarballs land, the
+// mode, retention on the container host, and the timezone used for tarball
+// names. Zero values mean "unset" — defaults are applied by Load's
+// normalizeAndValidate, and EffectiveBackup merges non-zero per-stack
+// overrides over the base.
+//
+// Note on explicit values: a YAML `keep_remote: 0` is indistinguishable from
+// an unset field (both are the zero value), so an explicit 0 is treated as
+// unset and normalizes to the default 7. Per-stack overrides follow the same
+// rule: 0 inherits. `mode: ""` / `timezone: ""` inherit the same way.
+type BackupConfig struct {
+	// Dir is the LOCAL backup directory on the control host; a leading ~ is
+	// expanded locally (unlike RemoteDir, whose ~ is expanded remotely at
+	// runtime — never at load time, because it must reach the remote shell
+	// unexpanded).
+	Dir string `yaml:"dir,omitempty"`
+	// RemoteDir is the backup directory on the container host. Validated
+	// against the remote-path allowlist (see ValidateRemoteDir) so it can be
+	// embedded unquoted into remote commands with its leading ~ intact —
+	// quoting would defeat tilde expansion (CWE-78, defense by allowlist).
+	RemoteDir string `yaml:"remote_dir,omitempty"`
+	// Mode is "live" (default) or "stop-start" (ADR-0004).
+	Mode string `yaml:"mode,omitempty"`
+	// Timezone is "local" (case-insensitive), "UTC", or an IANA zone name
+	// (e.g. "Europe/Berlin"); used for the tarball name's timestamp.
+	Timezone string `yaml:"timezone,omitempty"`
+	// KeepRemote is how many backups per stack the container host keeps
+	// (retention; the newest wins). Non-negative.
+	KeepRemote int `yaml:"keep_remote,omitempty"`
+}
+
+// StackConfig is one stack's per-stack overrides; a nil Backup means "no
+// override, inherit the top-level backup policy".
+type StackConfig struct {
+	Backup *BackupConfig `yaml:"backup,omitempty"`
+}
 
 // HostConfig describes the single remote host ctmgr talks to (v1).
 type HostConfig struct {
@@ -36,6 +93,12 @@ type HostConfig struct {
 type Config struct {
 	Host      HostConfig `yaml:"host"`
 	StacksDir string     `yaml:"stacks_dir"`
+	// Backup is the top-level backup policy (ADR-0004); defaults are applied
+	// at load time.
+	Backup BackupConfig `yaml:"backup,omitempty"`
+	// Stacks maps stack names (directory names under stacks_dir) to
+	// per-stack overrides. A nil map means no overrides.
+	Stacks map[string]StackConfig `yaml:"stacks,omitempty"`
 }
 
 // warnOut is where warnings are written. A variable (not a direct
@@ -118,10 +181,12 @@ func DecodeStrict(path string, r io.Reader) (Config, error) {
 // ValidateShape checks the config's format rules only: the address form
 // ("host" or "host:port", no "@", no whitespace), that user / key /
 // known_hosts are non-empty, and the stacks_dir allowlist (an empty
-// stacks_dir is valid here because Load defaults it). It performs NO
-// file-existence checks and mutates nothing, so it is safe to run on an
-// assembled-but-not-yet-written config (internal/onboard) with paths that do
-// not exist yet.
+// stacks_dir is valid here because Load defaults it). It also checks the
+// backup/stacks schema fields (M3): backup mode, keep_remote, timezone,
+// remote_dir allowlist, and per-stack override keys. Empty/zero backup
+// fields are valid here because Load defaults them — this is what lets
+// internal/onboard validate an assembled-but-not-yet-written config. It
+// performs NO file-existence checks and mutates nothing.
 func ValidateShape(cfg Config) error {
 	if err := validateAddress(cfg.Host.Address); err != nil {
 		return err
@@ -137,6 +202,44 @@ func ValidateShape(cfg Config) error {
 	}
 	if cfg.StacksDir != "" {
 		return validateStacksDir(cfg.StacksDir)
+	}
+	if err := validateBackupFields("backup", cfg.Backup); err != nil {
+		return err
+	}
+	for name, sc := range cfg.Stacks {
+		if err := validateStackKey(name); err != nil {
+			return err
+		}
+		if sc.Backup == nil {
+			continue
+		}
+		if err := validateBackupFields("stacks."+name+".backup", *sc.Backup); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// validateBackupFields checks one BackupConfig's format rules. prefix is the
+// YAML path of the struct ("backup" or "stacks.<name>.backup") used in error
+// messages. Unset fields ("" / 0) are valid: Load defaults them, and
+// EffectiveBackup treats them as "inherit".
+func validateBackupFields(prefix string, b BackupConfig) error {
+	if b.Mode != "" && b.Mode != ModeLive && b.Mode != ModeStopStart {
+		return fmt.Errorf("%s.mode %q is invalid; use \"live\" or \"stop-start\"", prefix, b.Mode)
+	}
+	if b.KeepRemote < 0 {
+		return fmt.Errorf("%s.keep_remote %d is negative; backups to keep must be 0 or more", prefix, b.KeepRemote)
+	}
+	if b.RemoteDir != "" {
+		if err := ValidateRemoteDir(b.RemoteDir); err != nil {
+			return fmt.Errorf("%s.remote_dir: %w", prefix, err)
+		}
+	}
+	if b.Timezone != "" {
+		if _, err := ResolveTimezone(b.Timezone); err != nil {
+			return fmt.Errorf("%s.timezone: %w", prefix, err)
+		}
 	}
 	return nil
 }
@@ -181,6 +284,35 @@ func (c *Config) normalizeAndValidate(path string) error {
 	if c.StacksDir == "" {
 		c.StacksDir = DefaultStacksDir
 	}
+
+	// Backup defaults (ADR-0004/M3). Zero values mean unset; note that an
+	// explicit keep_remote: 0 is indistinguishable and inherits the default
+	// (documented on BackupConfig).
+	if c.Backup.Dir == "" {
+		c.Backup.Dir = DefaultBackupDir
+	}
+	if c.Backup.RemoteDir == "" {
+		c.Backup.RemoteDir = DefaultBackupRemoteDir
+	}
+	if c.Backup.Mode == "" {
+		c.Backup.Mode = DefaultBackupMode
+	}
+	if c.Backup.KeepRemote == 0 {
+		c.Backup.KeepRemote = DefaultBackupKeep
+	}
+	if c.Backup.Timezone == "" {
+		c.Backup.Timezone = DefaultBackupTimezone
+	}
+
+	// backup.dir is a LOCAL path: expand ~ against the control host's home
+	// now, so consumers get a concrete path. backup.remote_dir is a REMOTE
+	// path — it must never be expanded here; the remote shell expands its ~
+	// at runtime (and the allowlist keeps it shell-safe unquoted).
+	dir, err := ExpandPath(c.Backup.Dir)
+	if err != nil {
+		return fmt.Errorf("backup.dir: %w", err)
+	}
+	c.Backup.Dir = dir
 	return nil
 }
 
@@ -241,6 +373,119 @@ func validateStacksDir(dir string) error {
 		}
 	}
 	return nil
+}
+
+// remoteDirPolicy is the actionable fix text appended to every
+// backup.remote_dir validation error. The allowlist ([A-Za-z0-9._/-]+, with
+// an optional leading ~) is what makes embedding the path UNQUOTED into
+// remote commands safe: quoting would defeat tilde expansion, so instead the
+// charset is restricted until no shell metacharacter can exist (CWE-78,
+// defense by construction — see internal/backup for the usage).
+const remoteDirPolicy = "backup.remote_dir may contain only letters, digits, dot, underscore, slash, and an optional leading ~ (the container-host user's home); relative paths resolve against the remote user's home directory"
+
+// ValidateRemoteDir keeps backup.remote_dir inside a positively allowlisted
+// charset — an optional leading ~ (alone or followed by /), then
+// [A-Za-z0-9._/-]+, never starting with "-" — so it can be embedded unquoted
+// into remote commands with tilde expansion intact (see remoteDirPolicy).
+// Exported because internal/backup re-checks it before every embed: config
+// validation is trusted, but the backup package must not rely on its caller
+// having loaded the config through config.Load (defense in depth).
+func ValidateRemoteDir(dir string) error {
+	rest, hasTilde := strings.CutPrefix(dir, "~")
+	if hasTilde {
+		// Allow "~" alone and "~/..." but not "~user": a user-home expansion
+		// is a feature we deliberately do not allowlist (who knows whose
+		// home ends up holding plaintext secrets).
+		if rest != "" && !strings.HasPrefix(rest, "/") {
+			return fmt.Errorf("remote_dir %q: a leading ~ must stand alone or be followed by / (no ~user paths); %s", dir, remoteDirPolicy)
+		}
+	} else if strings.HasPrefix(dir, "-") {
+		return fmt.Errorf("remote_dir %q must not start with \"-\" (a remote shell would read it as an option); %s", dir, remoteDirPolicy)
+	}
+	for _, r := range rest {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9',
+			r == '.', r == '_', r == '/', r == '-':
+			continue
+		default:
+			return fmt.Errorf("remote_dir %q contains %q; %s", dir, string(r), remoteDirPolicy)
+		}
+	}
+	return nil
+}
+
+// stackKeyRe is the allowlist for stacks map keys: they name a stack's
+// directory under stacks_dir and are compared against (or displayed next to)
+// remote-derived names, so anything outside [A-Za-z0-9._-]+ can never match
+// a real stack and is rejected at load time.
+var stackKeyRe = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
+
+// validateStackKey checks a stacks map key against the stack-name allowlist.
+func validateStackKey(name string) error {
+	if !stackKeyRe.MatchString(name) {
+		return fmt.Errorf("stacks: invalid stack name %q; stack names may contain only letters, digits, dot, underscore, dash (they must match a directory under stacks_dir)", name)
+	}
+	return nil
+}
+
+// tzCache caches time.LoadLocation results (and errors) per zone name, so
+// repeated EffectiveBackup/ResolveTimezone calls do not re-parse the zone
+// files. time.LoadLocation is stdlib — no new dependency (ADR-0001).
+var tzCache sync.Map
+
+// ResolveTimezone maps a backup.timezone value to a *time.Location:
+// "local" (case-insensitive) → time.Local, "UTC" (case-insensitive) →
+// time.UTC, anything else → time.LoadLocation (IANA name, e.g.
+// "Europe/Berlin"). Lookups are cached. The error names the value and says
+// what to use instead. Exported because internal/backup resolves the same
+// value for tarball naming — one home for the rule.
+func ResolveTimezone(tz string) (*time.Location, error) {
+	switch strings.ToLower(tz) {
+	case "local":
+		return time.Local, nil
+	case "utc":
+		return time.UTC, nil
+	case "":
+		return nil, errors.New("timezone is empty; use 'local', 'UTC', or an IANA zone name")
+	}
+	if loc, ok := tzCache.Load(tz); ok {
+		return loc.(*time.Location), nil
+	}
+	loc, err := time.LoadLocation(tz)
+	if err != nil {
+		return nil, fmt.Errorf("timezone %q is not a known zone; use 'local', 'UTC', or an IANA zone name (e.g. \"Europe/Berlin\")", tz)
+	}
+	tzCache.Store(tz, loc)
+	return loc, nil
+}
+
+// EffectiveBackup returns the backup policy for stack: the top-level
+// BackupConfig with any per-stack override merged over it. Unset override
+// fields ("" / 0) inherit the top-level value; the result is a merged copy —
+// mutating it never touches the config. The receiver is a value, so this is
+// safe to call on a decoded config (call it on one that went through Load to
+// also inherit the applied defaults).
+func (c Config) EffectiveBackup(stack string) BackupConfig {
+	merged := c.Backup
+	if sc, ok := c.Stacks[stack]; ok && sc.Backup != nil {
+		o := sc.Backup
+		if o.Dir != "" {
+			merged.Dir = o.Dir
+		}
+		if o.RemoteDir != "" {
+			merged.RemoteDir = o.RemoteDir
+		}
+		if o.Mode != "" {
+			merged.Mode = o.Mode
+		}
+		if o.Timezone != "" {
+			merged.Timezone = o.Timezone
+		}
+		if o.KeepRemote != 0 {
+			merged.KeepRemote = o.KeepRemote
+		}
+	}
+	return merged
 }
 
 // ExpandPath expands a leading ~ to the user's home directory. Exported so
