@@ -151,9 +151,9 @@ func testCfg(t *testing.T) config.Config {
 // The exact strings are the contract; a change here must be deliberate.
 const (
 	cmdUname = "uname -n"
-	cmdMkdir = "[ -d ~/backups/ctmgr ] || mkdir -p ~/backups/ctmgr"
+	cmdMkdir = "[ -d ~/backups/ctmgr ] || mkdir -m 700 -p ~/backups/ctmgr"
 	cmdProbe = "[ -f ~/backups/ctmgr/host1_web_20261207-0905_UTC.tar.gz ]"
-	cmdTar   = "tar czf ~/backups/ctmgr/host1_web_20261207-0905_UTC.tar.gz -C 'containers/web' ."
+	cmdTar   = "(umask 077; tar czf ~/backups/ctmgr/host1_web_20261207-0905_UTC.tar.gz -C 'containers/web' .)"
 	cmdCat   = "cat ~/backups/ctmgr/host1_web_20261207-0905_UTC.tar.gz"
 	cmdLs    = "ls -1 ~/backups/ctmgr"
 )
@@ -492,7 +492,7 @@ func TestRunHostnameFallbackLocalDirNaming(t *testing.T) {
 		expect(cmdUname, result(0, "  \n", "")). // sanitizes to ""
 		expect(cmdMkdir, result(0, "", "")).
 		expect("[ -f ~/backups/ctmgr/"+name+" ]", result(1, "", "")).
-		expect("tar czf ~/backups/ctmgr/"+name+" -C 'containers/web' .", result(0, "", "")).
+		expect("(umask 077; tar czf ~/backups/ctmgr/"+name+" -C 'containers/web' .)", result(0, "", "")).
 		expectStream("cat ~/backups/ctmgr/"+name, gz).
 		expect(cmdLs, result(0, "", ""))
 
@@ -530,7 +530,7 @@ func TestRunDotOnlyHostnameStaysUnderBackupDir(t *testing.T) {
 		expect(cmdUname, result(0, "..\n", "")).
 		expect(cmdMkdir, result(0, "", "")).
 		expect("[ -f ~/backups/ctmgr/"+name+" ]", result(1, "", "")).
-		expect("tar czf ~/backups/ctmgr/"+name+" -C 'containers/web' .", result(0, "", "")).
+		expect("(umask 077; tar czf ~/backups/ctmgr/"+name+" -C 'containers/web' .)", result(0, "", "")).
 		expectStream("cat ~/backups/ctmgr/"+name, gz).
 		expect(cmdLs, result(0, "", ""))
 
@@ -569,7 +569,7 @@ func TestRunTimezoneHonored(t *testing.T) {
 		expect(cmdUname, result(0, "host1\n", "")).
 		expect(cmdMkdir, result(0, "", "")).
 		expect("[ -f ~/backups/ctmgr/"+name+" ]", result(1, "", "")).
-		expect("tar czf ~/backups/ctmgr/"+name+" -C 'containers/web' .", result(0, "", "")).
+		expect("(umask 077; tar czf ~/backups/ctmgr/"+name+" -C 'containers/web' .)", result(0, "", "")).
 		expectStream("cat ~/backups/ctmgr/"+name, gz).
 		expect(cmdLs, result(0, "", ""))
 
@@ -762,6 +762,113 @@ func TestRunPruneFailureIsWarningOnly(t *testing.T) {
 		}
 		if strings.Contains(c, "rm -f '") {
 			t.Errorf("bare-name rm issued: %q", c)
+		}
+	}
+}
+
+// truncatedGz returns gz cut off just after the 10-byte gzip header: the
+// header validates, but the deflate stream and the trailer (CRC32/ISIZE)
+// never arrive — exactly what a header-only check would wrongly accept.
+func truncatedGz(t *testing.T, gz []byte) []byte {
+	t.Helper()
+	if len(gz) < 12 {
+		t.Fatalf("canned gzip payload too short to truncate (%d bytes)", len(gz))
+	}
+	return gz[:12]
+}
+
+func TestVerifyGzipAcceptsFullStream(t *testing.T) {
+	// A complete gzip stream must pass: the trailer's CRC/ISIZE validate.
+	path := filepath.Join(t.TempDir(), "full.tar.gz")
+	if err := os.WriteFile(path, gzBytes(t, []byte("hello tarball\n")), 0o600); err != nil {
+		t.Fatalf("write full tarball: %v", err)
+	}
+	if err := verifyGzip(path); err != nil {
+		t.Errorf("verifyGzip(full) = %v, want nil", err)
+	}
+}
+
+func TestVerifyGzipRejectsTruncatedStream(t *testing.T) {
+	// M5.2 review M2: a truncated transfer wearing a .tar.gz name must
+	// FAIL verification. gzip.NewReader validates only the header; the
+	// trailer (CRC32 + ISIZE) is enforced only when the stream is drained
+	// to EOF — which is exactly what a header-only check skipped.
+	tests := []struct {
+		name string
+		data func() []byte
+	}{
+		{"header plus a few deflate bytes", func() []byte { return truncatedGz(t, gzBytes(t, []byte("hello tarball\n"))) }},
+		{"header only", func() []byte { return gzBytes(t, []byte("hello tarball\n"))[:10] }},
+		{"gzip header, garbage tail", func() []byte {
+			data := gzBytes(t, []byte("hello tarball\n"))
+			data[11] ^= 0xFF          // corrupt the deflate data
+			return data[:len(data)-8] // drop the trailer, corrupt body stays
+		}},
+		{"corrupted trailer bytes", func() []byte {
+			data := gzBytes(t, []byte("hello tarball\n"))
+			data[len(data)-5] ^= 0xFF // flip a CRC32 byte
+			return data
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "truncated.tar.gz")
+			if err := os.WriteFile(path, tt.data(), 0o600); err != nil {
+				t.Fatalf("write truncated tarball: %v", err)
+			}
+			if err := verifyGzip(path); err == nil {
+				t.Errorf("verifyGzip(truncated) = nil, want an error (trailer must be enforced)")
+			}
+		})
+	}
+}
+
+func TestRunRejectsTruncatedPull(t *testing.T) {
+	// M5.2 review M2, end-to-end through the real flow: a Stream that
+	// delivers a truncated gzip (the pull "succeeds") must fail the
+	// post-pull verification loudly, remove the local file, and never run
+	// retention — a mangled tarball must never be called a good backup.
+	pinNow(t, fixedAt)
+	cfg := testCfg(t)
+	gz := gzBytes(t, []byte("hello tarball\n"))
+
+	f := newFakeRunner().
+		expect(cmdUname, result(0, "host1\n", "")).
+		expect(cmdMkdir, result(0, "", "")).
+		expect(cmdProbe, result(1, "", "")).
+		expect(cmdTar, result(0, "", "")).
+		expectStream(cmdCat, truncatedGz(t, gz)) // pull "succeeds", bytes are cut
+
+	res, err := Run(context.Background(), f, cfg, "web")
+	if err == nil {
+		t.Fatal("Run = nil error, want the truncated-pull verification failure")
+	}
+	if res.State != StateError {
+		t.Errorf("State = %v, want error", res.State)
+	}
+	if !strings.Contains(err.Error(), "not a valid gzip archive") {
+		t.Errorf("err = %v, want the loud invalid-gzip message", err)
+	}
+	if !strings.Contains(err.Error(), "local file removed; remote tarball left in place") {
+		t.Errorf("err = %v, want the partial-file notice", err)
+	}
+	if res.LocalPath != "" {
+		t.Errorf("LocalPath = %q, want empty on the verification-failure path", res.LocalPath)
+	}
+
+	// The partial local file must be GONE.
+	if _, statErr := os.Stat(localTarball(cfg)); !os.IsNotExist(statErr) {
+		t.Errorf("partial local file still exists (stat err %v), want it removed", statErr)
+	}
+	// The flow must stop at the cat: no retention commands after a failed
+	// verification.
+	wantSeq := []string{cmdUname, cmdMkdir, cmdProbe, cmdTar, cmdCat}
+	if len(f.ran) != len(wantSeq) {
+		t.Fatalf("ran %v, want exactly %v", f.ran, wantSeq)
+	}
+	for _, c := range f.ran {
+		if strings.HasPrefix(c, "ls -1") || strings.HasPrefix(c, "rm -f") {
+			t.Errorf("retention ran after a failed verification: %q", c)
 		}
 	}
 }

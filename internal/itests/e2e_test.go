@@ -99,11 +99,13 @@ func deployWebStack(t *testing.T, fx *fixture, tag string) {
 }
 
 // TestBackupLiveE2E runs `ctmgr backup web` (live mode, the default) through
-// the real binary and asserts the full ADR-0004 artifact contract: exit 0; a
-// local tarball under <backup.dir>/<hostname>/web/ whose name matches the
-// production naming pattern, mode 0600, holding the stack's compose.yml and
-// .env (the "non-trivial size" proof, made byte-exact by content); the
-// remote copy present in backup.remote_dir on the container host; and
+// the real binary and asserts the full ADR-0004 artifact contract, local AND
+// remote: exit 0; a local tarball under <backup.dir>/<hostname>/web/ whose
+// name matches the production naming pattern, mode 0600, holding the stack's
+// compose.yml and .env (the "non-trivial size" proof, made byte-exact by
+// content); and the remote half — the copy present in backup.remote_dir on
+// the container host with its own permission contract (M5.2 review M1): the
+// tarball 0600 inside a 0700 dir, not the remote umask's 0644-in-0755; and
 // `ctmgr list backups web` rendering the group.
 func TestBackupLiveE2E(t *testing.T) {
 	fx := suite(t)
@@ -592,7 +594,10 @@ func memberList(m map[string]string) string {
 }
 
 // assertRemoteCopy asserts the container host holds the remote copy of the
-// backup: the remote backup dir lists the tarball name. The remote layout is
+// backup, with the same permission contract the local copy carries
+// (ADR-0004; M5.2 review M1): the remote backup dir lists the tarball name,
+// the tarball itself is 0600 (plaintext secrets must not inherit the remote
+// umask's world-read), and the backup dir is 0700. The remote layout is
 // flat — remoteFilePath joins remote_dir and the tarball name (the local
 // layout is the host-major <hostname>/<stack>/ tree).
 func assertRemoteCopy(t *testing.T, fx *fixture, remoteDir, name string) {
@@ -600,6 +605,15 @@ func assertRemoteCopy(t *testing.T, fx *fixture, remoteDir, name string) {
 	out := fxExec(t, fx, "ls -1 "+remoteDir)
 	if !strings.Contains(out, name) {
 		t.Errorf("remote backup dir %s does not list %s; listing:\n%s", remoteDir, name, out)
+	}
+	// The remote tarball's mode: exactly 0600 (the umask-077 subshell that
+	// created it), never 0644.
+	if mode := fxExec(t, fx, "stat -c '%a' "+remoteDir+"/"+ssh.QuotePOSIX(name)); strings.TrimSpace(mode) != "600" {
+		t.Errorf("remote tarball %s/%s mode = %q, want 600 (CWE-732: plaintext secrets)", remoteDir, name, strings.TrimSpace(mode))
+	}
+	// The remote backup dir's mode: exactly 0700 (mkdir -m 700 -p).
+	if mode := fxExec(t, fx, "stat -c '%a' "+remoteDir); strings.TrimSpace(mode) != "700" {
+		t.Errorf("remote backup dir %s mode = %q, want 700 (CWE-732)", remoteDir, strings.TrimSpace(mode))
 	}
 }
 

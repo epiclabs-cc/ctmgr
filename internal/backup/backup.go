@@ -4,6 +4,7 @@ import (
 	"compress/gzip"
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -96,7 +97,7 @@ type tarOutcome struct {
 //
 //   - live (the default): tar the stack directory on the container host
 //     while it keeps running, pull the tarball through Stream, verify the
-//     gzip header, then enforce remote retention (liveBackup).
+//     full gzip stream, then enforce remote retention (liveBackup).
 //   - stop-start: stop the stack's containers, run the same tar/pull/verify
 //     core, then bring the stack back up and verify it is running again
 //     (stopStartBackup). A stack that will not come back up is never
@@ -372,7 +373,8 @@ func remoteFilePath(remoteDir, name string) string {
 // tarPullRetain is the shared core of both backup modes: read the container
 // host's hostname, ensure the remote backup dir exists, refuse a same-minute
 // name collision, tar the stack directory remotely, pull the tarball through
-// Stream, verify the gzip header, then enforce remote retention. Errors are
+// Stream, verify the full gzip stream (the trailer's CRC/ISIZE included,
+// matching ADR-0010's claim), then enforce remote retention. Errors are
 // loud and carry the stack prefix; retention hiccups are warnings on the
 // outcome, never errors.
 func tarPullRetain(ctx context.Context, r ssh.Runner, spec backupSpec) (tarOutcome, error) {
@@ -404,7 +406,7 @@ func tarPullRetain(ctx context.Context, r ssh.Runner, spec backupSpec) (tarOutco
 	// names) is QuotePOSIX-quoted.
 	remoteDir := spec.remoteDir
 
-	if mk, err := r.Run(ctx, "[ -d "+remoteDir+" ] || mkdir -p "+remoteDir); err != nil {
+	if mk, err := r.Run(ctx, "[ -d "+remoteDir+" ] || mkdir -m 700 -p "+remoteDir); err != nil {
 		return tarOutcome{}, fmt.Errorf("backup %s: cannot ensure %s exists on the container host: %w", stack, remoteDir, err)
 	} else if mk.ExitCode != 0 {
 		return tarOutcome{}, fmt.Errorf("backup %s: cannot create %s on the container host (exit %d): %s",
@@ -425,7 +427,13 @@ func tarPullRetain(ctx context.Context, r ssh.Runner, spec backupSpec) (tarOutco
 		return tarOutcome{}, fmt.Errorf("backup %s: %s already exists: backup already exists for this minute; retry in a minute", stack, name)
 	}
 
-	tarRes, err := r.Run(ctx, "tar czf "+file+" -C "+ssh.QuotePOSIX(spec.stacksDir+"/"+stack)+" .")
+	// tar runs inside a subshell with umask 077: the tarball holds plaintext
+	// secrets (ADR-0004), and the REMOTE copy must be 0600 in a 0700 dir too
+	// — the remote umask is typically 0022, which would leave it 0644 in a
+	// 0755 dir (CWE-732). The local pull writes 0600 explicitly; this is the
+	// remote half of the same contract. remote_dir is allowlist-validated
+	// (safe unquoted per ADR-0010); the -C path is QuotePOSIX'd.
+	tarRes, err := r.Run(ctx, "(umask 077; tar czf "+file+" -C "+ssh.QuotePOSIX(spec.stacksDir+"/"+stack)+" .)")
 	if err != nil {
 		return tarOutcome{}, fmt.Errorf("backup %s: tar failed: %w", stack, err)
 	}
@@ -467,9 +475,12 @@ func tarPullRetain(ctx context.Context, r ssh.Runner, spec backupSpec) (tarOutco
 		return tarOutcome{}, fmt.Errorf("backup %s: pull of %s failed: closing the local file: %w (partial local file removed; remote tarball left in place)", stack, name, closeErr)
 	}
 
-	// Post-pull verification: the bytes on disk must actually be a gzip
-	// stream, never a truncated or mangled transfer wearing a .tar.gz name.
-	if err := verifyGzipHeader(localPath); err != nil {
+	// Post-pull verification: the bytes on disk must actually be a complete,
+	// intact gzip stream, never a truncated or mangled transfer wearing a
+	// .tar.gz name — gzip's trailer (CRC32 + ISIZE) is only validated when
+	// the stream is read to the end, so a header check alone would accept
+	// truncated transfers. Draining to EOF enforces the trailer.
+	if err := verifyGzip(localPath); err != nil {
 		_ = os.Remove(localPath)
 		return tarOutcome{}, fmt.Errorf("backup %s: pulled file is not a valid gzip archive: %v (local file removed; remote tarball left in place)", stack, err)
 	}
@@ -507,10 +518,14 @@ func joinDetail(first string, rest ...string) string {
 	return d.String()
 }
 
-// verifyGzipHeader checks that path opens as a gzip stream: gzip.NewReader
-// reads and validates the header. A successful header pass is the
-// cheap-but-real post-transfer check the live-tar flow relies on.
-func verifyGzipHeader(path string) error {
+// verifyGzip checks that path is a COMPLETE, intact gzip stream: after
+// gzip.NewReader validates the header, the stream is drained to EOF so the
+// trailer's CRC32 and ISIZE are enforced too — a truncated or corrupted
+// transfer fails here, not just one with a mangled header (ADR-0010).
+// Close is called on every path: on the drain-error path explicitly (before
+// returning, mirroring the deferred-close discipline elsewhere in this
+// package) and as the function's result otherwise.
+func verifyGzip(path string) error {
 	f, err := os.Open(path)
 	if err != nil {
 		return err
@@ -518,6 +533,10 @@ func verifyGzipHeader(path string) error {
 	defer func() { _ = f.Close() }()
 	zr, err := gzip.NewReader(f)
 	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(io.Discard, zr); err != nil {
+		_ = zr.Close() // best-effort; the drain error is the one that matters
 		return err
 	}
 	return zr.Close()

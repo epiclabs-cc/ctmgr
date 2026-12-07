@@ -77,7 +77,7 @@ func suffix(s string) func(string) bool {
 }
 
 // gzPayload produces real gzip bytes: the pull assertions must survive the
-// library's gzip-header verification.
+// library's full gzip-stream verification (trailer CRC/ISIZE included).
 func gzPayload(t *testing.T) []byte {
 	t.Helper()
 	var buf bytes.Buffer
@@ -115,7 +115,7 @@ func liveRules(gz []byte) []patternRule {
 		{match: prefix("uname -n"), res: ssh.Result{Stdout: "host1\n"}},
 		{match: prefix("[ -d "), res: ssh.Result{}},                    // mkdir remote dir
 		{match: prefix("[ -f "), res: ssh.Result{ExitCode: 1}},         // no name collision
-		{match: prefix("tar czf "), res: ssh.Result{}},                 // tar succeeds
+		{match: contains("tar czf "), res: ssh.Result{}},               // tar succeeds
 		{match: prefix("cat ~/backups/"), res: ssh.Result{}, data: gz}, // tarball pull
 		{match: prefix("ls -1 "), res: ssh.Result{}},                   // retention: nothing to prune
 	}
