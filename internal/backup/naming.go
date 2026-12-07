@@ -90,7 +90,10 @@ func sanitizeTZLabel(raw string) string {
 // An empty result falls back to the sanitized host address, with dots and
 // colons turned into dashes (so "host.example.com:2222" becomes
 // "host-example-com-2222"); the fallback itself is sanitized too. If even
-// that yields nothing, "unknown-host" keeps names well-formed.
+// that yields nothing, "unknown-host" keeps names well-formed. A result
+// made of dots only (remote `uname -n` = "..", say) counts as empty and
+// takes the same fallback: as a path segment it would escape the backup
+// directory (CWE-22).
 func SanitizeHostname(raw, fallbackAddress string) string {
 	if s := keepNameChars(raw); s != "" {
 		return s
@@ -103,7 +106,11 @@ func SanitizeHostname(raw, fallbackAddress string) string {
 }
 
 // keepNameChars keeps only the tarball-name charset [A-Za-z0-9.-] and drops
-// every other rune.
+// every other rune. A result made of dots only (".", "..", ".."-shaped
+// output) is treated as empty: as a path segment such a name would escape
+// the backup directory (CWE-22 — remote `uname -n` output is untrusted, and
+// filepath.Join(dir, "..", …) climbs a level), so the caller's fallback
+// chain must apply instead.
 func keepNameChars(s string) string {
 	var b strings.Builder
 	b.Grow(len(s))
@@ -114,7 +121,10 @@ func keepNameChars(s string) string {
 			b.WriteRune(r)
 		}
 	}
-	return b.String()
+	if out := b.String(); strings.Trim(out, ".") != "" {
+		return out
+	}
+	return ""
 }
 
 // resolveLocation wraps config.ResolveTimezone — one home for the rule.

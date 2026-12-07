@@ -110,7 +110,7 @@ type tarOutcome struct {
 // re-interpolated into commands unquoted (see pruneRemote) or unsanitized
 // (see SanitizeHostname).
 func Run(ctx context.Context, r ssh.Runner, cfg config.Config, stack string) (Result, error) {
-	if !stackNameRe.MatchString(stack) {
+	if !stackNameRe.MatchString(stack) || stack == "." || stack == ".." {
 		return Result{Stack: stack, State: StateError}, fmt.Errorf("backup %q: invalid stack name; stack names may contain only letters, digits, dot, underscore, dash", stack)
 	}
 	spec, err := prepareBackup(cfg, stack)

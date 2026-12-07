@@ -515,6 +515,48 @@ func TestRunHostnameFallbackLocalDirNaming(t *testing.T) {
 	}
 }
 
+func TestRunDotOnlyHostnameStaysUnderBackupDir(t *testing.T) {
+	// M5.2 review H2 (CWE-22) end-to-end regression through the real flow:
+	// remote `uname -n` = ".." must NOT become a ".." path segment under the
+	// local backup dir (a remote-controlled write one level above
+	// backup.dir). The sanitized-address fallback names BOTH the tarball and
+	// the local dir's hostname level, and the local path stays under
+	// backup.dir with no ".." segment in the cleaned path.
+	pinNow(t, fixedAt)
+	cfg := testCfg(t) // address host.example.com:2222 → fallback host-example-com-2222
+	const name = "host-example-com-2222_web_20261207-0905_UTC.tar.gz"
+	gz := gzBytes(t, []byte("z"))
+	f := newFakeRunner().
+		expect(cmdUname, result(0, "..\n", "")).
+		expect(cmdMkdir, result(0, "", "")).
+		expect("[ -f ~/backups/ctmgr/"+name+" ]", result(1, "", "")).
+		expect("tar czf ~/backups/ctmgr/"+name+" -C 'containers/web' .", result(0, "", "")).
+		expectStream("cat ~/backups/ctmgr/"+name, gz).
+		expect(cmdLs, result(0, "", ""))
+
+	res, err := Run(context.Background(), f, cfg, "web")
+	if err != nil {
+		t.Fatalf("Run = error %v, want nil", err)
+	}
+	if !strings.HasPrefix(res.LocalPath, cfg.Backup.Dir+string(filepath.Separator)) {
+		t.Errorf("LocalPath %q does not stay under backup dir %q", res.LocalPath, cfg.Backup.Dir)
+	}
+	for seg := range strings.SplitSeq(filepath.Clean(res.LocalPath), string(filepath.Separator)) {
+		if seg == ".." {
+			t.Errorf("cleaned LocalPath %q contains a \"..\" segment", res.LocalPath)
+		}
+	}
+	if _, statErr := os.Stat(res.LocalPath); statErr != nil {
+		t.Errorf("local tarball under the fallback hostname dir: %v", statErr)
+	}
+	// The fallback name must be what reached every remote command, too.
+	for _, c := range f.ran {
+		if strings.Contains(c, "~/backups/ctmgr/..") || strings.Contains(c, "'..'") {
+			t.Errorf("dot-only hostname reached a remote command: %q", c)
+		}
+	}
+}
+
 func TestRunTimezoneHonored(t *testing.T) {
 	// timezone: Europe/Berlin (UTC+1 in December) shifts the stamp to 10:05;
 	// every derived command must use the shifted name.
@@ -622,6 +664,8 @@ func TestRunValidationBeforeAnyCommand(t *testing.T) {
 			func(c *config.Config) { c.StacksDir = "" },
 			"stacks_dir is empty",
 		},
+		{"dot stack name", ".", func(c *config.Config) {}, "invalid stack name"},
+		{"dot-dot stack name", "..", func(c *config.Config) {}, "invalid stack name"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

@@ -243,13 +243,18 @@ func TestUpgradeBadNewTagRunsZeroCommands(t *testing.T) {
 }
 
 func TestUpgradeBadStackNameRunsZeroCommands(t *testing.T) {
-	f := newFakeRunner()
-	res := Upgrade(context.Background(), f, testCfg(), "web; rm -rf /", "1.3.0")
-	if res.State != StateError {
-		t.Errorf("State = %v, want error", res.State)
-	}
-	if len(f.ran) != 0 {
-		t.Errorf("ran %v, want zero commands", f.ran)
+	for _, stack := range []string{"web; rm -rf /", ".", ".."} {
+		f := newFakeRunner()
+		res := Upgrade(context.Background(), f, testCfg(), stack, "1.3.0")
+		if res.State != StateError {
+			t.Errorf("stack %q: State = %v, want error", stack, res.State)
+		}
+		if !strings.Contains(res.Detail, `invalid stack name "`) {
+			t.Errorf("stack %q: Detail %q does not call out the invalid stack name", stack, res.Detail)
+		}
+		if len(f.ran) != 0 {
+			t.Errorf("stack %q: ran %v, want zero commands", stack, f.ran)
+		}
 	}
 }
 

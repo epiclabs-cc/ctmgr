@@ -95,7 +95,7 @@ func Upgrade(ctx context.Context, r ssh.Runner, cfg config.Config, stack, newTag
 	if cfg.StacksDir == "" {
 		return errorResult(stack, "", "", `stacks_dir is empty; set it in the config (e.g. "containers")`)
 	}
-	if !stackNameRe.MatchString(stack) {
+	if !stackNameRe.MatchString(stack) || stack == "." || stack == ".." {
 		return errorResult(stack, "", "",
 			fmt.Sprintf("invalid stack name %q; stack names may contain only letters, digits, dot, underscore, dash", stack))
 	}
@@ -248,7 +248,7 @@ func Rollback(ctx context.Context, r ssh.Runner, cfg config.Config, stack string
 	if cfg.StacksDir == "" {
 		return errorResult(stack, "", "", `stacks_dir is empty; set it in the config (e.g. "containers")`)
 	}
-	if !stackNameRe.MatchString(stack) {
+	if !stackNameRe.MatchString(stack) || stack == "." || stack == ".." {
 		return errorResult(stack, "", "",
 			fmt.Sprintf("invalid stack name %q; stack names may contain only letters, digits, dot, underscore, dash", stack))
 	}

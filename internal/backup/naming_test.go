@@ -1,6 +1,7 @@
 package backup
 
 import (
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -153,6 +154,26 @@ func TestSanitizeHostname(t *testing.T) {
 			"", "h@st!.example.com",
 			"hst-example-com",
 		},
+		{
+			"dot-only hostname falls back to the sanitized address (CWE-22 regression: a '..' path segment would escape the backup dir)",
+			"..", "host:22",
+			"host-22",
+		},
+		{
+			"lone dot falls back too",
+			".", "host:22",
+			"host-22",
+		},
+		{
+			"dots around a real name are kept (they stay under the backup dir)",
+			".x.", "host:22",
+			".x.",
+		},
+		{
+			"hostile input that reduces to leading dots is kept as a non-traversal segment",
+			"..;rm", "",
+			"..rm",
+		},
 		{"both hostile → unknown-host", "   ", "!!!", "unknown-host"},
 		{"both empty → unknown-host", "", "", "unknown-host"},
 	}
@@ -162,6 +183,29 @@ func TestSanitizeHostname(t *testing.T) {
 				t.Errorf("SanitizeHostname(%q, %q) = %q, want %q", tt.raw, tt.fb, got, tt.want)
 			}
 		})
+	}
+}
+
+func TestDotOnlyHostnamePathsStayUnderBackupDir(t *testing.T) {
+	// M5.2 review H2 (CWE-22) regression: remote `uname -n` output that
+	// sanitizes to a dot-only (or traversal-shaped) hostname used to survive
+	// SanitizeHostname, and filepath.Join(dir, "..", …) then placed the
+	// tarball one level ABOVE the backup dir — a remote-controlled write
+	// outside backup.dir. Whatever the raw hostname, the built local path
+	// must stay strictly UNDER the backup dir with no ".." segment anywhere.
+	backupDir := t.TempDir()
+	for _, raw := range []string{".", "..", ".x.", "..;rm", ".. ; $(x) .."} {
+		host := SanitizeHostname(raw, "host.example.com:2222")
+		name := TarballName(host, "web", fixedAt.UTC(), "UTC")
+		localPath := filepath.Join(backupDir, host, "web", name)
+		if !strings.HasPrefix(localPath, backupDir+string(filepath.Separator)) {
+			t.Errorf("raw hostname %q: local path %q does not stay under backup dir %q", raw, localPath, backupDir)
+		}
+		for seg := range strings.SplitSeq(filepath.Clean(localPath), string(filepath.Separator)) {
+			if seg == ".." {
+				t.Errorf("raw hostname %q: cleaned local path %q contains a \"..\" segment", raw, localPath)
+			}
+		}
 	}
 }
 

@@ -326,13 +326,18 @@ func TestRollbackSidecarRemovalFailureIsAWarning(t *testing.T) {
 }
 
 func TestRollbackBadStackNameRunsZeroCommands(t *testing.T) {
-	f := newFakeRunner()
-	res := Rollback(context.Background(), f, testCfg(), "web; rm -rf /")
-	if res.State != StateError {
-		t.Errorf("State = %v, want error", res.State)
-	}
-	if len(f.ran) != 0 {
-		t.Errorf("ran %v, want zero commands", f.ran)
+	for _, stack := range []string{"web; rm -rf /", ".", ".."} {
+		f := newFakeRunner()
+		res := Rollback(context.Background(), f, testCfg(), stack)
+		if res.State != StateError {
+			t.Errorf("stack %q: State = %v, want error", stack, res.State)
+		}
+		if !strings.Contains(res.Detail, `invalid stack name "`) {
+			t.Errorf("stack %q: Detail %q does not call out the invalid stack name", stack, res.Detail)
+		}
+		if len(f.ran) != 0 {
+			t.Errorf("stack %q: ran %v, want zero commands", stack, f.ran)
+		}
 	}
 }
 
