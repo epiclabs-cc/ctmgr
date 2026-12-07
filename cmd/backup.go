@@ -86,7 +86,7 @@ func runBackup(ctx context.Context, flagPath string, args []string, all bool, mo
 	// unwinding the handler. A close failure is a warning, not a result.
 	defer func() {
 		if cerr := client.Close(); cerr != nil {
-			fmt.Fprintf(os.Stderr, "ctmgr: warning: closing SSH connection: %v\n", cerr)
+			_, _ = fmt.Fprintf(os.Stderr, "ctmgr: warning: closing SSH connection: %v\n", cerr)
 		}
 	}()
 
@@ -109,13 +109,13 @@ func runBackupTargets(ctx context.Context, cfg config.Config, r ssh.Runner, stac
 		stacks, err := core.DiscoverStacks(ctx, r, cfg.StacksDir)
 		if err != nil {
 			if errors.Is(err, core.ErrStacksDirMissing) {
-				fmt.Fprintf(out, "ctmgr: stacks dir %q not found on the remote host — run 'ctmgr host check' to diagnose\n", cfg.StacksDir)
+				_, _ = fmt.Fprintf(out, "ctmgr: stacks dir %q not found on the remote host — run 'ctmgr host check' to diagnose\n", cfg.StacksDir)
 				return ExitError{Code: 1}
 			}
 			return err
 		}
 		if len(stacks) == 0 {
-			fmt.Fprintf(out, "ctmgr: no stacks found in %q on the remote host — nothing to back up\n", cfg.StacksDir)
+			_, _ = fmt.Fprintf(out, "ctmgr: no stacks found in %q on the remote host — nothing to back up\n", cfg.StacksDir)
 			return nil
 		}
 		targets = stacks
@@ -129,17 +129,17 @@ func runBackupTargets(ctx context.Context, cfg config.Config, r ssh.Runner, stac
 		switch {
 		case err == nil && res.State == backup.StateOK:
 			ok++
-			fmt.Fprintf(out, "✓ %s %s\n", res.Stack, res.LocalPath)
+			_, _ = fmt.Fprintf(out, "✓ %s %s\n", res.Stack, res.LocalPath)
 		default:
 			failed++
 			detail := res.Detail
 			if err != nil {
 				detail = err.Error()
 			}
-			fmt.Fprintf(out, "✗ %s %s\n", res.Stack, detail)
+			_, _ = fmt.Fprintf(out, "✗ %s %s\n", res.Stack, detail)
 		}
 	}
-	fmt.Fprintf(out, "%d ok, %d failed\n", ok, failed)
+	_, _ = fmt.Fprintf(out, "%d ok, %d failed\n", ok, failed)
 	if failed > 0 {
 		return ExitError{Code: 1}
 	}
