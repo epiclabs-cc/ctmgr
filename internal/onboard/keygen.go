@@ -22,6 +22,11 @@ import (
 // `ssh-keygen` binary. The key comment is "ctmgr <user>@<address>" using the
 // raw address as given — port included when non-standard (documented choice:
 // simpler than splitting host/port, and still unique per target host).
+//
+// user and address may be empty (the cmd layer passes them through when no
+// config exists yet): their parts are omitted from the comment, and the
+// ssh-copy-id/keyscan commands carry <user>/<host> placeholders plus a note
+// telling the user to complete them.
 func GenerateKey(keyPath, user, address string, runKeygen func(args []string) error) (string, error) {
 	resolved, err := config.ExpandPath(keyPath)
 	if err != nil {
@@ -38,7 +43,7 @@ func GenerateKey(keyPath, user, address string, runKeygen func(args []string) er
 	if runKeygen == nil {
 		runKeygen = runLocalKeygen
 	}
-	args := []string{"-t", "ed25519", "-f", resolved, "-N", "", "-C", fmt.Sprintf("ctmgr %s@%s", user, address)}
+	args := []string{"-t", "ed25519", "-f", resolved, "-N", "", "-C", keyComment(user, address)}
 	if err := runKeygen(args); err != nil {
 		if errors.Is(err, exec.ErrNotFound) {
 			return "", errors.New("ssh-keygen not found; install the OpenSSH client tools (e.g. apt install openssh-client) and re-run ctmgr ssh-keygen")
@@ -46,13 +51,22 @@ func GenerateKey(keyPath, user, address string, runKeygen func(args []string) er
 		return "", fmt.Errorf("ssh-keygen: %w", err)
 	}
 
-	host, port := splitHostPort(address)
-	install := fmt.Sprintf("ssh-copy-id -i %s.pub %s@%s", resolved, user, address)
-	keyscan := fmt.Sprintf("ssh-keyscan %s >> ~/.ssh/known_hosts", host)
+	_, port := splitHostPort(address)
+	target := sshCopyIDTarget(user, address)
+	install := fmt.Sprintf("ssh-copy-id -i %s.pub %s", resolved, target)
+	// config.KeyscanHint is the canonical port-aware ssh-keyscan formatter
+	// (internal/ssh uses the same one): a single implementation of this
+	// security-adjacent hint cannot drift between packages. An empty address
+	// keeps the <host> placeholder so the config-less fallback prints a
+	// complete-the-command line instead of a broken empty host.
+	keyscanAddress := address
+	if keyscanAddress == "" {
+		keyscanAddress = "<host>"
+	}
+	keyscan := config.KeyscanHint(keyscanAddress, "~/.ssh/known_hosts")
 	if port != 22 {
 		// ssh-copy-id and ssh-keyscan take -p, not host:port.
-		install = fmt.Sprintf("ssh-copy-id -i %s.pub -p %d %s@%s", resolved, port, user, host)
-		keyscan = fmt.Sprintf("ssh-keyscan -p %d %s >> ~/.ssh/known_hosts", port, host)
+		install = fmt.Sprintf("ssh-copy-id -i %s.pub -p %d %s", resolved, port, target)
 	}
 
 	var b strings.Builder
@@ -61,10 +75,48 @@ func GenerateKey(keyPath, user, address string, runKeygen func(args []string) er
 	fmt.Fprintf(&b, "  public key:  %s.pub\n", resolved)
 	fmt.Fprintf(&b, "\nnext steps:\n")
 	fmt.Fprintf(&b, "  1. install the public key on the remote host:\n       %s\n", install)
+	if address == "" {
+		fmt.Fprintf(&b, "     (no address is configured yet — replace the <user>/<host> placeholders,\n"+
+			"     or write the config with ctmgr init and re-run ctmgr ssh-keygen)\n")
+	}
 	fmt.Fprintf(&b, "  2. ctmgr verifies host keys strictly — record the host key in your\n"+
 		"     known_hosts before the first ctmgr run (ctmgr refuses unknown hosts\n"+
 		"     by design; verify the host key out-of-band first):\n       %s\n", keyscan)
 	return b.String(), nil
+}
+
+// keyComment is the ssh-keygen -C comment: "ctmgr <user>@<address>" using the
+// raw address as given — port included when non-standard (documented choice:
+// simpler than splitting host/port, and still unique per target host).
+// Missing user/address parts are omitted (the config-less fallback).
+func keyComment(user, address string) string {
+	switch {
+	case user != "" && address != "":
+		return "ctmgr " + user + "@" + address
+	case address != "":
+		return "ctmgr " + address
+	case user != "":
+		return "ctmgr " + user
+	default:
+		return "ctmgr"
+	}
+}
+
+// sshCopyIDTarget builds the [user@]host argument of the ssh-copy-id command.
+// Missing user/address parts become <...> placeholders: when no config exists
+// yet, ctmgr cannot know them, and a broken-looking command beats a silently
+// wrong one.
+func sshCopyIDTarget(user, address string) string {
+	switch {
+	case address != "" && user != "":
+		return user + "@" + address
+	case address != "":
+		return address
+	case user != "":
+		return user + "@<host>"
+	default:
+		return "<user>@<host>"
+	}
 }
 
 // runLocalKeygen shells out to the local ssh-keygen binary. Its output goes

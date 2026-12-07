@@ -100,6 +100,55 @@ func TestGenerateKeyMessage(t *testing.T) {
 	})
 }
 
+func TestGenerateKeyEmptyUserAddress(t *testing.T) {
+	// The config-less fallback contract: empty user/address are omitted from
+	// the comment and become placeholders in the printed commands, never a
+	// silently broken "ssh-copy-id ... @" line.
+	dir := t.TempDir()
+	run, calls := recordKeygen(nil)
+	msg, err := GenerateKey(filepath.Join(dir, "k"), "", "", run)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	want := []string{"-t", "ed25519", "-f", filepath.Join(dir, "k"), "-N", "", "-C", "ctmgr"}
+	if got := (*calls)[0]; strings.Join(got, " ") != strings.Join(want, " ") {
+		t.Errorf("args = %v, want %v", got, want)
+	}
+	if !strings.Contains(msg, "ssh-copy-id -i "+filepath.Join(dir, "k")+".pub <user>@<host>") {
+		t.Errorf("message %q lacks the placeholder ssh-copy-id command", msg)
+	}
+	if !strings.Contains(msg, "ssh-keyscan <host> >> ~/.ssh/known_hosts") {
+		t.Errorf("message %q lacks the placeholder keyscan command", msg)
+	}
+	if !strings.Contains(msg, "replace the <user>/<host> placeholders") {
+		t.Errorf("message %q lacks the complete-the-placeholders note", msg)
+	}
+	if strings.Contains(msg, ">> @") || strings.Contains(msg, ".pub @") {
+		t.Errorf("message %q contains an empty user@target fragment", msg)
+	}
+}
+
+func TestGenerateKeyAddressOnly(t *testing.T) {
+	// A user-less address stays a valid ssh-copy-id invocation: ssh-copy-id
+	// accepts a bare host and the remote ssh picks the local username.
+	dir := t.TempDir()
+	run, calls := recordKeygen(nil)
+	msg, err := GenerateKey(filepath.Join(dir, "k"), "", "host.example.com", run)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	want := []string{"-t", "ed25519", "-f", filepath.Join(dir, "k"), "-N", "", "-C", "ctmgr host.example.com"}
+	if got := (*calls)[0]; strings.Join(got, " ") != strings.Join(want, " ") {
+		t.Errorf("args = %v, want %v", got, want)
+	}
+	if !strings.Contains(msg, "ssh-copy-id -i "+filepath.Join(dir, "k")+".pub host.example.com") {
+		t.Errorf("message %q lacks the user-less ssh-copy-id command", msg)
+	}
+	if strings.Contains(msg, "placeholder") {
+		t.Errorf("message %q should not carry the placeholders note when the address is known", msg)
+	}
+}
+
 func TestGenerateKeyMissingBinary(t *testing.T) {
 	dir := t.TempDir()
 	// exec.Command reports a missing binary as exec.ErrNotFound; GenerateKey

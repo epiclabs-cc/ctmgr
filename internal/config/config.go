@@ -52,6 +52,12 @@ func DefaultPath() (string, error) {
 	return filepath.Join(home, ".config", "ctmgr", "config.yaml"), nil
 }
 
+// ErrEmptyConfig is wrapped into the error returned when a config file
+// decodes to nothing (empty or whitespace-only). Callers that treat an
+// unreadable config as "no config yet" (internal/onboard's defaults loader)
+// can detect it with errors.Is and fall back.
+var ErrEmptyConfig = errors.New("config file is empty; add a host section (see README)")
+
 // Load reads, validates, and normalizes the config file at path.
 //
 // Decoding is strict: unknown YAML fields are errors carrying file+line
@@ -65,12 +71,31 @@ func Load(path string) (Config, error) {
 	}
 	defer func() { _ = f.Close() }()
 
+	cfg, err := DecodeStrict(path, f)
+	if err != nil {
+		return Config{}, err
+	}
+
+	if err := cfg.normalizeAndValidate(path); err != nil {
+		return Config{}, fmt.Errorf("%s: %w", path, err)
+	}
+	return cfg, nil
+}
+
+// DecodeStrict reads a YAML config from r with the same decoding rules Load
+// applies: strict field checking (unknown YAML fields are errors carrying
+// file+line context) and multi-document rejection. The CTMGR_SSH_KEY
+// environment variable, if set and non-empty, replaces host.key. It performs
+// NO validation and NO file-existence checks — that is the caller's job —
+// which is why it is exported: internal/onboard loads the config leniently
+// to source command defaults before the referenced files exist.
+func DecodeStrict(path string, r io.Reader) (Config, error) {
 	var cfg Config
-	dec := yaml.NewDecoder(f)
+	dec := yaml.NewDecoder(r)
 	dec.KnownFields(true)
 	if err := dec.Decode(&cfg); err != nil {
 		if errors.Is(err, io.EOF) {
-			return Config{}, fmt.Errorf("%s: config file is empty; add a host section (see README)", path)
+			return Config{}, fmt.Errorf("%s: %w", path, ErrEmptyConfig)
 		}
 		return Config{}, fmt.Errorf("%s: invalid config: %w", path, err)
 	}
@@ -86,10 +111,6 @@ func Load(path string) (Config, error) {
 
 	if v := os.Getenv("CTMGR_SSH_KEY"); v != "" {
 		cfg.Host.Key = v
-	}
-
-	if err := cfg.normalizeAndValidate(path); err != nil {
-		return Config{}, fmt.Errorf("%s: %w", path, err)
 	}
 	return cfg, nil
 }

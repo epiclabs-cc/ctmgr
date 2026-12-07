@@ -48,7 +48,7 @@ func Execute(version string) error {
 func init() {
 	rootCmd.PersistentFlags().StringVar(&cfgFile, "config", "",
 		"config file path (default: $CTMGR_CONFIG or ~/.config/ctmgr/config.yaml)")
-	rootCmd.AddCommand(hostCmd, statusCmd, versionCmd)
+	rootCmd.AddCommand(hostCmd, statusCmd, initCmd, sshkeygenCmd, versionCmd)
 	hostCmd.AddCommand(hostCheckCmd)
 	statusCmd.Flags().StringVar(&statusStack, "stack", "",
 		"limit the report to a single stack (by directory name)")
