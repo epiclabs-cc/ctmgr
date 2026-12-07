@@ -5,6 +5,9 @@
 *.out
 coverage.*
 
+# Downloaded CI artifacts (docs/deployment.md step 2)
+ctmgr-artifacts/
+
 # Go workspace files
 go.work
 go.work.sum

@@ -43,7 +43,9 @@ cross-compiles ctmgr and uploads a `ctmgr-binaries` artifact containing
 `ctmgr-linux-amd64` and `ctmgr-linux-arm64`, both stamped with the commit
 they were built from (`ctmgr version 0.0.0-dev.<sha>`). Download it from the
 newest green run on `main` (command verified end-to-end — it produced a
-working binary printing `ctmgr version 0.0.0-dev.a1a6157`):
+working binary printing `ctmgr version 0.0.0-dev.a1a6157`). Download
+artifacts outside your repository checkout (the repo's .gitignore covers
+`ctmgr-artifacts/`):
 
 ```console
 $ gh run download "$(gh run list --branch main --limit 1 --json databaseId --jq '.[0].databaseId')" \
@@ -100,6 +102,9 @@ passphrases:
 $ ssh-keygen -t ed25519 -f ~/.ssh/ctmgr_ed25519   # press enter for an empty passphrase
 $ ssh-copy-id -i ~/.ssh/ctmgr_ed25519.pub ctmgr@host.example.com
 ```
+
+ctmgr can do this for you: `ctmgr ssh-keygen` generates a dedicated ed25519
+keypair (no passphrase, per v1) and prints the ssh-copy-id command.
 
 Test the login shell works non-interactively:
 
@@ -171,6 +176,10 @@ image as `nginx:${IMG_TAG}` in the compose file keeps the two in sync, since
 Compose interpolates `.env` from the project directory.
 
 ## 5. Write the config
+
+Run `ctmgr init` to scaffold this file interactively (pass flags for
+non-interactive use); it never overwrites an existing config. The rest of
+this section documents the schema.
 
 ctmgr reads a YAML config from `--config`, `$CTMGR_CONFIG`, or by default
 `~/.config/ctmgr/config.yaml` (see [ADR-0006](adr/0006-config-format-and-location.md)
