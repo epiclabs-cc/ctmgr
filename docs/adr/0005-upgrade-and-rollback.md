@@ -7,7 +7,8 @@ Amended: 2026-12-07 — the M4 implementation revises five decisions below
 Pull-as-verify replaces the manifest precheck; rollback state is a
 `.ctmgr-rollback.env` sidecar; tags entering remote commands are
 charset-gated (digest-pinned stacks unsupported); v1 upgrades the
-`IMG_TAG` variable only.
+`IMG_TAG` variable only (multi-var `VAR=TAG` upgrades landed 2026-12-08,
+per amendment 4 below).
 
 ## Context
 
@@ -81,7 +82,13 @@ are simpler and more honest about v1's boundaries.
    the rewrite; the upgrade output reports which image refs were affected
    and which stayed the same. The editor (`core.SetConfiguredTag`) is
    var-parameterized for this reason; the planned follow-up is multi-var
-   upgrades: `ctmgr upgrade <stack> VAR=TAG [VAR=TAG…]`.
+   upgrades: `ctmgr upgrade <stack> VAR=TAG [VAR=TAG…]` — **landed
+   2026-12-08** (owner-approved): the upgrade flow is generalized
+   all-or-nothing (per-var preflight before any remote command, ONE
+   sidecar snapshot before the FIRST edit, edits in sorted-variable order,
+   any edit failure restoring the full `.env` from the sidecar), and
+   rollback needs no changes because the sidecar is a full-file copy —
+   one `cp` restores every variable at once.
 5. **No automatic rollback on verification failure.** As the original
    Decision intended: only the pull-failure undo is automatic. After a
    successful pull, a deploy or verification failure keeps `.env` at the

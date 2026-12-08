@@ -16,51 +16,81 @@ import (
 // parsed into the returned tag (compared/displayed by callers), and the tag
 // is never re-interpolated into a remote command.
 func ReadConfiguredTag(ctx context.Context, r ssh.Runner, stackDir string) (tag string, configured bool, err error) {
-	res, err := r.Run(ctx, "cat "+ssh.QuotePOSIX(stackDir+"/.env"))
+	vars, err := ReadConfiguredVars(ctx, r, stackDir, []string{"IMG_TAG"})
 	if err != nil {
-		return "", false, fmt.Errorf("read .env in %s: %w", stackDir, err)
+		return "", false, err
 	}
-	if res.Truncated {
-		return "", false, truncatedErr(".env in " + stackDir)
-	}
-	if res.ExitCode != 0 {
-		// A missing .env means the stack is simply not configured (nothing
-		// declares an IMG_TAG yet). Any other failure — permissions, a
-		// directory in place of the file — is a real error and surfaces with
-		// the remote's own stderr.
-		if strings.Contains(res.Stderr, "No such file") {
-			return "", false, nil
-		}
-		return "", false, fmt.Errorf("cat %s/.env failed with exit code %d (stderr: %s)",
-			stackDir, res.ExitCode, strings.TrimSpace(res.Stderr))
-	}
-	t, ok := parseEnvIMGTag(res.Stdout)
+	t, ok := vars["IMG_TAG"]
 	return t, ok, nil
 }
 
+// ReadConfiguredVars reads the stack's .env over SSH with ONE cat and
+// returns the current values of the requested variables (the multi-var
+// upgrade's preflight read). A variable that has no assignment in the file
+// is simply absent from the returned map — the caller decides what "not
+// configured" means. A missing .env yields an empty, non-nil map; any other
+// failure (transport, truncation, permissions) is a real error.
+//
+// Like ReadConfiguredTag, the content is untrusted remote output: it is only
+// ever parsed into the returned values, never re-interpolated into a remote
+// command.
+func ReadConfiguredVars(ctx context.Context, r ssh.Runner, stackDir string, vars []string) (map[string]string, error) {
+	res, err := r.Run(ctx, "cat "+ssh.QuotePOSIX(stackDir+"/.env"))
+	if err != nil {
+		return nil, fmt.Errorf("read .env in %s: %w", stackDir, err)
+	}
+	if res.Truncated {
+		return nil, truncatedErr(".env in " + stackDir)
+	}
+	if res.ExitCode != 0 {
+		// A missing .env means the stack is simply not configured (nothing
+		// declares the requested variables yet). Any other failure —
+		// permissions, a directory in place of the file — is a real error
+		// and surfaces with the remote's own stderr.
+		if strings.Contains(res.Stderr, "No such file") {
+			return map[string]string{}, nil
+		}
+		return nil, fmt.Errorf("cat %s/.env failed with exit code %d (stderr: %s)",
+			stackDir, res.ExitCode, strings.TrimSpace(res.Stderr))
+	}
+	out := make(map[string]string, len(vars))
+	for _, v := range vars {
+		if value, ok := parseEnvVar(res.Stdout, v); ok {
+			out[v] = value
+		}
+	}
+	return out, nil
+}
+
 // parseEnvIMGTag parses .env content as untrusted input and returns the last
-// IMG_TAG value. Rules: lines are trimmed (CRLF tolerated); `export ` is
-// tolerated as a prefix; comment lines (leading `#`) are ignored; surrounding
-// single or double quotes on the value are stripped; the LAST IMG_TAG wins
-// (a later assignment is the one a shell would export).
+// IMG_TAG value.
 func parseEnvIMGTag(content string) (tag string, found bool) {
-	tag, found = "", false
+	return parseEnvVar(content, "IMG_TAG")
+}
+
+// parseEnvVar parses .env content as untrusted input and returns the last
+// assignment of varName. Rules: lines are trimmed (CRLF tolerated); `export `
+// is tolerated as a prefix; comment lines (leading `#`) are ignored;
+// surrounding single or double quotes on the value are stripped; the LAST
+// assignment wins (a later assignment is the one a shell would export).
+func parseEnvVar(content, varName string) (value string, found bool) {
+	value, found = "", false
 	for _, line := range strings.Split(content, "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
 		line = strings.TrimPrefix(line, "export ")
-		key, value, ok := strings.Cut(line, "=")
+		key, val, ok := strings.Cut(line, "=")
 		if !ok {
 			continue // not a KEY=VALUE line: ignore it
 		}
-		if strings.TrimSpace(key) != "IMG_TAG" {
+		if strings.TrimSpace(key) != varName {
 			continue
 		}
-		tag, found = stripQuotes(strings.TrimSpace(value)), true
+		value, found = stripQuotes(strings.TrimSpace(val)), true
 	}
-	return tag, found
+	return value, found
 }
 
 // stripQuotes removes one matching pair of surrounding single or double
@@ -106,6 +136,19 @@ func ValidateTag(tag string) error {
 	if !tagRe.MatchString(tag) {
 		return fmt.Errorf("invalid tag %q: character(s) %q not allowed; %s",
 			tag, offendingChars(tag), tagCharsetNote)
+	}
+	return nil
+}
+
+// ValidateVarName reports whether varName matches ^[A-Za-z0-9_]+ — the
+// caller contract of SetConfiguredTag's varName (it is embedded in grep/sed
+// patterns and, unquoted inside the sed script, must not carry
+// shell-relevant characters). Exported so multi-var callers can preflight
+// EVERY variable before any remote command runs (the zero-command
+// guarantee of the upgrade preflight).
+func ValidateVarName(varName string) error {
+	if !varNameRe.MatchString(varName) {
+		return fmt.Errorf("invalid variable name %q: variable names must match ^[A-Za-z0-9_]+", varName)
 	}
 	return nil
 }
@@ -182,8 +225,8 @@ func isTagChar(c rune) bool {
 // lines, while the sed-rewritten line and the appended line use LF. The
 // shell sources either fine, so this is documented here, not handled.
 func SetConfiguredTag(ctx context.Context, r ssh.Runner, stackDir, varName, tag string) error {
-	if !varNameRe.MatchString(varName) {
-		return fmt.Errorf("invalid variable name %q: variable names must match ^[A-Za-z0-9_]+", varName)
+	if err := ValidateVarName(varName); err != nil {
+		return err
 	}
 	if err := ValidateTag(tag); err != nil {
 		return fmt.Errorf("cannot set %s in %s/.env: %w", varName, stackDir, err)

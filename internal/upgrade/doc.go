@@ -20,9 +20,13 @@
 //
 // Every tag entering a remote command is gated by core.ValidateTag
 // (^[A-Za-z0-9._-]+$, no colon), so a digest-pinned IMG_TAG ("sha256:...")
-// refuses to upgrade loudly before anything changes. v1 edits the single
-// variable IMG_TAG; the editor (core.SetConfiguredTag) is var-parameterized
-// for a recorded multi-var (VAR=TAG) follow-up.
+// refuses to upgrade loudly before anything changes. The flow is generalized
+// to multi-var upgrades (UpgradeVars, the ADR-0005 amended follow-up):
+// `VAR=TAG` pairs, preflighted per variable before any remote command, ONE
+// sidecar snapshot before the FIRST edit, edits in sorted-variable order,
+// and any edit failure restores the FULL .env from the sidecar — rollback
+// needs no changes, one cp restores every variable at once. Upgrade (the
+// bare-tag entry) is the single-variable case, IMG_TAG, unchanged.
 //
 // Drift is advisory at upgrade time (ADR-0003): a DRIFT or UNCONFIGURED
 // status adds a note to the Result's Detail and never blocks the upgrade.

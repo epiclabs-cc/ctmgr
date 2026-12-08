@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"regexp"
+	"sort"
 	"strings"
 
 	"github.com/epiclabs-cc/ctmgr/internal/config"
@@ -37,11 +38,15 @@ func (s ResultState) String() string {
 
 // Result is one stack's upgrade outcome (ADR-0005). Detail carries the
 // human-readable lines (drift advisory, affected/untouched images, recovery
-// guidance) one per line; callers print it verbatim. From/To are the
-// configured tag before the upgrade and the requested new tag ("" when the
-// flow stopped before reading/writing them). Affected/Untouched are image
-// refs that changed / stayed the same, nil when either side of the
-// comparison could not be resolved.
+// guidance) one per line; callers print it verbatim. From/To render the
+// per-variable change ("" when the flow stopped before reading/writing
+// them): a single-var upgrade (including the bare-tag compat form) shows
+// the bare tag ("1.2.3" → "1.3.0", unchanged from v0.1.x); a multi-var
+// upgrade shows "VAR=tag" pairs in sorted-variable order — the same order
+// the edits run in — comma-separated ("DB_TAG=16.4, IMG_TAG=1.2.3" →
+// "DB_TAG=16.5, IMG_TAG=1.3.0"). Affected/Untouched are image refs that
+// changed / stayed the same, nil when either side of the comparison could
+// not be resolved.
 type Result struct {
 	Stack     string
 	From, To  string
@@ -69,29 +74,55 @@ var stackNameRe = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
 // command input.
 var imageRefRe = regexp.MustCompile(`^[A-Za-z0-9._/-]+(:[A-Za-z0-9._-]+)?(@sha256:[a-f0-9]+)?$`)
 
-// Upgrade upgrades one stack's image tag (ADR-0005, as amended:
-// pull-as-verify). It never returns an error — every failure is a Result
-// with State StateError and an actionable Detail — and it always leaves the
-// remote host in a documented state:
+// Upgrade upgrades one stack's IMG_TAG (ADR-0005, as amended: pull-as-verify).
+// It is the single-var compat entry — the v0.1.x behavior and CLI unchanged —
+// and delegates to UpgradeVars with the IMG_TAG variable. See UpgradeVars for
+// the full flow contract.
+func Upgrade(ctx context.Context, r ssh.Runner, cfg config.Config, stack, newTag string) Result {
+	return UpgradeVars(ctx, r, cfg, stack, map[string]string{"IMG_TAG": newTag})
+}
+
+// UpgradeVars upgrades one or more of the stack's configured .env variables
+// to new tags (the ADR-0005 amended follow-up). The flow is the single-var
+// flow, generalized all-or-nothing:
 //
-//   - The requested newTag is validated (core.ValidateTag) BEFORE any
-//     remote command, so a bad tag (colon, space, digest form, ...) changes
-//     nothing at all. The same gate applies to the CURRENT tag read from
-//     .env: a digest-pinned stack refuses to upgrade loudly.
-//   - Before rewriting .env, the file is copied to the rollback sidecar
-//     (<stackDir>/.ctmgr-rollback.env, 0600). If the rewrite fails, .env is
-//     restored from it (best effort, sidecar kept for a retry).
-//   - The pull IS the tag-existence check: if `docker compose pull` fails,
-//     .env is restored, the sidecar is removed, and the stack is untouched
-//     (old containers still running) — no `up -d` is ever attempted.
+//   - EVERY requested variable is preflighted (name charset via
+//     core.ValidateVarName, tag charset via core.ValidateTag) BEFORE any
+//     remote command, so a bad variable name or tag changes nothing at all.
+//     The same gates apply to the CURRENT value of each variable read from
+//     .env: a digest-pinned stack refuses to upgrade loudly. Every requested
+//     variable must be configured in .env — a missing one is a loud
+//     "nothing to upgrade" error, not a silent append.
+//   - The drift advisory, the pre-rewrite image set, and the rollback
+//     sidecar snapshot are UNCHANGED from the single-var flow: one status
+//     probe, one image-set resolution, ONE full .env snapshot before the
+//     FIRST edit.
+//   - The edits run in deterministic (sorted-variable) order, one
+//     core.SetConfiguredTag per variable. ANY edit failure restores .env
+//     from the sidecar (a full-file copy, so every variable is undone at
+//     once) and aborts loudly — a half-edited .env must never survive.
+//   - Pull-as-verify, `up -d`, and the deploy/verify core are unchanged. The
+//     `config --images` expected-set check resolves ALL interpolations, so
+//     multi-var verification needs no new machinery.
+//
+// Rollback needs no changes either: `ctmgr rollback` restores the sidecar
+// with one cp, which restores every variable at once.
+//
+// It never returns an error — every failure is a Result with State StateError
+// and an actionable Detail — and it always leaves the remote host in a
+// documented state:
+//
+//   - A failed pull restores .env from the sidecar, removes the sidecar, and
+//     leaves the stack untouched (old containers still running) — no `up -d`
+//     is ever attempted.
 //   - If `up -d` or the post-rewrite verification fails after a successful
-//     pull, the images are already local, so .env stays at the new tag and
-//     the sidecar is KEPT for `ctmgr rollback`.
+//     pull, the images are already local, so .env stays at the new values
+//     and the sidecar is KEPT for `ctmgr rollback`.
 //
 // Drift (running tag ≠ configured tag) is advisory (ADR-0003): it adds a
 // Detail note and never blocks the upgrade. cfg must be a config the caller
 // loaded (defaults applied).
-func Upgrade(ctx context.Context, r ssh.Runner, cfg config.Config, stack, newTag string) Result {
+func UpgradeVars(ctx context.Context, r ssh.Runner, cfg config.Config, stack string, vars map[string]string) Result {
 	if cfg.StacksDir == "" {
 		return errorResult(stack, "", "", `stacks_dir is empty; set it in the config (e.g. "containers")`)
 	}
@@ -99,8 +130,27 @@ func Upgrade(ctx context.Context, r ssh.Runner, cfg config.Config, stack, newTag
 		return errorResult(stack, "", "",
 			fmt.Sprintf("invalid stack name %q; stack names may contain only letters, digits, dot, underscore, dash", stack))
 	}
-	if err := core.ValidateTag(newTag); err != nil {
-		return errorResult(stack, "", "", "refusing to upgrade: "+err.Error()+"; nothing was changed")
+	if len(vars) == 0 {
+		return errorResult(stack, "", "", "refusing to upgrade: no variables requested; nothing was changed")
+	}
+
+	// Sorted variable names: the preflight, the current-value gates, and the
+	// edit sequence all iterate in this one deterministic order.
+	names := make([]string, 0, len(vars))
+	for name := range vars {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	// Preflight per variable, BEFORE any remote command: name charset, then
+	// tag charset. Zero commands on any failure.
+	for _, name := range names {
+		if err := core.ValidateVarName(name); err != nil {
+			return errorResult(stack, "", "", "refusing to upgrade: "+err.Error()+"; nothing was changed")
+		}
+		if err := core.ValidateTag(vars[name]); err != nil {
+			return errorResult(stack, "", "", "refusing to upgrade: "+err.Error()+"; nothing was changed")
+		}
 	}
 
 	stackDir := cfg.StacksDir + "/" + stack
@@ -115,19 +165,24 @@ func Upgrade(ctx context.Context, r ssh.Runner, cfg config.Config, stack, newTag
 		return errorResult(stack, "", "", fmt.Sprintf("no compose.yml or docker-compose.yml in %s; not a stack", stackDir))
 	}
 
-	from, configured, err := core.ReadConfiguredTag(ctx, r, stackDir)
+	// One cat parses every requested variable's current value.
+	current, err := core.ReadConfiguredVars(ctx, r, stackDir, names)
 	if err != nil {
 		return errorResult(stack, "", "", err.Error())
 	}
-	if !configured {
-		return errorResult(stack, "", "",
-			fmt.Sprintf("stack has no IMG_TAG; nothing to upgrade (no IMG_TAG assignment found in %s)", envPath))
+	for _, name := range names {
+		if _, ok := current[name]; !ok {
+			return errorResult(stack, "", "",
+				fmt.Sprintf("stack has no %s; nothing to upgrade (no %s assignment found in %s)", name, name, envPath))
+		}
 	}
-	// Charset gate on the CURRENT tag too: a .env carrying a full ref or a
-	// digest ("sha256:...") cannot be rewritten as IMG_TAG=<tag> meaningfully.
-	if err := core.ValidateTag(from); err != nil {
-		return errorResult(stack, from, "",
-			fmt.Sprintf("the current IMG_TAG %q is not a valid tag (%v); fix the .env manually first", from, err))
+	// Charset gate on every CURRENT value too: a .env carrying a full ref or
+	// a digest ("sha256:...") cannot be rewritten as <var>=<tag> meaningfully.
+	for _, name := range names {
+		if err := core.ValidateTag(current[name]); err != nil {
+			return errorResult(stack, renderChange(names, current), "",
+				fmt.Sprintf("the current %s %q is not a valid tag (%v); fix the .env manually first", name, current[name], err))
+		}
 	}
 
 	// Drift advisory: informational only, never a blocker (ADR-0003).
@@ -155,7 +210,8 @@ func Upgrade(ctx context.Context, r ssh.Runner, cfg config.Config, stack, newTag
 		notes = append(notes, fmt.Sprintf("discarded %d line(s) of config --images output that are not image refs", dropped))
 	}
 
-	// Rollback sidecar: full .env copy at a fixed name, 0600. Failure aborts
+	// Rollback sidecar: full .env copy at a fixed name, 0600 — taken ONCE
+	// before the FIRST edit, whatever the variable count. Failure aborts
 	// loudly BEFORE the .env is touched — no snapshot, no edit. The umask
 	// guards the create window: cp on a NEW destination applies the source
 	// mode & ~umask, so without it a 0644 .env would briefly exist as a
@@ -166,44 +222,61 @@ func Upgrade(ctx context.Context, r ssh.Runner, cfg config.Config, stack, newTag
 		ssh.QuotePOSIX(envPath), ssh.QuotePOSIX(sidecar), ssh.QuotePOSIX(sidecar))
 	res, err := r.Run(ctx, snapCmd)
 	if err != nil || res.Truncated || res.ExitCode != 0 {
-		return errorResult(stack, from, newTag,
+		return errorResult(stack, renderChange(names, current), renderChange(names, vars),
 			"could not snapshot "+envPath+" to "+sidecar+" before editing; .env was NOT modified; fix the remote error and retry"+stderrTail(res, err))
 	}
 
-	// Rewrite IMG_TAG. On failure, best-effort restore from the sidecar —
-	// which is KEPT so a retry can re-snapshot (or rollback from) it.
-	if err := core.SetConfiguredTag(ctx, r, stackDir, "IMG_TAG", newTag); err != nil {
-		restoreCmd := "cp " + ssh.QuotePOSIX(sidecar) + " " + ssh.QuotePOSIX(envPath)
-		rres, rerr := r.Run(ctx, restoreCmd)
-		line := err.Error()
-		switch {
-		case rerr != nil || rres.Truncated || rres.ExitCode != 0:
-			line += "\nWARNING: restoring .env from the sidecar failed too; inspect the remote files before retrying" + stderrTail(rres, rerr)
-		default:
-			line += fmt.Sprintf("\n.env restored to %s from the rollback sidecar (which is kept for the retry)", from)
+	// Rewrite each variable in sorted order. On ANY failure, restore .env
+	// from the sidecar — which is KEPT so a retry can re-snapshot (or
+	// rollback from) it. The cp restores the FULL pre-upgrade file, so a
+	// half-edited .env never survives.
+	fromRendering := renderChange(names, current)
+	for _, name := range names {
+		if err := core.SetConfiguredTag(ctx, r, stackDir, name, vars[name]); err != nil {
+			restoreCmd := "cp " + ssh.QuotePOSIX(sidecar) + " " + ssh.QuotePOSIX(envPath)
+			rres, rerr := r.Run(ctx, restoreCmd)
+			line := err.Error()
+			switch {
+			case rerr != nil || rres.Truncated || rres.ExitCode != 0:
+				line += "\nWARNING: restoring .env from the sidecar failed too; inspect the remote files before retrying" + stderrTail(rres, rerr)
+			default:
+				line += fmt.Sprintf("\n.env restored to %s from the rollback sidecar (which is kept for the retry)", fromRendering)
+			}
+			return errorResult(stack, fromRendering, "", line)
 		}
-		return errorResult(stack, from, "", line)
 	}
 
 	// The shared deploy/verify core: pull → up -d → verify. The .env and
 	// sidecar handling around it stays here (callers own those).
-	out := deployAndVerify(ctx, r, stackDir, file, newTag)
+	tags := make([]string, 0, len(names))
+	for _, name := range names {
+		tags = append(tags, vars[name])
+	}
+	out := deployAndVerify(ctx, r, stackDir, file, tags)
+	toRendering := renderChange(names, vars)
 	switch out.Stage {
 	case stagePull:
 		// Pull-as-verify: the pull is the tag-existence check. On failure
 		// the stack is untouched; .env is restored and the sidecar removed.
-		detail := fmt.Sprintf("tag %s is not pullable — .env restored to %s, sidecar removed; stack untouched (old containers still running)", newTag, from)
+		var detail string
+		if len(names) == 1 {
+			// Single-var compat wording (the v0.1.x Detail, unchanged).
+			detail = fmt.Sprintf("tag %s is not pullable — .env restored to %s, sidecar removed; stack untouched (old containers still running)",
+				vars[names[0]], fromRendering)
+		} else {
+			detail = fmt.Sprintf("pull failed — .env restored to %s, sidecar removed; stack untouched (old containers still running)", fromRendering)
+		}
 		detail += restoreAndCleanup(ctx, r, sidecar, envPath)
 		detail += stderrTail(out.PullRes, out.PullErr)
-		return errorResult(stack, from, newTag, detail)
+		return errorResult(stack, fromRendering, toRendering, detail)
 	case stageUp:
 		// Deploy. From here the images are local, so the sidecar is kept and
-		// .env stays at the new tag: the state is recoverable via rollback.
-		return errorResult(stack, from, newTag,
-			fmt.Sprintf("deploy failed after successful pull; images are local; .env left at %s; run 'ctmgr rollback %s' or fix and re-run", newTag, stack)+
+		// .env stays at the new values: the state is recoverable via rollback.
+		return errorResult(stack, fromRendering, toRendering,
+			fmt.Sprintf("deploy failed after successful pull; images are local; .env left at %s; run 'ctmgr rollback %s' or fix and re-run", toRendering, stack)+
 				stderrTail(out.UpRes, out.UpErr)+"\nrollback sidecar kept at "+sidecar)
 	case stageVerify:
-		return verificationFailed(stack, from, newTag, sidecar, out.Cause)
+		return verificationFailed(stack, fromRendering, toRendering, sidecar, out.Cause)
 	}
 
 	// Success. Post-rewrite reporting notes, in the same conditions the
@@ -234,7 +307,22 @@ func Upgrade(ctx context.Context, r ssh.Runner, cfg config.Config, stack, newTag
 	if !reportSets {
 		affected, untouched = nil, nil
 	}
-	return okResult(stack, from, newTag, sidecar, notes, reportSets, affected, untouched)
+	return okResult(stack, fromRendering, toRendering, sidecar, notes, reportSets, affected, untouched)
+}
+
+// renderChange renders a From/To field for the requested variables: one
+// variable → the bare value (the v0.1.x single-var compat form); several →
+// "VAR=value" pairs in the given (sorted) order, comma-separated — the same
+// order the edits run in.
+func renderChange(names []string, values map[string]string) string {
+	if len(names) == 1 {
+		return values[names[0]]
+	}
+	parts := make([]string, 0, len(names))
+	for _, name := range names {
+		parts = append(parts, name+"="+values[name])
+	}
+	return strings.Join(parts, ", ")
 }
 
 // Rollback restores the stack's .env from the rollback sidecar written by
@@ -317,7 +405,7 @@ func Rollback(ctx context.Context, r ssh.Runner, cfg config.Config, stack string
 	// heuristic's needle. Every failure below keeps the sidecar so the
 	// rollback can be re-attempted (the layers were pulled during the
 	// upgrade, so a pull failure here should be rare).
-	out := deployAndVerify(ctx, r, stackDir, file, to)
+	out := deployAndVerify(ctx, r, stackDir, file, []string{to})
 	switch out.Stage {
 	case stagePull:
 		return errorResult(stack, from, to,
@@ -390,15 +478,16 @@ type deployOutcome struct {
 // `docker compose pull`, then `docker compose up -d`, then the post-deploy
 // verification — the stack's `config --images` set must be a superset of
 // what compose reports running (core.RunningImages); when `config --images`
-// is unavailable, the M2 suffix heuristic applies instead (some running
-// image ends in ":<fallbackTag>", the tag the caller just deployed).
+// is unavailable, the M2 suffix heuristic applies instead (for EACH
+// requested tag, some running image ends in ":<tag>" — the tags the caller
+// just deployed).
 //
 // It performs NO .env mutation and NO sidecar management: callers own the
 // .env/sidecar state on every path, and build their own failure Results
 // from the returned stage, cause, and raw command results. On success the
 // caller still sees NewSet (nil when the heuristic was used) for its
 // affected/untouched reporting.
-func deployAndVerify(ctx context.Context, r ssh.Runner, stackDir, composeFile, fallbackTag string) deployOutcome {
+func deployAndVerify(ctx context.Context, r ssh.Runner, stackDir, composeFile string, fallbackTags []string) deployOutcome {
 	out := deployOutcome{Stage: stageOK}
 
 	res, err := r.Run(ctx, core.ComposeCommand(stackDir, composeFile, "pull"))
@@ -424,15 +513,21 @@ func deployAndVerify(ctx context.Context, r ssh.Runner, stackDir, composeFile, f
 
 	if !out.NewKnown {
 		out.FallbackUsed = true
-		found := false
-		for _, si := range imgs {
-			if strings.HasSuffix(si.Image, ":"+fallbackTag) {
-				found = true
-				break
+		var missing []string
+		for _, tag := range fallbackTags {
+			found := false
+			for _, si := range imgs {
+				if strings.HasSuffix(si.Image, ":"+tag) {
+					found = true
+					break
+				}
+			}
+			if !found {
+				missing = append(missing, tag)
 			}
 		}
-		if !found {
-			out.Stage, out.Cause = stageVerify, fmt.Sprintf("no running image ends in :%s", fallbackTag)
+		if len(missing) > 0 {
+			out.Stage, out.Cause = stageVerify, "no running image ends in :"+strings.Join(missing, ",")
 			return out
 		}
 		return out

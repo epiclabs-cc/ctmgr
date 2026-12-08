@@ -61,7 +61,7 @@
 - [ ] stop-start verification: parse compose ps State field and require ≥1 running (current check is object-count only) (review L5)
 - [ ] onboard/init: reprompt maps validation errors to fields by substring match — typed errors instead (review L7)
 
-- [ ] **Multi-var upgrades** — `ctmgr upgrade <stack> VAR=TAG [VAR=TAG…]` per the ADR-0005 amended follow-up (`core.SetConfiguredTag` is already var-parameterized); per-var status columns as the natural companion.
+- [x] **Multi-var upgrades** — `ctmgr upgrade <stack> VAR=TAG [VAR=TAG…]` per the ADR-0005 amended follow-up (`core.SetConfiguredTag` was already var-parameterized): preflight per var (var-name + tag charset, zero commands on refusal), ONE sidecar snapshot before the FIRST edit, edits in sorted-var order with any failure restoring `.env` from the full-.env sidecar (rollback unchanged — one cp restores every var); per-var status columns remain open as the natural companion.
 - [ ] **Local retention policy** — the ADR-0004 "later policy change": v1 keeps every local copy; add configurable local keep-N/pruning to match the remote story.
 
 ## Phase 2 — daemon era (the PROJECT-BRIEF Phase 2 definition)

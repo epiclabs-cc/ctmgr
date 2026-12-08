@@ -103,10 +103,12 @@ Stack conventions:
 
 ## Upgrades & rollback
 
-`ctmgr upgrade <stack> <tag>` rewrites the stack's `IMG_TAG` (snapshotting
-`.env` to a rollback sidecar first), pulls the new image — the pull IS the
-tag-existence check, so a failed pull is undone automatically — recreates
-the containers, and verifies the running set; `ctmgr rollback <stack>`
-restores the pre-upgrade `.env` and re-deploys. See
+`ctmgr upgrade <stack> <tag>` rewrites the stack's `IMG_TAG`, and
+`ctmgr upgrade <stack> VAR=TAG [VAR=TAG…]` rewrites any configured
+variables (snapshotting `.env` to a rollback sidecar first, all-or-nothing),
+pulls the new images — the pull IS the tag-existence check, so a failed
+pull is undone automatically — recreates the containers, and verifies the
+running set; `ctmgr rollback <stack>` restores the pre-upgrade `.env`
+(every variable at once) and re-deploys. See
 [docs/deployment.md, section 9](docs/deployment.md#9-upgrading--rolling-back-a-stack)
 and [ADR-0005](docs/adr/0005-upgrade-and-rollback.md).

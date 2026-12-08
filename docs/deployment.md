@@ -559,7 +559,15 @@ ctmgr automates the upgrade/rollback flow
 around one rule: **the `docker compose pull` IS the tag-existence check** —
 a tag that cannot be pulled never reaches a running container.
 
-### `ctmgr upgrade <stack> <tag>`
+### `ctmgr upgrade <stack> <tag | VAR=TAG…>`
+
+Two argument forms ([ADR-0005](adr/0005-upgrade-and-rollback.md), as
+amended for multi-var): a single bare tag rewrites `IMG_TAG` — the v0.1.x
+behavior, unchanged — and one or more `VAR=TAG` pairs rewrite those
+variables instead. Mixing a bare tag with pairs, or repeating a variable,
+is an argument error. Every requested variable must already be configured
+in the stack's `.env`, and every requested AND current value must pass the
+tag charset gate, all before any remote command runs.
 
 What the upgrade does, in order:
 
@@ -575,7 +583,11 @@ What the upgrade does, in order:
    rollback sidecar `<stacks_dir>/<stack>/.ctmgr-rollback.env` (mode
    `0600`, a full copy of the file). A snapshot failure aborts with `.env`
    unmodified.
-3. **Tag rewrite.** `IMG_TAG` in the remote `.env` is rewritten to `<tag>`.
+3. **Variable rewrite.** Each requested variable in the remote `.env` is
+   rewritten to its new tag, one `VAR=TAG` at a time in sorted-variable
+   order. The edits are all-or-nothing: ANY failure restores `.env` from
+   the sidecar — a full copy of the file, so every variable is undone at
+   once — and aborts loudly; a half-edited `.env` never survives.
 4. **`docker compose pull` — verification.** This is the tag-existence
    check. If the pull fails, `.env` is restored from the sidecar, the
    sidecar is removed, and the stack is untouched — the old containers
@@ -592,16 +604,24 @@ What the upgrade does, in order:
    to a running-tag heuristic.
 7. **Report.** The upgrade ends with a `✓` line and an affected/untouched
    report of the image refs the rewrite changed and the ones it did not
-   (services with their own tags in compose.yml are untouched — v1
-   upgrades the `IMG_TAG` variable only; multi-var upgrades
-   `ctmgr upgrade <stack> VAR=TAG [VAR=TAG…]` are a planned follow-up):
+   (services with their own tags in compose.yml are untouched — a variable
+   that no service interpolates changes no image):
 
    ```
    $ ctmgr upgrade web 1.27.4
    ✓ web 1.27.3 → 1.27.4
    affected images: nginx:1.27.4
    untouched images: redis:7.2-alpine
+
+   $ ctmgr upgrade web IMG_TAG=1.27.4 DB_TAG=16.5
+   ✓ web DB_TAG=16.4, IMG_TAG=1.27.3 → DB_TAG=16.5, IMG_TAG=1.27.4
+   affected images: nginx:1.27.4, postgres:16.5
+   untouched images: redis:7.2-alpine
    ```
+
+   The verification needs no multi-var machinery: the `config --images`
+   expected-set check resolves ALL `.env` interpolations, so every changed
+   variable shows up in the running-set comparison.
 
    The rollback sidecar stays on the host after a successful upgrade
    (`<stacks_dir>/<stack>/.ctmgr-rollback.env`) and is overwritten by the
@@ -634,8 +654,10 @@ recovery commands and preserves the sidecar:
 
 ### `ctmgr rollback <stack>`
 
-Restores `.env` from the sidecar (a remote `cp` — rollback tags never enter
-a remote command, so whatever the old `.env` held is restorable), re-runs
+Restores `.env` from the sidecar (a remote `cp` of the full file — every
+variable the last upgrade touched is restored at once, and rollback tags
+never enter a remote command, so whatever the old `.env` held is
+restorable), re-runs
 the same pull / `up -d` / verify core, and on success consumes the sidecar:
 
 ```

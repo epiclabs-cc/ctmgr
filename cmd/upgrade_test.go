@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -230,17 +231,145 @@ func TestRunRollbackTargetsMissingSidecarExitsOne(t *testing.T) {
 	}
 }
 
-func TestUpgradeAndRollbackCmdArgCounts(t *testing.T) {
-	for _, args := range [][]string{{"web"}, {"web", "1.3.0", "extra"}} {
-		err := upgradeCmd.Args(upgradeCmd, args)
-		if err == nil {
-			t.Errorf("upgrade Args(%v) = nil, want an error", args)
-		} else if !strings.Contains(err.Error(), "2 arg") {
-			t.Errorf("upgrade Args(%v) = %v, want an actionable count message", args, err)
+// The multi-var (VAR=TAG) remote command contracts of the upgrade flow,
+// built with the same helpers the library uses.
+var (
+	cmdDBGrep   = "grep -qE " + ssh.QuotePOSIX("^[[:space:]]*(export[[:space:]]+)?DB_TAG[[:space:]]*=") + " " + ssh.QuotePOSIX(webEnv)
+	cmdDBSed165 = "sed -i -E " + ssh.QuotePOSIX("s|^[[:space:]]*(export[[:space:]]+)?DB_TAG[[:space:]]*=.*|DB_TAG=16.5|") + " " + ssh.QuotePOSIX(webEnv)
+)
+
+// upVarsHappyFake wires the successful two-var upgrade of web
+// (IMG_TAG 1.2.3 → 1.3.0, DB_TAG 16.4 → 16.5): both interpolations show up
+// in the post-rewrite `config --images` set.
+func upVarsHappyFake() *upFake {
+	return newUpFake().
+		expect(cmdProbe, ssh.Result{Stdout: "compose.yml\n"}).
+		expect(cmdLS, ssh.Result{Stdout: "web\n"}).
+		expect(cmdCat, ssh.Result{Stdout: "DB_TAG=16.4\nIMG_TAG=1.2.3\n"}).
+		expectOnce(cmdStatusPS, ssh.Result{Stdout: oldRunning}).                          // status probe
+		expectOnce(cmdImages, ssh.Result{Stdout: "nginx:1.2.3\npostgres:16\nredis:7\n"}). // pre-rewrite
+		expect(cmdSnap, ssh.Result{}).
+		expect(cmdDBGrep, ssh.Result{}).
+		expect(cmdDBSed165, ssh.Result{}).
+		expect(cmdGrep, ssh.Result{}).
+		expect(cmdSed130, ssh.Result{}).
+		expect(cmdPull, ssh.Result{}).
+		expect(cmdUp, ssh.Result{}).
+		expect(cmdImages, ssh.Result{Stdout: "nginx:1.3.0\npostgres:16.5\nredis:7\n"}).                                                                                                                                                                                   // post-rewrite
+		expect(cmdPS, ssh.Result{Stdout: `[{"Service":"web","Name":"web-1","Image":"nginx:1.3.0","State":"running"},{"Service":"db","Name":"db-1","Image":"postgres:16.5","State":"running"},{"Service":"cache","Name":"cache-1","Image":"redis:7","State":"running"}]`}) // verification
+}
+
+func TestRunUpgradeTargetsVarsHappyPath(t *testing.T) {
+	f := upVarsHappyFake()
+	var out strings.Builder
+	err := runUpgradeTargetsVars(context.Background(), fakeCfg(), f, "web",
+		map[string]string{"IMG_TAG": "1.3.0", "DB_TAG": "16.5"}, &out)
+
+	if err != nil {
+		t.Fatalf("runUpgradeTargetsVars = %v, want nil", err)
+	}
+	got := out.String()
+	for _, want := range []string{
+		"✓ web DB_TAG=16.4, IMG_TAG=1.2.3 → DB_TAG=16.5, IMG_TAG=1.3.0",
+		"affected images: nginx:1.3.0, postgres:16.5",
+		"untouched images: redis:7",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("output %q: missing %q", got, want)
 		}
 	}
+	if strings.Contains(got, "✗") {
+		t.Errorf("output %q: unexpected failure line", got)
+	}
+}
+
+func TestRunUpgradeTargetsVarsBadVarExitsOneWithZeroCommands(t *testing.T) {
+	// A bad variable name or tag is refused by the library preflight BEFORE
+	// any remote command; the cmd maps it to exit 1.
+	for _, vars := range []map[string]string{
+		{"IMG_TAG": "1.3.0", "DB-TAG": "16.5"},
+		{"IMG_TAG": "1.3.0", "DB_TAG": "sha256:abc"},
+	} {
+		f := newUpFake()
+		var out strings.Builder
+		err := runUpgradeTargetsVars(context.Background(), fakeCfg(), f, "web", vars, &out)
+		var ee ExitError
+		if !errors.As(err, &ee) || ee.Code != 1 {
+			t.Fatalf("vars %v: runUpgradeTargetsVars = %v (%T), want ExitError{1}", vars, err, err)
+		}
+		if len(f.ran) != 0 {
+			t.Errorf("vars %v: ran %v, want zero commands", vars, f.ran)
+		}
+		if !strings.Contains(out.String(), "refusing to upgrade:") {
+			t.Errorf("vars %v: output %q missing the refusal", vars, out.String())
+		}
+	}
+}
+
+func TestParseUpgradeTags(t *testing.T) {
+	tests := []struct {
+		name string
+		args []string
+		bare string
+		vars map[string]string
+	}{
+		{"bare tag", []string{"1.3.0"}, "1.3.0", nil},
+		{"single pair", []string{"IMG_TAG=1.3.0"}, "", map[string]string{"IMG_TAG": "1.3.0"}},
+		{"two pairs", []string{"IMG_TAG=1.3.0", "DB_TAG=16.5"}, "",
+			map[string]string{"IMG_TAG": "1.3.0", "DB_TAG": "16.5"}},
+		{"empty tag passes through (library validates)", []string{"DB_TAG="}, "",
+			map[string]string{"DB_TAG": ""}},
+	}
+	for _, tt := range tests {
+		bare, vars, err := parseUpgradeTags(tt.args)
+		if err != nil {
+			t.Errorf("%s: parseUpgradeTags(%v) = %v, want nil", tt.name, tt.args, err)
+			continue
+		}
+		if bare != tt.bare {
+			t.Errorf("%s: bare = %q, want %q", tt.name, bare, tt.bare)
+		}
+		if !reflect.DeepEqual(vars, tt.vars) {
+			t.Errorf("%s: vars = %v, want %v", tt.name, vars, tt.vars)
+		}
+	}
+}
+
+func TestParseUpgradeTagsErrors(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"mixed bare-then-pair", []string{"1.3.0", "DB_TAG=16.5"},
+			"either a single tag, or VAR=TAG pairs — not both"},
+		{"mixed pair-then-bare", []string{"DB_TAG=16.5", "1.3.0"},
+			"either a single tag, or VAR=TAG pairs — not both"},
+		{"duplicate variable", []string{"DB_TAG=16.5", "DB_TAG=16.6"},
+			`duplicate variable "DB_TAG" in the upgrade arguments`},
+	} {
+		_, _, err := parseUpgradeTags(tt.args)
+		if err == nil {
+			t.Errorf("%s: parseUpgradeTags(%v) = nil, want an error", tt.name, tt.args)
+		} else if !strings.Contains(err.Error(), tt.want) {
+			t.Errorf("%s: error %v, want it to contain %q", tt.name, err, tt.want)
+		}
+	}
+}
+
+func TestUpgradeAndRollbackCmdArgCounts(t *testing.T) {
+	// The upgrade command takes one or more post-stack args (a bare tag, or
+	// one or more VAR=TAG pairs); zero is an argument-count error.
 	if err := upgradeCmd.Args(upgradeCmd, []string{"web", "1.3.0"}); err != nil {
 		t.Errorf("upgrade Args(web, 1.3.0) = %v, want nil", err)
+	}
+	if err := upgradeCmd.Args(upgradeCmd, []string{"web", "IMG_TAG=1.3.0", "DB_TAG=16.5"}); err != nil {
+		t.Errorf("upgrade Args(web, IMG_TAG=..., DB_TAG=...) = %v, want nil", err)
+	}
+	if err := upgradeCmd.Args(upgradeCmd, []string{}); err == nil {
+		t.Errorf("upgrade Args() = nil, want an error")
+	} else if !strings.Contains(err.Error(), "at least 1 arg") {
+		t.Errorf("upgrade Args() = %v, want an actionable count message", err)
 	}
 
 	for _, args := range [][]string{{}, {"web", "extra"}} {

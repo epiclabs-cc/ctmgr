@@ -15,15 +15,21 @@ import (
 )
 
 var upgradeCmd = &cobra.Command{
-	Use:   "upgrade <stack> <tag>",
+	Use:   "upgrade <stack> <tag | VAR=TAG [VAR=TAG…]>",
 	Short: "Upgrade one stack's image tag (pull-as-verify, with a rollback point)",
-	Long: `Rewrite IMG_TAG in the stack's .env, snapshot the file to a rollback
-sidecar, pull the new images, recreate the containers, and verify the
-running set. A failed pull is undone automatically; on a deploy or
-verification failure 'ctmgr rollback <stack>' restores the pre-upgrade .env.`,
-	Args: cobra.ExactArgs(2),
+	Long: `Rewrite the stack's image tag(s) in its .env, snapshot the file to a rollback
+sidecar, pull the new images, recreate the containers, and verify the running
+set. Two forms:
+
+  ctmgr upgrade <stack> <tag>          rewrite IMG_TAG (v0.1.x behavior)
+  ctmgr upgrade <stack> VAR=TAG ...    rewrite one or more variables
+
+A failed pull is undone automatically; on a deploy or verification failure
+'ctmgr rollback <stack>' restores the pre-upgrade .env (every variable at
+once — the sidecar is a full copy of the file).`,
+	Args: cobra.MinimumNArgs(1),
 	RunE: func(c *cobra.Command, args []string) error {
-		return runUpgrade(c.Context(), cfgFile, args[0], args[1], hostFlag, os.Stdout)
+		return runUpgrade(c.Context(), cfgFile, args[0], args[1:], hostFlag, os.Stdout)
 	},
 }
 
@@ -39,17 +45,60 @@ failure it is kept so the rollback can be re-attempted.`,
 	},
 }
 
-// runUpgrade resolves the config (and the --host selection, ADR-0012),
-// connects, and runs the upgrade. Thin by design (ADR-0001): all validation
-// and flow logic lives in internal/upgrade; this is wiring, printing, and
-// exit mapping only.
-func runUpgrade(ctx context.Context, flagPath, stack, tag, hostName string, out io.Writer) error {
+// runUpgrade classifies the tag arguments (bare tag vs VAR=TAG pairs),
+// resolves the config (and the --host selection, ADR-0012), connects, and
+// runs the upgrade. Thin by design (ADR-0001): all validation and flow
+// logic lives in internal/upgrade; this is wiring, printing, and exit
+// mapping only.
+func runUpgrade(ctx context.Context, flagPath, stack string, tagArgs []string, hostName string, out io.Writer) error {
+	bare, vars, err := parseUpgradeTags(tagArgs)
+	if err != nil {
+		return err
+	}
 	cfg, client, err := connectFor(ctx, flagPath, hostName)
 	if err != nil {
 		return err
 	}
 	defer closeQuietly(client)
-	return runUpgradeTargets(ctx, cfg, client, stack, tag, out)
+	if bare != "" {
+		return runUpgradeTargets(ctx, cfg, client, stack, bare, out)
+	}
+	return runUpgradeTargetsVars(ctx, cfg, client, stack, vars, out)
+}
+
+// parseUpgradeTags classifies the upgrade's post-stack arguments into the
+// two accepted forms. A bare tag (no '=') is the v0.1.x IMG_TAG compat form;
+// arguments containing '=' are VAR=TAG pairs. Mixing the two forms is an
+// error, as is the same variable appearing twice (last-wins would be
+// surprising for a fleet change). Variable-name and tag charsets are NOT
+// checked here: the library preflights every pair BEFORE any remote
+// command, so bad names/tags change nothing — that gate stays in one place.
+func parseUpgradeTags(args []string) (bare string, vars map[string]string, err error) {
+	var pairs []string
+	for _, a := range args {
+		if strings.Contains(a, "=") {
+			pairs = append(pairs, a)
+		} else if bare != "" {
+			return "", nil, fmt.Errorf("either a single tag, or VAR=TAG pairs — not both (got %q and %q)", bare, a)
+		} else {
+			bare = a
+		}
+	}
+	if bare != "" && len(pairs) > 0 {
+		return "", nil, fmt.Errorf("either a single tag, or VAR=TAG pairs — not both (got %q and %q)", bare, pairs[0])
+	}
+	if len(pairs) == 0 {
+		return bare, nil, nil
+	}
+	vars = make(map[string]string, len(pairs))
+	for _, p := range pairs {
+		name, tag, _ := strings.Cut(p, "=")
+		if _, dup := vars[name]; dup {
+			return "", nil, fmt.Errorf("duplicate variable %q in the upgrade arguments; each variable may appear once", name)
+		}
+		vars[name] = tag
+	}
+	return "", vars, nil
 }
 
 // runRollback resolves the config (and the --host selection, ADR-0012),
@@ -99,11 +148,23 @@ func closeQuietly(client *ssh.Client) {
 	}
 }
 
-// runUpgradeTargets upgrades one stack and prints the result. It takes the
-// Runner as a parameter so the cmd layer is testable end-to-end with a fake
-// runner (same seam as runBackupTargets and runStatusTable).
+// runUpgradeTargets upgrades one stack (the bare-tag IMG_TAG compat form)
+// and prints the result. It takes the Runner as a parameter so the cmd layer
+// is testable end-to-end with a fake runner (same seam as runBackupTargets
+// and runStatusTable).
 func runUpgradeTargets(ctx context.Context, cfg config.Config, r ssh.Runner, stack, tag string, out io.Writer) error {
-	res := upgrade.Upgrade(ctx, r, cfg, stack, tag)
+	return runUpgradeResult(out, upgrade.Upgrade(ctx, r, cfg, stack, tag))
+}
+
+// runUpgradeTargetsVars upgrades one stack's VAR=TAG set and prints the
+// result (same seam as runUpgradeTargets).
+func runUpgradeTargetsVars(ctx context.Context, cfg config.Config, r ssh.Runner, stack string, vars map[string]string, out io.Writer) error {
+	return runUpgradeResult(out, upgrade.UpgradeVars(ctx, r, cfg, stack, vars))
+}
+
+// runUpgradeResult prints an upgrade Result and maps a StateError to exit
+// code 1 (the shared tail of both upgrade forms).
+func runUpgradeResult(out io.Writer, res upgrade.Result) error {
 	if err := printUpgradeResult(out, res); err != nil {
 		return err
 	}
