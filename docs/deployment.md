@@ -621,9 +621,16 @@ default, installs it in place. Use `--check` for a dry-run:
 $ ctmgr self-update --check
 ctmgr 0.1.0 → v0.2.0 available: https://github.com/epiclabs-cc/ctmgr/releases/tag/v0.2.0
 $ ctmgr self-update
-downloading ctmgr_v0.2.0_linux_amd64.tar.gz from https://github.com/epiclabs-cc/ctmgr/releases/download/v0.2.0/ctmgr_v0.2.0_linux_amd64.tar.gz
+downloading ctmgr_0.2.0_linux_amd64.tar.gz from https://github.com/epiclabs-cc/ctmgr/releases/download/v0.2.0/ctmgr_0.2.0_linux_amd64.tar.gz
 installed: replaced /usr/local/bin/ctmgr with v0.2.0 — run 'ctmgr version' to confirm
 ```
+
+**v0.1.0 note.** v0.1.0 shipped with an asset-selection bug in
+self-update: it looked for `ctmgr_v…` archives that don't exist (GoReleaser
+names archives with the version *without* the leading `v`). Binaries from
+before v0.1.1 must update manually once (download the release archive, or
+rebuild from source); from v0.1.1 onward self-update works against all
+future releases.
 
 **What is verified.** The release archive is downloaded and its sha256 is
 checked against the release's `checksums.txt` *before* anything is

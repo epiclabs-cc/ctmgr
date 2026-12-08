@@ -8,9 +8,11 @@
 // .goreleaser.yaml, which documents the coupling in the other direction
 // too. A GitHub release vX.Y.Z carries, and self-update consumes:
 //
-//   - archives named ctmgr_<tag>_<os>_<arch>.tar.gz (GoReleaser's default
-//     `archives` naming), each containing the `ctmgr` binary plus
-//     LICENSE and README.md; and
+//   - archives named ctmgr_<version-without-v>_<os>_<arch>.tar.gz —
+//     GoReleaser's default archives naming uses {{.Version}}, which is the
+//     release tag MINUS its leading `v` (tag v0.1.0 → archive
+//     ctmgr_0.1.0_linux_amd64.tar.gz; see .goreleaser.yaml); each archive
+//     contains the `ctmgr` binary plus LICENSE and README.md; and
 //   - a `checksums.txt` asset (GoReleaser's `checksum.name_template`)
 //     with one "<sha256>  <filename>" line per artifact.
 //
@@ -234,7 +236,13 @@ func cannotCheck(err error) error {
 // currentVersion is only needed for the progress lines.
 func install(ctx context.Context, currentVersion string, rel ghRelease, stdout io.Writer) error {
 	goos, goarch := platform()
-	archiveName := fmt.Sprintf("ctmgr_%s_%s_%s.tar.gz", rel.TagName, goos, goarch)
+	// GoReleaser names release archives with {{.Version}} — the tag
+	// WITHOUT its leading `v` (tag v0.1.0 → ctmgr_0.1.0_linux_amd64.tar.gz;
+	// see .goreleaser.yaml) — so the selector must strip the `v` too.
+	// TrimPrefix is a no-op for v-less tags, which keeps the selector safe
+	// if the naming convention ever drops the v-prefix upstream.
+	ver := strings.TrimPrefix(rel.TagName, "v")
+	archiveName := fmt.Sprintf("ctmgr_%s_%s_%s.tar.gz", ver, goos, goarch)
 	asset, ok := rel.asset(archiveName)
 	if !ok {
 		if goos != "linux" {

@@ -174,8 +174,12 @@ func happyFiles(t *testing.T, newBinary string) map[string][]byte {
 		{name: "ctmgr", body: []byte(newBinary)},
 	})
 	return map[string][]byte{
-		"ctmgr_v0.2.0_linux_amd64.tar.gz": archive,
-		"checksums.txt":                   []byte(fmt.Sprintf("%s  ctmgr_v0.2.0_linux_amd64.tar.gz\n", shaOf(archive))),
+		// GoReleaser names archives with {{.Version}} — the tag minus
+		// `v` (tag v0.2.0 → ctmgr_0.2.0_linux_amd64.tar.gz; see
+		// .goreleaser.yaml). Fixtures must use the REAL naming so a
+		// tag-based selector cannot pass on them.
+		"ctmgr_0.2.0_linux_amd64.tar.gz": archive,
+		"checksums.txt":                  []byte(fmt.Sprintf("%s  ctmgr_0.2.0_linux_amd64.tar.gz\n", shaOf(archive))),
 	}
 }
 
@@ -184,8 +188,8 @@ func happyFiles(t *testing.T, newBinary string) map[string][]byte {
 func releaseWithChecksum(t *testing.T, archive []byte) map[string][]byte {
 	t.Helper()
 	return map[string][]byte{
-		"ctmgr_v0.2.0_linux_amd64.tar.gz": archive,
-		"checksums.txt":                   []byte(fmt.Sprintf("%s  ctmgr_v0.2.0_linux_amd64.tar.gz\n", shaOf(archive))),
+		"ctmgr_0.2.0_linux_amd64.tar.gz": archive,
+		"checksums.txt":                  []byte(fmt.Sprintf("%s  ctmgr_0.2.0_linux_amd64.tar.gz\n", shaOf(archive))),
 	}
 }
 
@@ -287,6 +291,45 @@ func TestInstallEndToEnd(t *testing.T) {
 	}
 }
 
+// TestInstallSelectsVersionNamedAssetNotTagName pins the REAL GoReleaser
+// contract that v0.1.0 got wrong in the field: GoReleaser names archives
+// with {{.Version}} — the release tag MINUS its leading `v` (confirmed on
+// the actual v0.1.0 release: ctmgr_0.1.0_linux_amd64.tar.gz). The fixture
+// serves a release tagged v0.1.0 whose ONLY platform-matching asset is the
+// v-less, real-GoReleaser name — so the old tag-based selector (looking
+// for ctmgr_v0.1.0_linux_amd64.tar.gz) cannot find it, while the fixed
+// version-named selector must find, download, verify, and replace.
+func TestInstallSelectsVersionNamedAssetNotTagName(t *testing.T) {
+	tmpDir := tmpArchiveDir(t)
+	execDir := t.TempDir()
+	target, contents := stageTarget(t, execDir, "old-binary")
+
+	archive := buildArchive(t, []tarEntry{
+		{name: "LICENSE", body: []byte("Apache-2.0")},
+		{name: "README.md", body: []byte("# ctmgr")},
+		{name: "ctmgr", body: []byte("new-binary-v0.1.0")},
+	})
+	releaseServer(t, "v0.1.0", map[string][]byte{
+		// Exactly the name GoReleaser produced for tag v0.1.0: no `v`.
+		"ctmgr_0.1.0_linux_amd64.tar.gz": archive,
+		"checksums.txt":                  []byte(fmt.Sprintf("%s  ctmgr_0.1.0_linux_amd64.tar.gz\n", shaOf(archive))),
+	})
+
+	var out strings.Builder
+	if err := Run(context.Background(), "0.0.9", Options{}, &out); err != nil {
+		t.Fatalf("Run = %v, want nil (the v-less GoReleaser asset must be selected)", err)
+	}
+	if c := contents(); c != "new-binary-v0.1.0" {
+		t.Errorf("target content = %q, want the archive's ctmgr payload", c)
+	}
+	if !strings.Contains(out.String(), "installed: replaced "+target+" with v0.1.0") {
+		t.Errorf("output %q: missing the installed line", out.String())
+	}
+	if entries, _ := os.ReadDir(tmpDir); len(entries) != 0 {
+		t.Errorf("temp dir has leftovers: %v", entries)
+	}
+}
+
 func TestInstallUpToDateDoesNothing(t *testing.T) {
 	execDir := t.TempDir()
 	_, contents := stageTarget(t, execDir, "old-binary")
@@ -309,7 +352,7 @@ func TestInstallChecksumMismatchLeavesEverythingUntouched(t *testing.T) {
 	execDir := t.TempDir()
 	_, contents := stageTarget(t, execDir, "old-binary")
 	files := happyFiles(t, "new-binary")
-	files["checksums.txt"] = []byte("0000000000000000000000000000000000000000000000000000000000000000  ctmgr_v0.2.0_linux_amd64.tar.gz\n")
+	files["checksums.txt"] = []byte("0000000000000000000000000000000000000000000000000000000000000000  ctmgr_0.2.0_linux_amd64.tar.gz\n")
 	releaseServer(t, "v0.2.0", files)
 
 	var out strings.Builder
@@ -338,7 +381,7 @@ func TestMissingPlatformAssetIsActionable(t *testing.T) {
 	execDir := t.TempDir()
 	_, contents := stageTarget(t, execDir, "old-binary")
 	files := happyFiles(t, "new-binary")
-	delete(files, "ctmgr_v0.2.0_linux_amd64.tar.gz")
+	delete(files, "ctmgr_0.2.0_linux_amd64.tar.gz")
 	releaseServer(t, "v0.2.0", files)
 
 	var out strings.Builder
@@ -348,7 +391,7 @@ func TestMissingPlatformAssetIsActionable(t *testing.T) {
 		t.Fatal("Run = nil, want a missing-asset error")
 	}
 	for _, want := range []string{
-		"ctmgr_v0.2.0_linux_amd64.tar.gz",
+		"ctmgr_0.2.0_linux_amd64.tar.gz",
 		"linux/amd64",
 		"https://github.com/epiclabs-cc/ctmgr/releases/tag/v0.2.0",
 	} {
@@ -534,13 +577,13 @@ func TestGITHUBTokenOnlyOnAPINotAssetDownloads(t *testing.T) {
 			authSeen["api"] = r.Header.Get("Authorization")
 			rel := map[string]any{"tag_name": "v0.2.0"}
 			rel["assets"] = []map[string]string{{
-				"name":                 "ctmgr_v0.2.0_linux_amd64.tar.gz",
-				"browser_download_url": "http://" + r.Host + "/download/ctmgr_v0.2.0_linux_amd64.tar.gz",
+				"name":                 "ctmgr_0.2.0_linux_amd64.tar.gz",
+				"browser_download_url": "http://" + r.Host + "/download/ctmgr_0.2.0_linux_amd64.tar.gz",
 			}}
 			_ = json.NewEncoder(w).Encode(rel)
 		case strings.HasPrefix(r.URL.Path, "/download/"):
 			authSeen["download"] = r.Header.Get("Authorization")
-			_, _ = w.Write(files["ctmgr_v0.2.0_linux_amd64.tar.gz"])
+			_, _ = w.Write(files["ctmgr_0.2.0_linux_amd64.tar.gz"])
 		default:
 			http.NotFound(w, r)
 		}
@@ -628,8 +671,8 @@ func TestParseSemver(t *testing.T) {
 }
 
 func TestChecksumForFormat(t *testing.T) {
-	content := "abc123  ctmgr_v0.1.0_linux_amd64.tar.gz\ndef456  checksums.txt\n"
-	if got, ok := checksumFor(content, "ctmgr_v0.1.0_linux_amd64.tar.gz"); !ok || got != "abc123" {
+	content := "abc123  ctmgr_0.1.0_linux_amd64.tar.gz\ndef456  checksums.txt\n"
+	if got, ok := checksumFor(content, "ctmgr_0.1.0_linux_amd64.tar.gz"); !ok || got != "abc123" {
 		t.Errorf("checksumFor = %q, %v; want abc123, true", got, ok)
 	}
 	if _, ok := checksumFor(content, "missing.tar.gz"); ok {
