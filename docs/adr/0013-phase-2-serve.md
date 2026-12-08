@@ -55,7 +55,15 @@ long-running process.
   would break both, so the driver choice is effectively forced).
   `golang.org/x/crypto/argon2` (x/crypto already allowed) does password
   hashing; `golang.org/x/term` (x-family, same allowlist) reads
-  hidden-input passwords for `ctmgr user add`.
+  hidden-input passwords for `ctmgr user add`. The Phase 2 scheduling work
+  adds `robfig/cron/v3` (v3.0.1) — accepted Phase 2 addition to the
+  dependency allowlist: hand-rolling a correct 5-field cron parser and
+  next-run calculator is bug-prone in exactly the ways a scheduler must
+  not be (field ranges, leap years, day-of-month/day-of-week OR semantics),
+  and the library is pure Go, so the no-CGO posture is preserved (it
+  appears in `go.mod` beside the SQLite driver; ADR-0001's "prefer the
+  standard library" rule yields to "correctness over hand-rolled" here,
+  the same trade the YAML parser made in Phase 1).
 - **Auth: argon2id users, admin bootstrap via CLI, serve refuses zero
   users.** Passwords are hashed argon2id (never stored plaintext); the
   admin bootstrap is the CLI command `ctmgr user add <username> --admin`

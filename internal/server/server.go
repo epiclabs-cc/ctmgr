@@ -107,7 +107,10 @@ func New(st *store.Store, cfg config.Config) (*Server, error) {
 // ServeMux patterns (Go 1.22+) keep the routing table flat and
 // self-documenting.
 func (s *Server) routes() {
-	// API (unchanged by pass 3).
+	// API. Schedule CRUD (POST/PATCH/DELETE) rides the same middleware as
+	// the read endpoints: Handler() authenticates everything not listed in
+	// isPublicPath, so the schedule mutations are session-gated with no
+	// extra wiring.
 	s.mux.HandleFunc("POST /api/v1/login", s.handleLogin)
 	s.mux.HandleFunc("POST /api/v1/logout", s.handleLogout)
 	s.mux.HandleFunc("GET /api/v1/status", s.handleStatus)
@@ -117,6 +120,9 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/v1/history/backups", s.handleHistoryBackups)
 	s.mux.HandleFunc("GET /api/v1/history/upgrades", s.handleHistoryUpgrades)
 	s.mux.HandleFunc("GET /api/v1/schedules", s.handleSchedules)
+	s.mux.HandleFunc("POST /api/v1/schedules", s.handleScheduleCreate)
+	s.mux.HandleFunc("PATCH /api/v1/schedules/{id}", s.handleScheduleUpdate)
+	s.mux.HandleFunc("DELETE /api/v1/schedules/{id}", s.handleScheduleDelete)
 	// Dashboard (pass 3): the server-rendered pages over the same library,
 	// all behind the session (the middleware redirects anonymous browsers
 	// to /login). The stylesheet and the login form are the only public

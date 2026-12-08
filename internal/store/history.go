@@ -2,7 +2,6 @@ package store
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"time"
 )
@@ -118,12 +117,14 @@ func (s *Store) ListUpgradeRuns(ctx context.Context) ([]UpgradeRun, error) {
 	return runs, nil
 }
 
-// ListSchedules returns every schedule row (ascending by id). The schema's
-// NULL stack (host-wide schedule) becomes a nil Stack pointer.
+// ListSchedules returns every schedule row (ascending by id, so list
+// output and the CLI's remove-by-id stay stable). The schema's NULL stack
+// (host-wide schedule) becomes a nil Stack pointer. Individual schedule
+// reads share the same scanner (scanSchedule in schedules.go).
 func (s *Store) ListSchedules(ctx context.Context) ([]Schedule, error) {
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT id, host, stack, cron, run_on_next_start, enabled, created_at
-		 FROM schedules ORDER BY id`)
+		 FROM schedules ORDER BY id ASC`)
 	if err != nil {
 		return nil, fmt.Errorf("store: list schedules: %w", err)
 	}
@@ -131,23 +132,11 @@ func (s *Store) ListSchedules(ctx context.Context) ([]Schedule, error) {
 
 	var schedules []Schedule
 	for rows.Next() {
-		var sc Schedule
-		var stack sql.NullString
-		var runNext, enabled int
-		var created string
-		if err := rows.Scan(&sc.ID, &sc.Host, &stack, &sc.Cron, &runNext, &enabled, &created); err != nil {
-			return nil, fmt.Errorf("store: scan schedule: %w", err)
+		sc, err := scanSchedule(rows)
+		if err != nil {
+			return nil, fmt.Errorf("store: list schedules: %w", err)
 		}
-		if stack.Valid {
-			v := stack.String
-			sc.Stack = &v
-		}
-		sc.RunOnNextStart = runNext == 1
-		sc.Enabled = enabled == 1
-		if sc.CreatedAt, err = time.Parse(time.RFC3339, created); err != nil {
-			return nil, fmt.Errorf("store: scan schedule: bad created_at %q: %w", created, err)
-		}
-		schedules = append(schedules, sc)
+		schedules = append(schedules, *sc)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("store: list schedules: %w", err)

@@ -1,15 +1,21 @@
 package server
 
 import (
+	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
+	"github.com/epiclabs-cc/ctmgr/internal/config"
 	"github.com/epiclabs-cc/ctmgr/internal/core"
 	"github.com/epiclabs-cc/ctmgr/internal/ssh"
+	"github.com/epiclabs-cc/ctmgr/internal/store"
 )
 
 // statusResponse is the daemon's self-status (GET /api/v1/status).
@@ -284,8 +290,20 @@ type scheduleJSON struct {
 	CreatedAt      string  `json:"created_at"`
 }
 
-// handleSchedules lists the backup schedules (store-backed; CRUD lands with
-// scheduling — v0.3.0 is read-only per ADR-0013's trust boundary).
+// toScheduleJSON projects one store.Schedule row.
+func toScheduleJSON(sc *store.Schedule) scheduleJSON {
+	return scheduleJSON{
+		ID:             sc.ID,
+		Host:           sc.Host,
+		Stack:          sc.Stack,
+		Cron:           sc.Cron,
+		RunOnNextStart: sc.RunOnNextStart,
+		Enabled:        sc.Enabled,
+		CreatedAt:      sc.CreatedAt.Format(time.RFC3339),
+	}
+}
+
+// handleSchedules lists the backup schedules.
 func (s *Server) handleSchedules(w http.ResponseWriter, r *http.Request) {
 	schedules, err := s.store.ListSchedules(r.Context())
 	if err != nil {
@@ -294,15 +312,173 @@ func (s *Server) handleSchedules(w http.ResponseWriter, r *http.Request) {
 	}
 	items := make([]scheduleJSON, 0, len(schedules))
 	for _, sc := range schedules {
-		items = append(items, scheduleJSON{
-			ID:             sc.ID,
-			Host:           sc.Host,
-			Stack:          sc.Stack,
-			Cron:           sc.Cron,
-			RunOnNextStart: sc.RunOnNextStart,
-			Enabled:        sc.Enabled,
-			CreatedAt:      sc.CreatedAt.Format(time.RFC3339),
-		})
+		items = append(items, toScheduleJSON(&sc))
 	}
 	writeJSON(w, http.StatusOK, itemsResponse[scheduleJSON]{Items: items})
+}
+
+// scheduleInput is a create/update schedule request body. Every field is a
+// pointer so PATCH can distinguish "absent" (keep the stored value) from a
+// zero value (merge semantics — store.UpdateSchedule replaces the three
+// writable fields). Host and Stack are accepted at creation only: moving a
+// schedule to another host or stack is remove + recreate (ids change, which
+// keeps the daemon's tick loop simple).
+type scheduleInput struct {
+	Host           *string `json:"host"`
+	Stack          *string `json:"stack"`
+	Cron           *string `json:"cron"`
+	RunOnNextStart *bool   `json:"run_on_next_start"`
+	Enabled        *bool   `json:"enabled"`
+}
+
+// decodeScheduleInput decodes one request body, mapping malformed JSON to
+// the client-facing 400. r.Body is closed by the mux machinery's implicit
+// handling; a JSON envelope that is not an object ("null", a bare number)
+// decodes into the zero struct and is rejected by the field validation
+// below.
+func decodeScheduleInput(w http.ResponseWriter, r *http.Request) (scheduleInput, bool) {
+	var in scheduleInput
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil && !errors.Is(err, io.EOF) {
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("invalid JSON body: %v", err))
+		return in, false
+	}
+	return in, true
+}
+
+// handleScheduleCreate creates one schedule (POST /api/v1/schedules).
+// Validation is pre-checked in the handler (400, actionable) with the same
+// store rules — host allowlist, empty stack, cron grammar — so a success
+// path failure is a genuine server error (500), never a mislabeled client
+// mistake. A duplicate (host, stack-or-null) pair is 409 with the store's
+// actionable fix text.
+func (s *Server) handleScheduleCreate(w http.ResponseWriter, r *http.Request) {
+	in, ok := decodeScheduleInput(w, r)
+	if !ok {
+		return
+	}
+	if in.Host == nil || *in.Host == "" {
+		writeError(w, http.StatusBadRequest,
+			`create schedule requires a "host" field: the container host name whose stacks the schedule backs up`)
+		return
+	}
+	if err := config.ValidateHostName(*in.Host); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if in.Stack != nil && *in.Stack == "" {
+		writeError(w, http.StatusBadRequest,
+			`"stack" is empty; omit "stack" (or send null) for a host-wide schedule, or name a stack`)
+		return
+	}
+	if in.Cron == nil || *in.Cron == "" {
+		writeError(w, http.StatusBadRequest,
+			`create schedule requires a "cron" field: a standard 5-field cron expression, e.g. "0 3 * * *" (03:00 every day)`)
+		return
+	}
+	if err := store.ValidateCronExpr(*in.Cron); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	// Enabled is not settable at creation: a schedule starts enabled —
+	// disabling it is a PATCH decision on a row that exists.
+	id, err := s.store.CreateSchedule(r.Context(), *in.Host, in.Stack, *in.Cron, in.RunOnNextStart != nil && *in.RunOnNextStart)
+	if err != nil {
+		if errors.Is(err, store.ErrScheduleDuplicate) {
+			writeError(w, http.StatusConflict, err.Error())
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "server: "+err.Error())
+		return
+	}
+	sc, err := s.store.GetSchedule(r.Context(), id)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "server: "+err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, toScheduleJSON(sc))
+}
+
+// handleScheduleUpdate patches one schedule (PATCH /api/v1/schedules/{id}).
+// Merge semantics: absent fields keep the stored value, present fields
+// replace it. An unknown (or non-numeric) id is 404 via
+// store.ErrScheduleNotFound.
+func (s *Server) handleScheduleUpdate(w http.ResponseWriter, r *http.Request) {
+	id, ok := schedulePathID(w, r)
+	if !ok {
+		return
+	}
+	existing, err := s.store.GetSchedule(r.Context(), id)
+	if err != nil {
+		scheduleStoreError(w, err)
+		return
+	}
+	in, ok := decodeScheduleInput(w, r)
+	if !ok {
+		return
+	}
+	cron := existing.Cron
+	if in.Cron != nil {
+		if err := store.ValidateCronExpr(*in.Cron); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		cron = *in.Cron
+	}
+	runNext := existing.RunOnNextStart
+	if in.RunOnNextStart != nil {
+		runNext = *in.RunOnNextStart
+	}
+	enabled := existing.Enabled
+	if in.Enabled != nil {
+		enabled = *in.Enabled
+	}
+	if err := s.store.UpdateSchedule(r.Context(), id, cron, runNext, enabled); err != nil {
+		scheduleStoreError(w, err)
+		return
+	}
+	updated, err := s.store.GetSchedule(r.Context(), id)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "server: "+err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, toScheduleJSON(updated))
+}
+
+// handleScheduleDelete removes one schedule (DELETE /api/v1/schedules/{id}).
+// 204 with no body on success; an unknown (or non-numeric) id is 404.
+func (s *Server) handleScheduleDelete(w http.ResponseWriter, r *http.Request) {
+	id, ok := schedulePathID(w, r)
+	if !ok {
+		return
+	}
+	if err := s.store.RemoveSchedule(r.Context(), id); err != nil {
+		scheduleStoreError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// schedulePathID parses the {id} path value. A non-numeric segment names no
+// schedule that can exist, so it is the 404 — never a 500.
+func schedulePathID(w http.ResponseWriter, r *http.Request) (int64, bool) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil {
+		writeError(w, http.StatusNotFound, fmt.Sprintf("schedule %q not found", r.PathValue("id")))
+		return 0, false
+	}
+	return id, true
+}
+
+// scheduleStoreError maps one store schedule error to its client-facing
+// status: not-found → 404, duplicate → 409, anything else → 500.
+func scheduleStoreError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, store.ErrScheduleNotFound):
+		writeError(w, http.StatusNotFound, err.Error())
+	case errors.Is(err, store.ErrScheduleDuplicate):
+		writeError(w, http.StatusConflict, err.Error())
+	default:
+		writeError(w, http.StatusInternalServerError, "server: "+err.Error())
+	}
 }
