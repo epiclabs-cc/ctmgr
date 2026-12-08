@@ -3,6 +3,8 @@ package backup
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -423,5 +425,170 @@ func TestPruneRemoteKeepThreshold(t *testing.T) {
 	}
 	if len(f.ran) != 1 || f.ran[0] != cmdLs {
 		t.Errorf("ran %v, want only the ls (at-threshold means no deletions)", f.ran)
+	}
+}
+
+// seedTarballs creates empty regular files named names inside dir (the
+// per-host, per-stack scope pruneLocal works on) and returns their full
+// paths, for existence assertions.
+func seedTarballs(t *testing.T, dir string, names ...string) []string {
+	t.Helper()
+	paths := make([]string, len(names))
+	for i, n := range names {
+		p := filepath.Join(dir, n)
+		if err := os.WriteFile(p, []byte("tarball"), 0o600); err != nil {
+			t.Fatalf("seed %s: %v", p, err)
+		}
+		paths[i] = p
+	}
+	return paths
+}
+
+func TestPruneLocalKeepsNewestDeletesOldest(t *testing.T) {
+	// keep_local=2 over 4 seeded matching names → the oldest two are
+	// removed from disk, the newest two survive. Lexical order is
+	// chronological order (ADR-0004), exactly like the remote prune.
+	dir := t.TempDir()
+	names := []string{
+		"host1_web_20261201-0900.tar.gz",
+		"host1_web_20261202-0900.tar.gz",
+		"host1_web_20261203-0900.tar.gz",
+		"host1_web_20261204-0900.tar.gz",
+	}
+	paths := seedTarballs(t, dir, names...)
+
+	warnings := pruneLocal(dir, "host1", "web", 2)
+	if len(warnings) != 0 {
+		t.Errorf("warnings = %v, want none", warnings)
+	}
+	for _, p := range paths[:2] {
+		if _, err := os.Stat(p); !os.IsNotExist(err) {
+			t.Errorf("%s still exists (stat err %v), want it removed", p, err)
+		}
+	}
+	for _, p := range paths[2:] {
+		if _, err := os.Stat(p); err != nil {
+			t.Errorf("%s should have survived pruning: %v", p, err)
+		}
+	}
+}
+
+func TestPruneLocalTouchesOnlyMatchingNames(t *testing.T) {
+	// Foreign names (other host, other stack, wrong extension, junk) and a
+	// directory named like a tarball are never candidates: below the keep
+	// threshold nothing is removed at all, and a non-regular entry wearing a
+	// matching name is skipped loudly rather than removed — os.Remove would
+	// happily delete an empty directory or a symlink this package did not
+	// create.
+	dir := t.TempDir()
+	foreign := seedTarballs(t, dir,
+		"other-host_web_20261201-0900.tar.gz", // other host
+		"host1_db_20261201-0900.tar.gz",       // other stack
+		"host1_web_20261201-0900.tar.gz2",     // wrong extension
+		"host1_web_20261201-0900.tar.gz.bak",  // trailing junk
+		"junk",                                // not even close
+	)
+	// A directory whose name matches the tarball pattern exactly.
+	tarballDir := filepath.Join(dir, "host1_web_20261201-0900.tar.gz")
+	if err := os.Mkdir(tarballDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	warnings := pruneLocal(dir, "host1", "web", 9)
+	if len(warnings) != 1 || !strings.Contains(warnings[0],
+		"warning: skipping "+tarballDir+": not a regular file; local backups left as-is") {
+		t.Errorf("warnings = %v, want exactly the not-a-regular-file warning", warnings)
+	}
+	for _, p := range foreign {
+		if _, err := os.Stat(p); err != nil {
+			t.Errorf("foreign file %s was removed: %v", p, err)
+		}
+	}
+	if _, err := os.Stat(tarballDir); err != nil {
+		t.Errorf("the tarball-named directory was removed: %v", err)
+	}
+}
+
+func TestPruneLocalOtherStackDirUntouched(t *testing.T) {
+	// pruneLocal operates on ONE stack's directory (the host-major
+	// <dir>/<hostname>/<stack>/ level); a sibling stack's directory next to
+	// it is a different scope and must never be reached.
+	root := t.TempDir()
+	webDir := filepath.Join(root, "host1", "web")
+	dbDir := filepath.Join(root, "host1", "db")
+	for _, d := range []string{webDir, dbDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	webPaths := seedTarballs(t, webDir,
+		"host1_web_20261201-0900.tar.gz",
+		"host1_web_20261202-0900.tar.gz",
+		"host1_web_20261203-0900.tar.gz",
+		"host1_web_20261204-0900.tar.gz",
+	)
+	dbPaths := seedTarballs(t, dbDir,
+		"host1_db_20261201-0900.tar.gz",
+		"host1_db_20261202-0900.tar.gz",
+	)
+
+	if warnings := pruneLocal(webDir, "host1", "web", 2); len(warnings) != 0 {
+		t.Errorf("warnings = %v, want none", warnings)
+	}
+	// web: keep the newest two, as everywhere else.
+	if _, err := os.Stat(webPaths[0]); !os.IsNotExist(err) {
+		t.Errorf("%s still exists, want it removed", webPaths[0])
+	}
+	if _, err := os.Stat(webPaths[1]); !os.IsNotExist(err) {
+		t.Errorf("%s still exists, want it removed", webPaths[1])
+	}
+	for _, p := range webPaths[2:] {
+		if _, err := os.Stat(p); err != nil {
+			t.Errorf("%s should have survived: %v", p, err)
+		}
+	}
+	// db: untouched, byte-for-byte the same directory contents.
+	for _, p := range dbPaths {
+		if _, err := os.Stat(p); err != nil {
+			t.Errorf("sibling stack file %s was touched: %v", p, err)
+		}
+	}
+}
+
+func TestPruneLocalZeroKeepRemovesNothing(t *testing.T) {
+	// keep == 0 means UNLIMITED local retention (the default, opt-in
+	// pruning): never a "delete everything" command. Defense in depth —
+	// tarPullRetain also gates on keepLocal > 0.
+	dir := t.TempDir()
+	paths := seedTarballs(t, dir,
+		"host1_web_20261201-0900.tar.gz",
+		"host1_web_20261202-0900.tar.gz",
+	)
+
+	if warnings := pruneLocal(dir, "host1", "web", 0); len(warnings) != 0 {
+		t.Errorf("warnings = %v, want none", warnings)
+	}
+	for _, p := range paths {
+		if _, err := os.Stat(p); err != nil {
+			t.Errorf("%s was removed under keep_local=0: %v", p, err)
+		}
+	}
+}
+
+func TestPruneLocalListingFailureWarnsOnly(t *testing.T) {
+	// An unreadable scope directory is a warning, never an error: a backup
+	// that already succeeded must not be reported as failed because cleanup
+	// hiccups.
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	// Restore perms so t.TempDir's deferred removal succeeds.
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+
+	warnings := pruneLocal(dir, "host1", "web", 2)
+	if len(warnings) != 1 || !strings.Contains(warnings[0],
+		"warning: could not list "+dir+" for local retention") {
+		t.Errorf("warnings = %v, want the listing-failure warning", warnings)
 	}
 }

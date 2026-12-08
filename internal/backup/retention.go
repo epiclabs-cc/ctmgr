@@ -3,6 +3,8 @@ package backup
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
@@ -79,6 +81,78 @@ func pruneRemote(ctx context.Context, r ssh.Runner, hostname, stack, remoteDir s
 			warnf("could not delete old backup %s: %v", name, err)
 		} else if res.ExitCode != 0 {
 			warnf("could not delete old backup %s (exit %d): %s", name, res.ExitCode, strings.TrimSpace(res.Stderr))
+		}
+	}
+	return warnings
+}
+
+// pruneLocal enforces the LOCAL retention policy (ADR-0004, amended
+// 2026-12-08): it lists dir (one stack's local backup directory — the
+// host-major <localDir>/<hostname>/<stack>/ level), keeps the newest `keep`
+// pulled tarballs that match exactly this hostname/stack pair, and deletes
+// the rest oldest-first with os.Remove. Pure filesystem work on the control
+// host — no SSH — mirroring pruneRemote in every safety property: the same
+// anchored tarballNameRe discipline (only names matching this host+stack's
+// tarball pattern are candidates; lexical order is chronological order), and
+// best-effort semantics (every failure is a warning for the caller's Detail,
+// never an error — a backup that already succeeded must not be reported as
+// failed because cleanup hiccups).
+//
+// keep == 0 never reaches this function (tarPullRetain gates on keepLocal >
+// 0): the default policy is UNLIMITED local retention — the v0.1.x posture —
+// so pruning only ever happens by explicit opt-in.
+//
+// Non-regular entries wearing a tarball name (a directory, a symlink) are
+// skipped loudly, never removed: os.Remove would happily delete an empty
+// directory or a symlink this package did not create, and "it matched the
+// regex" is not consent to remove anything but the regular tarball files the
+// pull wrote.
+func pruneLocal(dir, hostname, stack string, keep int) []string {
+	var warnings []string
+	warnf := func(format string, args ...any) {
+		warnings = append(warnings, fmt.Sprintf("warning: "+format, args...))
+	}
+
+	// Defense in depth: tarPullRetain already gates on keepLocal > 0, but
+	// this function must not rely on its caller — keep <= 0 means unlimited
+	// retention (the default), never "delete everything", so it is a no-op
+	// here too.
+	if keep <= 0 {
+		return warnings
+	}
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		warnf("could not list %s for local retention: %v; local backups left as-is", dir, err)
+		return warnings
+	}
+
+	// Same anchored discipline as the remote prune: a name is a prune
+	// candidate only when the regex accepts it in full. os.ReadDir names
+	// carry no separators by construction, but the anchored regex still
+	// rejects every other foreign shape (other hosts, other stacks, wrong
+	// extensions, path tricks).
+	re := tarballNameRe(hostname, stack)
+	var ours []string
+	for _, e := range entries {
+		if !re.MatchString(e.Name()) {
+			continue
+		}
+		if !e.Type().IsRegular() {
+			warnf("skipping %s: not a regular file; local backups left as-is", filepath.Join(dir, e.Name()))
+			continue
+		}
+		ours = append(ours, e.Name())
+	}
+
+	sort.Strings(ours) // lexical == oldest-first (ADR-0004)
+	excess := len(ours) - keep
+	if excess <= 0 {
+		return warnings
+	}
+	for _, name := range ours[:excess] {
+		if err := os.Remove(filepath.Join(dir, name)); err != nil {
+			warnf("could not delete old local backup %s: %v", name, err)
 		}
 	}
 	return warnings

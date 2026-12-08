@@ -29,6 +29,11 @@ func TestLoadBackupDefaults(t *testing.T) {
 	if cfg.Backup.RemoteDir != DefaultBackupRemoteDir {
 		t.Errorf("RemoteDir = %q, want default %q (raw, ~ NOT expanded)", cfg.Backup.RemoteDir, DefaultBackupRemoteDir)
 	}
+	// keep_local has NO default to apply: 0 IS the default (unlimited local
+	// retention — the v0.1.x posture), so it must decode as 0 untouched.
+	if cfg.Backup.KeepLocal != 0 {
+		t.Errorf("KeepLocal = %d, want the default 0 (unlimited; pruning is opt-in)", cfg.Backup.KeepLocal)
+	}
 	// Dir is a local path: its ~ must have been expanded, so it must not
 	// start with "~" anymore.
 	if strings.HasPrefix(cfg.Backup.Dir, "~") {
@@ -213,6 +218,148 @@ func TestLoadBackupNegativeKeepRemote(t *testing.T) {
 	if !strings.Contains(err.Error(), "keep_remote") {
 		t.Errorf("err = %v, want it to name keep_remote", err)
 	}
+}
+
+func TestLoadBackupKeepLocal(t *testing.T) {
+	// keep_local: 2 opts into local pruning: the top-level value decodes
+	// as-is (no default is ever applied to it — 0 means unlimited).
+	body, _, _ := fixPaths(t, backupHostYAML+"backup:\n  keep_local: 2\n")
+	cfg, err := Load(writeConfig(t, body))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Backup.KeepLocal != 2 {
+		t.Errorf("KeepLocal = %d, want 2", cfg.Backup.KeepLocal)
+	}
+}
+
+func TestLoadBackupNegativeKeepLocal(t *testing.T) {
+	// A negative keep_local is rejected at every YAML path it can appear
+	// under: top level, the legacy flat per-stack form, and the multi-host
+	// nested stacks.<host>.<stack> form.
+	t.Run("top level", func(t *testing.T) {
+		body, _, _ := fixPaths(t, backupHostYAML+"backup:\n  keep_local: -1\n")
+		_, err := Load(writeConfig(t, body))
+		if err == nil {
+			t.Fatal("Load = nil error, want a negative-keep_local error")
+		}
+		if !strings.Contains(err.Error(), "keep_local") || !strings.Contains(err.Error(), "-1") {
+			t.Errorf("err = %v, want it to name keep_local and the value", err)
+		}
+	})
+	t.Run("per-stack flat", func(t *testing.T) {
+		body, _, _ := fixPaths(t, backupHostYAML+"stacks:\n  web:\n    backup:\n      keep_local: -1\n")
+		_, err := Load(writeConfig(t, body))
+		if err == nil {
+			t.Fatal("Load = nil error, want a negative-keep_local error")
+		}
+		if !strings.Contains(err.Error(), "stacks.web.backup.keep_local -1 is negative") {
+			t.Errorf("err = %v, want the flat per-stack keep_local path named", err)
+		}
+	})
+	t.Run("per-stack nested", func(t *testing.T) {
+		// The multi-host nested path (ADR-0012): stacks.<host>.<stack>.backup.
+		body, _, _ := fixPaths(t, `stacks_dir: services
+hosts:
+  ct01:
+    address: ct01.example.com
+    user: ctmgr
+    key: @KEY@
+    known_hosts: @KH@
+backup:
+  timezone: UTC
+stacks:
+  ct01:
+    web:
+      backup:
+        keep_local: -1
+`)
+		_, err := Load(writeConfig(t, body))
+		if err == nil {
+			t.Fatal("Load = nil error, want a negative-keep_local error")
+		}
+		if !strings.Contains(err.Error(), "stacks.ct01.web.backup.keep_local -1 is negative") {
+			t.Errorf("err = %v, want the nested keep_local path named", err)
+		}
+	})
+}
+
+func TestEffectiveBackupForKeepLocalMerge(t *testing.T) {
+	// keep_local merges through EffectiveBackupFor from BOTH stack override
+	// shapes: the flat legacy mirror (reachable as the "default" host on a
+	// loaded legacy config) and the multi-host nested map.
+	t.Run("flat override over loaded defaults", func(t *testing.T) {
+		t.Setenv("HOME", "/home/ctmgrlocal")
+		body, _, _ := fixPaths(t, backupHostYAML+`stacks:
+  web:
+    backup:
+      keep_local: 2
+`)
+		cfg, err := Load(writeConfig(t, body))
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		got := cfg.EffectiveBackupFor("default", "web")
+		if got.KeepLocal != 2 {
+			t.Errorf("EffectiveBackupFor(default, web).KeepLocal = %d, want the flat override 2", got.KeepLocal)
+		}
+		if got.KeepRemote != DefaultBackupKeep {
+			t.Errorf("EffectiveBackupFor(default, web).KeepRemote = %d, want the default %d", got.KeepRemote, DefaultBackupKeep)
+		}
+	})
+	t.Run("nested override", func(t *testing.T) {
+		body, _, _ := fixPaths(t, `stacks_dir: services
+hosts:
+  ct01:
+    address: ct01.example.com
+    user: ctmgr
+    key: @KEY@
+    known_hosts: @KH@
+backup:
+  timezone: UTC
+stacks:
+  ct01:
+    web:
+      backup:
+        keep_local: 3
+`)
+		cfg, err := Load(writeConfig(t, body))
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		got := cfg.EffectiveBackupFor("ct01", "web")
+		if got.KeepLocal != 3 {
+			t.Errorf("EffectiveBackupFor(ct01, web).KeepLocal = %d, want the nested override 3", got.KeepLocal)
+		}
+		if got.KeepRemote != DefaultBackupKeep {
+			t.Errorf("EffectiveBackupFor(ct01, web).KeepRemote = %d, want the default %d", got.KeepRemote, DefaultBackupKeep)
+		}
+	})
+	t.Run("no override inherits the top level", func(t *testing.T) {
+		t.Setenv("HOME", "/home/ctmgrlocal")
+		body, _, _ := fixPaths(t, backupHostYAML+"backup:\n  keep_local: 5\n")
+		cfg, err := Load(writeConfig(t, body))
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		if got := cfg.EffectiveBackupFor("default", "web").KeepLocal; got != 5 {
+			t.Errorf("EffectiveBackupFor(default, web).KeepLocal = %d, want the inherited 5", got)
+		}
+	})
+	t.Run("zero keep_local inherits", func(t *testing.T) {
+		// keep_local: 0 in an override is indistinguishable from unset and
+		// must inherit (documented limitation on BackupConfig): 0 IS the
+		// unlimited default, so no explicit per-stack "keep everything"
+		// override exists. Hand-built through StacksByHost so the merge
+		// actually runs.
+		base := Config{
+			Backup:       BackupConfig{KeepLocal: 4},
+			StacksByHost: map[string]map[string]StackConfig{"default": {"web": {Backup: &BackupConfig{}}}},
+		}
+		if got := base.EffectiveBackupFor("default", "web").KeepLocal; got != 4 {
+			t.Errorf("KeepLocal = %d, want the inherited 4", got)
+		}
+	})
 }
 
 func TestLoadBackupInvalidTimezone(t *testing.T) {

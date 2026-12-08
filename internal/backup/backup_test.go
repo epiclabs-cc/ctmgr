@@ -680,6 +680,12 @@ func TestRunValidationBeforeAnyCommand(t *testing.T) {
 			"keep_remote -1 is negative",
 		},
 		{
+			"negative keep_local",
+			"web",
+			func(c *config.Config) { c.Backup.KeepLocal = -1 },
+			"keep_local -1 is negative",
+		},
+		{
 			"empty stacks_dir",
 			"web",
 			func(c *config.Config) { c.StacksDir = "" },
@@ -784,6 +790,121 @@ func TestRunPruneFailureIsWarningOnly(t *testing.T) {
 		if strings.Contains(c, "rm -f '") {
 			t.Errorf("bare-name rm issued: %q", c)
 		}
+	}
+}
+
+// seedLocalTarballs seeds the LOCAL backup scope (<dir>/<hostname>/<stack>/)
+// with older tarballs, as earlier runs would have left them, and returns
+// their paths for existence assertions.
+func seedLocalTarballs(t *testing.T, cfg config.Config, names ...string) []string {
+	t.Helper()
+	scope := filepath.Join(cfg.Backup.Dir, "host1", "web")
+	if err := os.MkdirAll(scope, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	paths := make([]string, len(names))
+	for i, n := range names {
+		p := filepath.Join(scope, n)
+		if err := os.WriteFile(p, []byte("old tarball"), 0o600); err != nil {
+			t.Fatalf("seed %s: %v", p, err)
+		}
+		paths[i] = p
+	}
+	return paths
+}
+
+func TestRunLocalRetentionPrunesBeforeSummary(t *testing.T) {
+	// keep_local=2 with two older seeds: the pull adds the fresh tarball
+	// (3 of ours), pruning removes the OLDEST seed, and the summary reports
+	// the POST-prune count — "2 tarball(s)", not 3.
+	pinNow(t, fixedAt)
+	cfg := testCfg(t)
+	cfg.Backup.KeepLocal = 2
+	seeds := seedLocalTarballs(t, cfg,
+		"host1_web_20261201-0900.tar.gz",
+		"host1_web_20261202-0900.tar.gz",
+	)
+	gz := gzBytes(t, []byte("z"))
+	f := newFakeRunner().
+		expect(cmdUname, result(0, "host1\n", "")).
+		expect(cmdMkdir, result(0, "", "")).
+		expect(cmdProbe, result(1, "", "")).
+		expect(cmdTar, result(0, "", "")).
+		expectStream(cmdCat, gz).
+		expect(cmdLs, result(0, "", "")) // remote retention: nothing to prune
+
+	res, err := Run(context.Background(), f, cfg, "web")
+	if err != nil {
+		t.Fatalf("Run = error %v, want nil", err)
+	}
+	if res.State != StateOK {
+		t.Errorf("State = %v, want ok", res.State)
+	}
+	if !strings.Contains(res.Detail, "2 tarball(s)") {
+		t.Errorf("Detail = %q, want the post-prune count 2", res.Detail)
+	}
+	// The oldest seed is gone from disk; the newer seed and the fresh pull
+	// survive.
+	if _, statErr := os.Stat(seeds[0]); !os.IsNotExist(statErr) {
+		t.Errorf("oldest seed still exists (stat err %v), want it pruned", statErr)
+	}
+	if _, statErr := os.Stat(seeds[1]); statErr != nil {
+		t.Errorf("newer seed should survive: %v", statErr)
+	}
+	if _, statErr := os.Stat(localTarball(cfg)); statErr != nil {
+		t.Errorf("the fresh pull should survive: %v", statErr)
+	}
+	// Local pruning is pure filesystem work: the command sequence must be
+	// exactly the remote flow — no extra SSH commands for the local prune.
+	wantSeq := []string{cmdUname, cmdMkdir, cmdProbe, cmdTar, cmdCat, cmdLs}
+	if len(f.ran) != len(wantSeq) {
+		t.Fatalf("ran %v, want exactly %v", f.ran, wantSeq)
+	}
+	for i, c := range wantSeq {
+		if f.ran[i] != c {
+			t.Errorf("command %d = %q, want %q", i, f.ran[i], c)
+		}
+	}
+}
+
+func TestRunLocalRetentionZeroKeepsEverything(t *testing.T) {
+	// keep_local=0 (the default) means UNLIMITED local retention: seeds and
+	// the fresh pull all survive, and the summary reports all of them — the
+	// v0.1.x posture, preserved unless pruning is explicitly opted into.
+	pinNow(t, fixedAt)
+	cfg := testCfg(t)
+	cfg.Backup.KeepLocal = 0
+	seeds := seedLocalTarballs(t, cfg,
+		"host1_web_20261201-0900.tar.gz",
+		"host1_web_20261202-0900.tar.gz",
+		"host1_web_20261203-0900.tar.gz",
+	)
+	gz := gzBytes(t, []byte("z"))
+	f := newFakeRunner().
+		expect(cmdUname, result(0, "host1\n", "")).
+		expect(cmdMkdir, result(0, "", "")).
+		expect(cmdProbe, result(1, "", "")).
+		expect(cmdTar, result(0, "", "")).
+		expectStream(cmdCat, gz).
+		expect(cmdLs, result(0, "", ""))
+
+	res, err := Run(context.Background(), f, cfg, "web")
+	if err != nil {
+		t.Fatalf("Run = error %v, want nil", err)
+	}
+	if res.State != StateOK {
+		t.Errorf("State = %v, want ok", res.State)
+	}
+	if !strings.Contains(res.Detail, "4 tarball(s)") {
+		t.Errorf("Detail = %q, want the unpruned count 4", res.Detail)
+	}
+	for _, p := range seeds {
+		if _, statErr := os.Stat(p); statErr != nil {
+			t.Errorf("seed %s was removed under keep_local=0: %v", p, statErr)
+		}
+	}
+	if _, statErr := os.Stat(localTarball(cfg)); statErr != nil {
+		t.Errorf("the fresh pull should survive: %v", statErr)
 	}
 }
 

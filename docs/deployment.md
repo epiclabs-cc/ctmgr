@@ -477,6 +477,7 @@ backup:                           # optional section; values shown are the defau
   remote_dir: ~/backups/ctmgr     # backup dir on the CONTAINER host (~ expanded by the remote shell)
   mode: live                      # "live" or "stop-start"
   keep_remote: 7                  # tarballs kept per stack on the container host
+  keep_local: 0                   # pulled tarballs kept per stack on the CONTROL host; 0 = keep everything
   timezone: local                 # "local", "UTC", or an IANA zone name (e.g. "Europe/Berlin")
 stacks:
   db:                             # a per-stack override; unset fields inherit
@@ -500,6 +501,18 @@ Notes on the two directory knobs:
 
 A `keep_remote: 0` is treated as unset (it inherits the default 7); keeping
 zero remote copies is not expressible in v1.
+
+`keep_local` opts each stack into **local retention** (pruning the pulled
+copies under `<dir>/<hostname>/<stack>/` to the newest N, oldest first).
+Unlike `keep_remote` there is no default to fall back to: `keep_local: 0`
+**is** the default and means **keep everything locally** — the v0.1.x
+posture, so upgrading never starts deleting backups on its own, and an
+explicit `keep_local: 0` (or leaving it unset) is the same unlimited policy.
+A negative value is rejected at load. Prune safety mirrors the remote rule:
+only names matching exactly this host+stack's tarball pattern are candidates
+(other stacks, other hosts, and stray files are never touched), and prune
+failures are warnings on a successful backup, never errors
+([ADR-0004](adr/0004-backup-model.md), amended 2026-12-08).
 
 ### What lands where
 

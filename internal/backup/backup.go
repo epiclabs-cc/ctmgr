@@ -78,6 +78,7 @@ type backupSpec struct {
 	loc       *time.Location
 	tz        string // the RAW configured timezone value; TarballName maps it to the name's TZ token
 	keep      int
+	keepLocal int // 0 = unlimited local retention (the default; no local pruning)
 	mode      string
 }
 
@@ -153,6 +154,11 @@ func prepareBackup(cfg config.Config, stack string) (backupSpec, error) {
 	if b.KeepRemote < 0 {
 		return backupSpec{}, fmt.Errorf("backup %s: keep_remote %d is negative; backups to keep must be 0 or more", stack, b.KeepRemote)
 	}
+	// Defense in depth again: config.ValidateShape rejects a negative
+	// keep_local at load, but this package must not rely on its caller.
+	if b.KeepLocal < 0 {
+		return backupSpec{}, fmt.Errorf("backup %s: keep_local %d is negative; backups to keep must be 0 or more (0 = keep everything locally)", stack, b.KeepLocal)
+	}
 	if cfg.StacksDir == "" {
 		return backupSpec{}, fmt.Errorf("backup %s: stacks_dir is empty; set it in the config (e.g. \"containers\")", stack)
 	}
@@ -165,6 +171,7 @@ func prepareBackup(cfg config.Config, stack string) (backupSpec, error) {
 		loc:       loc,
 		tz:        b.Timezone,
 		keep:      b.KeepRemote,
+		keepLocal: b.KeepLocal,
 		mode:      b.Mode,
 	}, nil
 }
@@ -415,9 +422,10 @@ func remoteFilePath(remoteDir, name string) string {
 // host's hostname, ensure the remote backup dir exists, refuse a same-minute
 // name collision, tar the stack directory remotely, pull the tarball through
 // Stream, verify the full gzip stream (the trailer's CRC/ISIZE included,
-// matching ADR-0010's claim), then enforce remote retention. Errors are
-// loud and carry the stack prefix; retention hiccups are warnings on the
-// outcome, never errors.
+// matching ADR-0010's claim), then enforce retention — remote first
+// (pruneRemote), then the local pulled copies when keep_local opted into
+// pruning (pruneLocal). Errors are loud and carry the stack prefix;
+// retention hiccups are warnings on the outcome, never errors.
 func tarPullRetain(ctx context.Context, r ssh.Runner, spec backupSpec) (tarOutcome, error) {
 	stack := spec.stack
 
@@ -529,9 +537,21 @@ func tarPullRetain(ctx context.Context, r ssh.Runner, spec backupSpec) (tarOutco
 	// Retention on the container host; failures are warnings, not errors.
 	warnings := pruneRemote(ctx, r, hostname, stack, remoteDir, spec.keep)
 
-	// Local summary: ctmgr keeps everything it pulls (ADR-0004), so report
-	// how much is on disk after this run (this host's copy of this stack).
-	n, size, err := localSummary(filepath.Join(spec.localDir, hostname, stack))
+	// Local retention (ADR-0004, amended 2026-12-08): keep_local > 0 prunes
+	// the pulled copies under the host-major local tree the same way the
+	// container host's copies are pruned — pure filesystem work, no SSH.
+	// keep_local 0 (the default) means UNLIMITED: no local pruning at all,
+	// the v0.1.x posture, so pruning only ever happens by explicit opt-in.
+	// Failures are warnings here too. Pruning runs BEFORE the summary
+	// below, so the summary reports the post-prune state.
+	scope := filepath.Join(spec.localDir, hostname, stack)
+	if spec.keepLocal > 0 {
+		warnings = append(warnings, pruneLocal(scope, hostname, stack, spec.keepLocal)...)
+	}
+
+	// Local summary: report how much is on disk after this run (this host's
+	// copy of this stack) — post-prune when keep_local opted into pruning.
+	n, size, err := localSummary(scope)
 	if err != nil {
 		warnings = append(warnings, "warning: could not summarize the local backup directory: "+err.Error())
 	}

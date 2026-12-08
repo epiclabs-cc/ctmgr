@@ -15,6 +15,17 @@ per-host by construction (each container host has its own `remote_dir`).
 Consequence: local files under the legacy `<backup.dir>/<stack>/` layout
 become invisible to `ctmgr list` and must be moved manually:
 `mkdir -p ~/backups/ctmgr/<hostname> && mv ~/backups/ctmgr/<stack> ~/backups/ctmgr/<hostname>/`.
+Amended: 2026-12-08 — local retention arrives in v0.2.0 as
+`backup.keep_local` (per-stack override supported). The default is `0` =
+UNLIMITED local retention, exactly the v0.1.x posture: pruning only ever
+happens by explicit opt-in, so upgrading must never start deleting backups
+on its own. When set, the pulled copies under
+`<backup.dir>/<hostname>/<stack>/` are pruned oldest-first with the same
+anchored `<host>_<stack>_<timestamp>.tar.gz` regex discipline as the remote
+prune — a name that does not match exactly this host+stack pair is never a
+candidate, so foreign files, other stacks, and other hosts are immune; a
+non-regular entry wearing a matching name is skipped loudly, never removed.
+See Retention below.
 
 ## Context
 
@@ -59,7 +70,16 @@ Retention:
   by the suffix characters (the legacy name's `.` sorts before every
   suffix's `_`), not chronology — same-minute duplicates are refused at
   creation, so this only affects mixed histories, never correctness.
-- ctmgr host: keeps everything pulled in v1 — no local auto-delete.
+- ctmgr host: keeps everything pulled by default — `backup.keep_local`
+  defaults to `0` = unlimited, the v0.1.x posture (no local auto-delete);
+  an explicit `keep_local: N` (v0.2.0, per-stack override supported) opts
+  that stack into pruning the pulled copies under
+  `<backup.dir>/<hostname>/<stack>/` to the newest N, oldest-first. The
+  same anchored naming-regex discipline as the container-host prune holds:
+  only names matching exactly this hostname/stack pair are candidates, and
+  a non-regular entry wearing a matching name is skipped with a warning,
+  never removed. Pruning is pure filesystem work on the control host (no
+  SSH), and every prune hiccup is a warning, never a backup failure.
 
 Security:
 
@@ -72,5 +92,7 @@ Security:
   the stop-tar-start mode or external dump tooling, which must be documented.
 - Restart failures after stop-tar-start need careful, loud error handling in
   the implementation and tests.
-- Unlimited local retention keeps v1 simple but pushes disk management onto
-  the admin until a later policy change.
+- Unlimited local retention is the DEFAULT (`keep_local: 0`) and keeps v0.1.x
+  simple; it pushes disk management onto the admin until they opt into
+  `keep_local: N` (v0.2.0, ADR-0004 amended 2026-12-08), which brings the
+  local story in line with the remote one.

@@ -77,6 +77,16 @@ type BackupConfig struct {
 	// KeepRemote is how many backups per stack the container host keeps
 	// (retention; the newest wins). Non-negative.
 	KeepRemote int `yaml:"keep_remote,omitempty"`
+	// KeepLocal is how many PULLED copies per stack the control host keeps
+	// in backup.dir (retention on <dir>/<hostname>/<stack>/; the newest
+	// wins). The default is 0 = UNLIMITED: the v0.1.x posture (everything
+	// pulled is kept, ADR-0004), so turning on local pruning is always an
+	// explicit opt-in — upgrading must never start deleting backups on its
+	// own. Unlike keep_remote there is no default to fall back to: an
+	// explicit keep_local: 0 IS the default (unlimited), and a per-stack
+	// override of 0 inherits the top-level value (unlimited unless that was
+	// set too). Non-negative.
+	KeepLocal int `yaml:"keep_local,omitempty"`
 }
 
 // StackConfig is one stack's per-stack overrides; a nil Backup means "no
@@ -460,6 +470,9 @@ func validateBackupFields(prefix string, b BackupConfig) error {
 	}
 	if b.KeepRemote < 0 {
 		return fmt.Errorf("%s.keep_remote %d is negative; backups to keep must be 0 or more", prefix, b.KeepRemote)
+	}
+	if b.KeepLocal < 0 {
+		return fmt.Errorf("%s.keep_local %d is negative; backups to keep must be 0 or more (0 = keep everything locally)", prefix, b.KeepLocal)
 	}
 	if b.RemoteDir != "" {
 		if err := ValidateRemoteDir(b.RemoteDir); err != nil {
@@ -880,6 +893,9 @@ func mergeBackupOverride(merged *BackupConfig, o BackupConfig) {
 	}
 	if o.KeepRemote != 0 {
 		merged.KeepRemote = o.KeepRemote
+	}
+	if o.KeepLocal != 0 {
+		merged.KeepLocal = o.KeepLocal
 	}
 }
 
