@@ -184,3 +184,68 @@ serve:
 		t.Errorf("Serve.RelWatch = %+v, want the configured URL", cfg.Serve.RelWatch)
 	}
 }
+
+// TestLoadServeAllowedHosts pins the serve.allowed_hosts field (review H1's
+// Host-header allowlist): entries are bare hosts — optionally with a
+// ":port" — charset [A-Za-z0-9._:-]+ only, so a scheme or a path can never
+// sneak in. Valid entries load and are stored on the normalized config.
+func TestLoadServeAllowedHosts(t *testing.T) {
+	path := writeServeConfig(t, `
+serve:
+  allowed_hosts:
+    - dash.example.com
+    - dash.example.com:8443
+    - 10.0.0.5
+    - proxied_host:9443
+`)
+	s, err := LoadServe(path)
+	if err != nil {
+		t.Fatalf("LoadServe: %v", err)
+	}
+	if len(s.AllowedHosts) != 4 {
+		t.Fatalf("AllowedHosts = %v, want the 4 configured entries", s.AllowedHosts)
+	}
+	want := []string{"dash.example.com", "dash.example.com:8443", "10.0.0.5", "proxied_host:9443"}
+	for i, w := range want {
+		if s.AllowedHosts[i] != w {
+			t.Errorf("AllowedHosts[%d] = %q, want %q", i, s.AllowedHosts[i], w)
+		}
+	}
+}
+
+// TestLoadServeAllowedHostsRejected pins the charset rule: an empty entry,
+// a scheme ("https://…"), and a path ("example.com/foo") are all outside
+// [A-Za-z0-9._:-]+ and rejected with a FieldError tagged
+// serve.allowed_hosts — an allowlist entry is a HOST, never a URL.
+func TestLoadServeAllowedHostsRejected(t *testing.T) {
+	for _, entry := range []string{
+		"",                  // empty entry: name a host or remove it
+		"https://x.com",     // scheme
+		"http://x.com:8443", // scheme with a port
+		"example.com/path",  // path
+		"exa mple.com",      // whitespace
+		"user@host",         // @ form
+		"dash example",      // whitespace inside
+	} {
+		path := writeServeConfig(t, "serve:\n  allowed_hosts: [\""+entry+"\"]\n")
+		_, err := LoadServe(path)
+		if err == nil {
+			t.Errorf("LoadServe(allowed_hosts entry %q): want an error, got none", entry)
+			continue
+		}
+		var fe *FieldError
+		if !errors.As(err, &fe) || fe.Field != "serve.allowed_hosts" {
+			t.Errorf("LoadServe(allowed_hosts entry %q): error %v, want a FieldError tagged serve.allowed_hosts", entry, err)
+		}
+	}
+
+	// The empty-entry case is reachable through a standalone entry too, and
+	// ValidateAllowedHost is the single home for the rule: the exported
+	// validator rejects what the loader rejects.
+	if err := ValidateAllowedHost(""); err == nil {
+		t.Error("ValidateAllowedHost(\"\"): want an error, got none")
+	}
+	if err := ValidateAllowedHost("dash.example.com:8443"); err != nil {
+		t.Errorf("ValidateAllowedHost(valid entry): %v", err)
+	}
+}

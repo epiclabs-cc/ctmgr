@@ -30,6 +30,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"path"
 	"strings"
@@ -198,6 +199,18 @@ func (s *Server) Handler() http.Handler {
 			writeError(w, http.StatusNotFound, "not found")
 			return
 		}
+		// Host-header allowlist (review H1, CWE-346/350 — DNS rebinding):
+		// the daemon's no-login-throttling posture rests on the loopback
+		// bind being unreachable from the operator's browser. A rebinding
+		// page re-resolves its own domain onto 127.0.0.1 and same-origins
+		// its way to the API; the Host header is the only thing that still
+		// names the attacker's domain. Fail CLOSED for every surface —
+		// including the public login paths — with 421 before anything else
+		// runs.
+		if !s.allowedHost(r.Host) {
+			writeError(w, http.StatusMisdirectedRequest, "not found")
+			return
+		}
 		p := r.URL.Path
 		if isPublicPath(r.Method, p) {
 			s.mux.ServeHTTP(w, r)
@@ -232,6 +245,66 @@ func isPublicPath(method, path string) bool {
 		return true
 	}
 	return strings.HasPrefix(path, "/static/")
+}
+
+// allowedHostRe-adjacent loopback names: the Host values a direct loopback
+// client can carry (the browser on the same machine, curl from the shell).
+var loopbackHosts = map[string]bool{
+	"127.0.0.1": true,
+	"::1":       true,
+	"localhost": true,
+	"":          true, // HTTP/2 ":authority"-less edge cases: no Host at all
+}
+
+// allowedHost reports whether the request's Host header (host:port or bare
+// host) names a host the daemon answers. The DEFAULT set, before any
+// configuration:
+//
+//   - the loopback names: 127.0.0.1, ::1, localhost, and the empty Host
+//     (some HTTP/2 edge cases carry no :authority);
+//   - the host component of serve.listen, when it is NON-loopback (a
+//     deliberate wider bind — "0.0.0.0:8080" or a LAN IP — accepts clients
+//     addressing the daemon by that address; loopback listen hosts are
+//     already covered by the first rule).
+//
+// Beyond the default set, each serve.allowed_hosts entry matches the
+// request's host component (or the full host:port, when the entry carries a
+// port). This is the reverse-proxy posture (review H1): a proxy that does
+// NOT forward the original Host must have its own host name listed in
+// allowed_hosts, and a proxy that forwards the original Host requires the
+// operator to list the public host name — otherwise every proxied request
+// is answered 421 (fail closed: an allowlist that must be deliberately
+// opened, never silently wide).
+func (s *Server) allowedHost(hostPort string) bool {
+	h, _, err := net.SplitHostPort(hostPort)
+	if err != nil {
+		h = hostPort // a bare host with no port
+	}
+	h = strings.ToLower(h)
+	if loopbackHosts[h] {
+		return true
+	}
+	// The configured listen host (proxy posture): a non-loopback bind is
+	// an explicit exposure decision, so clients addressing the daemon by
+	// that name are expected.
+	if listenHost, _, err := net.SplitHostPort(s.cfg.Serve.Listen); err == nil && listenHost != "" {
+		if strings.ToLower(listenHost) == h {
+			return true
+		}
+	}
+	for _, entry := range s.cfg.Serve.AllowedHosts {
+		// An entry may name a bare host ("dash.example.com") or a
+		// host:port ("dash.example.com:8443"); both match the request's
+		// host component.
+		entryHost, _, entryErr := net.SplitHostPort(entry)
+		if entryErr != nil {
+			entryHost = entry
+		}
+		if strings.EqualFold(entryHost, h) {
+			return true
+		}
+	}
+	return false
 }
 
 // isDashboardSurface reports whether a path belongs to the browser

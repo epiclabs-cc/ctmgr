@@ -101,6 +101,16 @@ func writeFile(path string, data []byte) error {
 func (ts *testServer) do(t *testing.T, method, target string, headers map[string]string, body string) *httptest.ResponseRecorder {
 	t.Helper()
 	r := httptest.NewRequest(method, target, strings.NewReader(body))
+	// The Host-header allowlist (review H1) answers 421 to every Host
+	// outside the default set. httptest.NewRequest defaults a path-only
+	// target's Host to "example.com", which is NOT in that set — so a
+	// path-only target is addressed the way a local client does: the
+	// daemon's loopback listen (config.DefaultServeListen), which the
+	// guard allows. Full-URL targets keep their URL's host: tests that
+	// pin the guard's behaviour set the Host on purpose.
+	if !strings.Contains(target, "://") {
+		r.Host = "127.0.0.1:8080"
+	}
 	for k, v := range headers {
 		r.Header.Set(k, v)
 	}

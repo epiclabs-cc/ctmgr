@@ -73,6 +73,16 @@ type ServeConfig struct {
 	// Listen is the address the daemon binds. Defaults to DefaultServeListen
 	// (loopback — TLS is the reverse proxy's job, ADR-0013).
 	Listen string `yaml:"listen,omitempty"`
+	// AllowedHosts is the optional Host-header allowlist beyond the
+	// defaults (the loopback names and the configured listen host — see
+	// server.allowedHost). Each entry is a host name, optionally with a
+	// ":port" (charset [A-Za-z0-9._:-]+ — no scheme, no path). Empty list =
+	// the default set. When the daemon is deliberately exposed via a
+	// reverse proxy, the proxy must FORWARD the original Host header, or
+	// the operator must add the proxied host name here — otherwise every
+	// request whose Host does not match is answered 421 (the DNS-rebinding
+	// guard, review H1).
+	AllowedHosts []string `yaml:"allowed_hosts,omitempty"`
 	// RelWatch is the optional RelWatch read-integration (ADR-0013); nil
 	// means "no RelWatch integration".
 	RelWatch *RelWatchConfig `yaml:"relwatch,omitempty"`
@@ -99,20 +109,46 @@ func (c *Config) normalizeServe() error {
 }
 
 // validateServeFields checks the serve section's format rules: the listen
-// form ("host:port", port 1–65535, non-empty host) and the RelWatch URL
-// (an http(s) URL with a host, when non-empty). Empty DB/Listen are valid
-// here because the defaults are applied at normalize time — same rule as
-// the backup fields (unset fields are defaulted, not validated).
+// form ("host:port", port 1–65535, non-empty host), the allowed_hosts
+// entries (review H1's Host-header allowlist), and the RelWatch URL (an
+// http(s) URL with a host, when non-empty). Empty DB/Listen are valid here
+// because the defaults are applied at normalize time — same rule as the
+// backup fields (unset fields are defaulted, not validated).
 func validateServeFields(s ServeConfig) error {
 	if s.Listen != "" {
 		if err := ValidateListen(s.Listen); err != nil {
 			return &FieldError{Field: "serve.listen", Err: fmt.Errorf("serve.listen: %w", err)}
 		}
 	}
+	for _, h := range s.AllowedHosts {
+		if err := ValidateAllowedHost(h); err != nil {
+			return &FieldError{Field: "serve.allowed_hosts", Err: fmt.Errorf("serve.allowed_hosts: %w", err)}
+		}
+	}
 	if s.RelWatch != nil && s.RelWatch.URL != "" {
 		if err := validateRelWatchURL(s.RelWatch.URL); err != nil {
 			return &FieldError{Field: "serve.relwatch.url", Err: fmt.Errorf("serve.relwatch.url: %w", err)}
 		}
+	}
+	return nil
+}
+
+// allowedHostRe is the charset an allowed_hosts entry may use: host names
+// (letters, digits, dot, underscore, dash) plus an optional ":port". A
+// scheme ("http://…") and a path ("example.com/foo") are therefore both
+// outside the charset — an allowlist entry is a HOST, never a URL.
+var allowedHostRe = regexp.MustCompile(`^[A-Za-z0-9._:-]+$`)
+
+// ValidateAllowedHost checks one serve.allowed_hosts entry: non-empty, host
+// charset only ([A-Za-z0-9._:-]+ — which already excludes the "/" of a
+// scheme or path). Exported so the load error is actionable at the single
+// home for the rule.
+func ValidateAllowedHost(entry string) error {
+	if entry == "" {
+		return errors.New("an allowed_hosts entry is empty; name a host, e.g. \"dash.example.com\" (or remove the entry — an empty list keeps the loopback default)")
+	}
+	if !allowedHostRe.MatchString(entry) {
+		return fmt.Errorf("allowed_hosts entry %q is not a bare host name; entries may contain only letters, digits, dot, underscore, dash, and an optional \":port\" — no scheme (\"https://\") and no path (\"/\")", entry)
 	}
 	return nil
 }
