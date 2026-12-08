@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"fmt"
+	"runtime/debug"
 	"sync"
 	"time"
 
@@ -143,14 +144,35 @@ func (s *Scheduler) tick(ctx context.Context, startup bool) {
 			continue // disabled schedules never fire
 		}
 		if startup && sc.RunOnNextStart {
-			s.fire(ctx, sc, now)
+			s.safeFire(ctx, sc, now)
 			s.clearRunOnNextStart(ctx, sc)
 			continue
 		}
 		if s.due(sc, now) {
-			s.fire(ctx, sc, now)
+			s.safeFire(ctx, sc, now)
 		}
 	}
+}
+
+// safeFire is the panic boundary around one fire (review M1): a backup
+// panicking — a seam bug, a library defect reaching through runStack —
+// must not kill the daemon's tick loop, whose death silently disables
+// every schedule with no error surface beyond the process log. The panic
+// is logged loudly (with the stack) and the loop moves on. Recovering here
+// — around fire, not inside it — also means fire's defer (the single-flight
+// unlock) has already run, so the guard is free for the next fire.
+//
+// A panicked fire does NOT stamp the durable last_run: the stamp happens at
+// the END of the run path (runScheduledBackup's tail), which a panic
+// unwinds past — so the schedule refires on its next due evaluation instead
+// of skipping a period.
+func (s *Scheduler) safeFire(ctx context.Context, sc store.Schedule, firedAt time.Time) {
+	defer func() {
+		if r := recover(); r != nil {
+			s.logf("scheduler: schedule %d (host %s) PANICKED during its fire: %v\n%s", sc.ID, sc.Host, r, debug.Stack())
+		}
+	}()
+	s.fire(ctx, sc, firedAt)
 }
 
 // due reports whether sc's cron expression has a slot at or before now when

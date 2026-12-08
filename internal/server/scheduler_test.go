@@ -237,6 +237,72 @@ func TestSchedulerTickFiresDueAndStampsLastRun(t *testing.T) {
 	}
 }
 
+// TestSchedulerPanicRecovers pins the panic boundary (review M1): a backup
+// that panics is logged loudly, does NOT stamp last_run (the stamp sits at
+// the end of the run path, which the panic unwinds past), leaves the
+// single-flight guard free, and the tick loop survives — the next due
+// evaluation fires normally.
+func TestSchedulerPanicRecovers(t *testing.T) {
+	h := newSchedulerHarness(t, testConfig(t))
+	sc := h.mustSchedule(t, "default", ptr("web"), "*/5 * * * *", false)
+	h.clk.Add(5*time.Minute + 30*time.Second)
+	ctx := context.Background()
+
+	var logged strings.Builder
+	h.s.logf = func(format string, args ...any) { fmt.Fprintf(&logged, format, args...) }
+	h.s.runStack = func(context.Context, ssh.Runner, config.Config, string) (backup.Result, error) {
+		panic("boom")
+	}
+
+	// The panicking fire: tick returns normally (the loop survives), the
+	// panic is logged with its cause and stack.
+	h.s.tick(ctx, false)
+	log := logged.String()
+	if !strings.Contains(log, "PANICKED") || !strings.Contains(log, "boom") {
+		t.Errorf("log after the panicking fire = %q, want a loud PANICKED line carrying the cause", log)
+	}
+	if !strings.Contains(log, "goroutine") {
+		t.Errorf("log after the panicking fire = %q, want the panic's stack trace", log)
+	}
+
+	// No history row for the run that panicked, and NO last_run stamp: the
+	// schedule must refire on its next due evaluation, not skip a period.
+	runs, err := h.st.ListBackupRuns(ctx)
+	if err != nil || len(runs) != 0 {
+		t.Errorf("ListBackupRuns = %v (%d rows), want 0 (a panicked fire records nothing)", err, len(runs))
+	}
+	got, err := h.st.GetSchedule(ctx, sc.ID)
+	if err != nil {
+		t.Fatalf("GetSchedule: %v", err)
+	}
+	if !got.LastRunAt.IsZero() {
+		t.Errorf("LastRunAt after the panicking fire = %v, want zero (never stamped)", got.LastRunAt)
+	}
+
+	// The single-flight guard is free: the recovery sat AROUND fire, whose
+	// defer already unlocked it.
+	if !h.s.flight.TryLock() {
+		t.Fatal("flight.TryLock after the panicking fire = false; the guard was left held")
+	}
+	h.s.flight.Unlock()
+
+	// The loop survives: the real runStack seam restored, the next due
+	// evaluation fires normally and stamps last_run.
+	h.s.runStack = h.stack.run
+	h.clk.Add(5 * time.Minute)
+	h.s.tick(ctx, false)
+	if gotCalls := len(h.stack.calls); gotCalls != 1 || h.stack.calls[0] != "web" {
+		t.Fatalf("runStack calls after recovery = %v, want exactly one for web", h.stack.calls)
+	}
+	got, err = h.st.GetSchedule(ctx, sc.ID)
+	if err != nil {
+		t.Fatalf("GetSchedule(after recovery): %v", err)
+	}
+	if got.LastRunAt.IsZero() {
+		t.Error("LastRunAt not stamped on the post-recovery fire")
+	}
+}
+
 func TestSchedulerStartupFlagFiresThenClears(t *testing.T) {
 	h := newSchedulerHarness(t, testConfig(t))
 	sc := h.mustSchedule(t, "default", ptr("web"), "0 3 * * *", true)
