@@ -6,11 +6,13 @@ import (
 	"io"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 
 	"github.com/epiclabs-cc/ctmgr/internal/config"
 	"github.com/epiclabs-cc/ctmgr/internal/ssh"
+	"github.com/epiclabs-cc/ctmgr/internal/store"
 	"github.com/epiclabs-cc/ctmgr/internal/upgrade"
 )
 
@@ -55,15 +57,17 @@ func runUpgrade(ctx context.Context, flagPath, stack string, tagArgs []string, h
 	if err != nil {
 		return err
 	}
-	cfg, client, err := connectFor(ctx, flagPath, hostName)
+	cfg, histHost, client, err := connectFor(ctx, flagPath, hostName)
 	if err != nil {
 		return err
 	}
 	defer closeQuietly(client)
+	hist := openStoreForHistory(flagPath)
+	defer closeStoreForHistory(hist)
 	if bare != "" {
-		return runUpgradeTargets(ctx, cfg, client, stack, bare, out)
+		return runUpgradeTargets(ctx, cfg, client, histHost, hist, stack, bare, out)
 	}
-	return runUpgradeTargetsVars(ctx, cfg, client, stack, vars, out)
+	return runUpgradeTargetsVars(ctx, cfg, client, histHost, hist, stack, vars, out)
 }
 
 // parseUpgradeTags classifies the upgrade's post-stack arguments into the
@@ -105,7 +109,7 @@ func parseUpgradeTags(args []string) (bare string, vars map[string]string, err e
 // connects, and runs the rollback. Thin by design (ADR-0001), like
 // runUpgrade.
 func runRollback(ctx context.Context, flagPath, stack, hostName string, out io.Writer) error {
-	cfg, client, err := connectFor(ctx, flagPath, hostName)
+	cfg, _, client, err := connectFor(ctx, flagPath, hostName)
 	if err != nil {
 		return err
 	}
@@ -116,25 +120,30 @@ func runRollback(ctx context.Context, flagPath, stack, hostName string, out io.W
 // connectFor is the shared config-load + host-selection + SSH-connect
 // preamble of the single-stack commands (status, backup, upgrade, rollback,
 // host check). It returns the single-host VIEW (ADR-0012 pass 2) the
-// library consumers read.
-func connectFor(ctx context.Context, flagPath, hostName string) (config.Config, *ssh.Client, error) {
+// library consumers read, plus the selection's host NAME for history rows
+// (selectHostName — the view drops the hosts: map the name lives in).
+func connectFor(ctx context.Context, flagPath, hostName string) (config.Config, string, *ssh.Client, error) {
 	path, err := resolveConfigPath(flagPath)
 	if err != nil {
-		return config.Config{}, nil, err
+		return config.Config{}, "", nil, err
 	}
 	cfg, err := config.Load(path)
 	if err != nil {
-		return config.Config{}, nil, fmt.Errorf("load config: %w", err)
+		return config.Config{}, "", nil, fmt.Errorf("load config: %w", err)
 	}
 	view, err := selectHostView(cfg, hostName)
 	if err != nil {
-		return config.Config{}, nil, err
+		return config.Config{}, "", nil, err
+	}
+	name, err := selectHostName(cfg, hostName)
+	if err != nil {
+		return config.Config{}, "", nil, err
 	}
 	client, err := ssh.Connect(ctx, view.Host)
 	if err != nil {
-		return config.Config{}, nil, err
+		return config.Config{}, "", nil, err
 	}
-	return view, client, nil
+	return view, name, client, nil
 }
 
 // closeQuietly closes an SSH connection, reporting a failure as a warning
@@ -148,18 +157,29 @@ func closeQuietly(client *ssh.Client) {
 	}
 }
 
-// runUpgradeTargets upgrades one stack (the bare-tag IMG_TAG compat form)
-// and prints the result. It takes the Runner as a parameter so the cmd layer
-// is testable end-to-end with a fake runner (same seam as runBackupTargets
-// and runStatusTable).
-func runUpgradeTargets(ctx context.Context, cfg config.Config, r ssh.Runner, stack, tag string, out io.Writer) error {
-	return runUpgradeResult(out, upgrade.Upgrade(ctx, r, cfg, stack, tag))
+// runUpgradeTargets upgrades one stack (the bare-tag IMG_TAG compat form),
+// records the actual run into upgrade history (best-effort), and prints the
+// result. It takes the Runner as a parameter so the cmd layer is testable
+// end-to-end with a fake runner (same seam as runBackupTargets and
+// runStatusTable); tests pass a nil store.
+func runUpgradeTargets(ctx context.Context, cfg config.Config, r ssh.Runner, host string, hist *store.Store, stack, tag string, out io.Writer) error {
+	started := time.Now()
+	res := upgrade.Upgrade(ctx, r, cfg, stack, tag)
+	finished := time.Now()
+	// The bare-tag compat form requests exactly one variable: IMG_TAG.
+	recordUpgradeRunHistory(ctx, hist, host, stack, res, map[string]string{"IMG_TAG": tag}, started, finished)
+	return runUpgradeResult(out, res)
 }
 
-// runUpgradeTargetsVars upgrades one stack's VAR=TAG set and prints the
-// result (same seam as runUpgradeTargets).
-func runUpgradeTargetsVars(ctx context.Context, cfg config.Config, r ssh.Runner, stack string, vars map[string]string, out io.Writer) error {
-	return runUpgradeResult(out, upgrade.UpgradeVars(ctx, r, cfg, stack, vars))
+// runUpgradeTargetsVars upgrades one stack's VAR=TAG set, records the actual
+// run into upgrade history (best-effort), and prints the result (same seam
+// as runUpgradeTargets).
+func runUpgradeTargetsVars(ctx context.Context, cfg config.Config, r ssh.Runner, host string, hist *store.Store, stack string, vars map[string]string, out io.Writer) error {
+	started := time.Now()
+	res := upgrade.UpgradeVars(ctx, r, cfg, stack, vars)
+	finished := time.Now()
+	recordUpgradeRunHistory(ctx, hist, host, stack, res, vars, started, finished)
+	return runUpgradeResult(out, res)
 }
 
 // runUpgradeResult prints an upgrade Result and maps a StateError to exit

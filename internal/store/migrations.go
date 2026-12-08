@@ -11,7 +11,7 @@ import (
 // Migrations are applied in order inside transactions and recorded in
 // schema_migrations, so Open is idempotent: an already-migrated database is
 // recognized and left alone.
-const schemaVersion = 1
+const schemaVersion = 2
 
 // migrations[i] upgrades a schema_version == i database to i+1.
 var migrations = []string{
@@ -78,6 +78,13 @@ var migrations = []string{
 		enabled           INTEGER NOT NULL DEFAULT 1
 	);
 	CREATE INDEX idx_schedules_host ON schedules(host);`,
+	// v2 (ADR-0013, pass 4b): the scheduler's durable last-run anchor. The
+	// daemon records when a schedule LAST actually fired, so a daemon that
+	// was down at a cron time catches up (or, for an hourly cron, does not
+	// re-fire on every tick after a failure) based on persisted state, not
+	// on the current process's memory. NULL until the first run; the
+	// scheduler treats NULL as "anchor at daemon start".
+	`ALTER TABLE schedules ADD COLUMN last_run_at TEXT NULL;`,
 }
 
 // migrate creates the schema_migrations bookkeeping table and applies every

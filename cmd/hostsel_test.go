@@ -265,7 +265,7 @@ func TestConnectForFlowsSelectedHost(t *testing.T) {
 	// the fixtures dial distinct localhost ports that refuse instantly.
 	cfgPath := writeHostsConfig(t)
 
-	_, _, err := connectFor(context.Background(), cfgPath, "ct02")
+	_, _, _, err := connectFor(context.Background(), cfgPath, "ct02")
 	if err == nil {
 		t.Fatal("connectFor(ct02) succeeded against 127.0.0.1:2, want a dial error")
 	}
@@ -273,7 +273,7 @@ func TestConnectForFlowsSelectedHost(t *testing.T) {
 		t.Errorf("err = %v, want a dial error naming ct02's address only", err)
 	}
 
-	_, _, err = connectFor(context.Background(), cfgPath, "ct01")
+	_, _, _, err = connectFor(context.Background(), cfgPath, "ct01")
 	if err == nil || !strings.Contains(err.Error(), "127.0.0.1:1") || strings.Contains(err.Error(), "127.0.0.1:2") {
 		t.Errorf("err = %v, want a dial error naming ct01's address only", err)
 	}
@@ -281,7 +281,7 @@ func TestConnectForFlowsSelectedHost(t *testing.T) {
 
 func TestConnectForImplicitSingleHost(t *testing.T) {
 	// One host, no flag: implicit selection flows that host into Connect.
-	_, _, err := connectFor(context.Background(), writeSingleHostConfig(t), "")
+	_, _, _, err := connectFor(context.Background(), writeSingleHostConfig(t), "")
 	if err == nil || !strings.Contains(err.Error(), "127.0.0.1:3") {
 		t.Errorf("err = %v, want a dial error naming the only host's address", err)
 	}
@@ -290,11 +290,11 @@ func TestConnectForImplicitSingleHost(t *testing.T) {
 func TestConnectForLegacyConfigUnchanged(t *testing.T) {
 	// Legacy configs behave exactly as before: no flag, the legacy block's
 	// host is dialed; the explicit "default" spelling agrees.
-	_, _, err := connectFor(context.Background(), writeLegacyConfig(t), "")
+	_, _, _, err := connectFor(context.Background(), writeLegacyConfig(t), "")
 	if err == nil || !strings.Contains(err.Error(), "127.0.0.1:4") {
 		t.Errorf("err = %v, want a dial error naming the legacy host's address", err)
 	}
-	_, _, err = connectFor(context.Background(), writeLegacyConfig(t), "default")
+	_, _, _, err = connectFor(context.Background(), writeLegacyConfig(t), "default")
 	if err == nil || !strings.Contains(err.Error(), "127.0.0.1:4") {
 		t.Errorf("err = %v, want the same legacy host for --host default", err)
 	}

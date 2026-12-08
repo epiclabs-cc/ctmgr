@@ -138,7 +138,7 @@ func rbHappyFake() *upFake {
 func TestRunUpgradeTargetsHappyPath(t *testing.T) {
 	f := upHappyFake()
 	var out strings.Builder
-	err := runUpgradeTargets(context.Background(), fakeCfg(), f, "web", "1.3.0", &out)
+	err := runUpgradeTargets(context.Background(), fakeCfg(), f, "default", nil, "web", "1.3.0", &out)
 
 	if err != nil {
 		t.Fatalf("runUpgradeTargets = %v, want nil", err)
@@ -162,7 +162,7 @@ func TestRunUpgradeTargetsPullFailureExitsOne(t *testing.T) {
 	f := upHappyFake().expect(cmdPull, ssh.Result{ExitCode: 1, Stderr: "manifest for nginx:1.3.0 not found"})
 
 	var out strings.Builder
-	err := runUpgradeTargets(context.Background(), fakeCfg(), f, "web", "1.3.0", &out)
+	err := runUpgradeTargets(context.Background(), fakeCfg(), f, "default", nil, "web", "1.3.0", &out)
 
 	var ee ExitError
 	if !errors.As(err, &ee) || ee.Code != 1 {
@@ -262,7 +262,7 @@ func upVarsHappyFake() *upFake {
 func TestRunUpgradeTargetsVarsHappyPath(t *testing.T) {
 	f := upVarsHappyFake()
 	var out strings.Builder
-	err := runUpgradeTargetsVars(context.Background(), fakeCfg(), f, "web",
+	err := runUpgradeTargetsVars(context.Background(), fakeCfg(), f, "default", nil, "web",
 		map[string]string{"IMG_TAG": "1.3.0", "IMG_TAG_DB": "16.5"}, &out)
 
 	if err != nil {
@@ -292,7 +292,7 @@ func TestRunUpgradeTargetsVarsBadVarExitsOneWithZeroCommands(t *testing.T) {
 	} {
 		f := newUpFake()
 		var out strings.Builder
-		err := runUpgradeTargetsVars(context.Background(), fakeCfg(), f, "web", vars, &out)
+		err := runUpgradeTargetsVars(context.Background(), fakeCfg(), f, "default", nil, "web", vars, &out)
 		var ee ExitError
 		if !errors.As(err, &ee) || ee.Code != 1 {
 			t.Fatalf("vars %v: runUpgradeTargetsVars = %v (%T), want ExitError{1}", vars, err, err)

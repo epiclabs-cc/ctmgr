@@ -42,7 +42,10 @@ type UpgradeRun struct {
 
 // Schedule is one backup schedule row (ADR-0013). Stack is nil for a
 // host-wide schedule (the schema's NULL stack); Cron is the validated cron
-// expression.
+// expression. LastRunAt is the durable anchor the daemon's scheduler
+// evaluates the cron expression against (v2 migration): zero means the
+// schedule has never fired, and the scheduler anchors at daemon start
+// instead.
 type Schedule struct {
 	ID             int64
 	Host           string
@@ -51,6 +54,7 @@ type Schedule struct {
 	RunOnNextStart bool
 	Enabled        bool
 	CreatedAt      time.Time
+	LastRunAt      time.Time // zero = never fired
 }
 
 // ListBackupRuns returns the newest backup_runs rows (newest first, capped
@@ -123,7 +127,7 @@ func (s *Store) ListUpgradeRuns(ctx context.Context) ([]UpgradeRun, error) {
 // reads share the same scanner (scanSchedule in schedules.go).
 func (s *Store) ListSchedules(ctx context.Context) ([]Schedule, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT id, host, stack, cron, run_on_next_start, enabled, created_at
+		`SELECT id, host, stack, cron, run_on_next_start, enabled, created_at, last_run_at
 		 FROM schedules ORDER BY id ASC`)
 	if err != nil {
 		return nil, fmt.Errorf("store: list schedules: %w", err)

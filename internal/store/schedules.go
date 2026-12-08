@@ -145,7 +145,7 @@ func (s *Store) RemoveSchedule(ctx context.Context, id int64) error {
 // ErrScheduleNotFound.
 func (s *Store) GetSchedule(ctx context.Context, id int64) (*Schedule, error) {
 	row := s.db.QueryRowContext(ctx,
-		`SELECT id, host, stack, cron, run_on_next_start, enabled, created_at
+		`SELECT id, host, stack, cron, run_on_next_start, enabled, created_at, last_run_at
 		 FROM schedules WHERE id = ?`, id)
 	return scanSchedule(row)
 }
@@ -160,8 +160,9 @@ func scanSchedule(row interface{ Scan(...any) error }) (*Schedule, error) {
 		runNextEnabled int
 		enabled        int
 		created        string
+		lastRun        sql.NullString
 	)
-	err := row.Scan(&sc.ID, &sc.Host, &stack, &sc.Cron, &runNextEnabled, &enabled, &created)
+	err := row.Scan(&sc.ID, &sc.Host, &stack, &sc.Cron, &runNextEnabled, &enabled, &created, &lastRun)
 	if err != nil {
 		if err == sql.ErrNoRows {
 			return nil, fmt.Errorf("store: %w", ErrScheduleNotFound)
@@ -177,5 +178,29 @@ func scanSchedule(row interface{ Scan(...any) error }) (*Schedule, error) {
 	if sc.CreatedAt, err = time.Parse(time.RFC3339, created); err != nil {
 		return nil, fmt.Errorf("store: scan schedule: bad created_at %q: %w", created, err)
 	}
+	if lastRun.Valid {
+		if sc.LastRunAt, err = time.Parse(time.RFC3339, lastRun.String); err != nil {
+			return nil, fmt.Errorf("store: scan schedule: bad last_run_at %q: %w", lastRun.String, err)
+		}
+	}
 	return &sc, nil
+}
+
+// SetScheduleLastRun stamps a schedule's durable last-run anchor (the v2
+// schema's last_run_at column): the scheduler writes it after every ACTUAL
+// fire — actual runs only, never a skipped firing — so a daemon that was
+// down at a cron time, or a host that stayed unreachable, catches up based
+// on persisted state. when is stored as RFC3339 UTC like every other
+// timestamp. An unknown id is an error wrapping ErrScheduleNotFound.
+func (s *Store) SetScheduleLastRun(ctx context.Context, id int64, when time.Time) error {
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE schedules SET last_run_at = ? WHERE id = ?`,
+		when.UTC().Format(time.RFC3339), id)
+	if err != nil {
+		return fmt.Errorf("store: set schedule %d last run: %w", id, err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return fmt.Errorf("store: set schedule %d last run: %w", id, ErrScheduleNotFound)
+	}
+	return nil
 }

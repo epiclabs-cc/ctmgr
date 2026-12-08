@@ -20,6 +20,11 @@ import (
 // (the config's serve.listen stays the default).
 var serveListen string
 
+// serveSchedulerInterval is the daemon's tick-loop period. A package
+// variable so tests can shrink it (the smoke test stays bounded); production
+// always gets the scheduler's own default.
+var serveSchedulerInterval time.Duration
+
 var serveCmd = &cobra.Command{
 	Use:   "serve",
 	Short: "Run the ctmgr daemon (JSON API under /api/v1; the dashboard arrives in Phase 2 pass 3)",
@@ -96,8 +101,29 @@ func runServe(ctx context.Context, flagPath, listenOverride, version string, out
 		return err
 	}
 
+	// The backup scheduler (ADR-0013 pass 4b): one goroutine, the same
+	// serve context as the HTTP server — SIGINT/SIGTERM stops both. The
+	// done channel is waited on during graceful shutdown so an in-flight
+	// scheduled backup (aborted through its context) is finished winding
+	// down before runServe returns and the store closes.
+	sched := server.NewScheduler(s, cfg)
+	if serveSchedulerInterval > 0 {
+		sched.SetInterval(serveSchedulerInterval)
+	}
+	sched.SetLogf(func(format string, args ...any) {
+		_, _ = fmt.Fprintf(out, "ctmgr serve: scheduler: "+format+"\n", args...)
+	})
+	schedDone := make(chan struct{})
+	go func() {
+		defer close(schedDone)
+		sched.Run(ctx)
+	}()
+
 	select {
 	case err := <-serveErr:
+		// A serve-level failure (bind error, listener close) must not leak
+		// the still-ticking scheduler goroutine.
+		<-schedDone
 		if errors.Is(err, http.ErrServerClosed) {
 			return nil
 		}
@@ -112,7 +138,15 @@ func runServe(ctx context.Context, flagPath, listenOverride, version string, out
 		_ = httpSrv.Shutdown(shutdownCtx)
 		// Shutdown waits for the handlers; Serve has returned by now.
 		if err := <-serveErr; !errors.Is(err, http.ErrServerClosed) {
+			<-schedDone
 			return err
+		}
+		// The scheduler shares the serve context, so its Run unwinds too;
+		// in-flight scheduled backups see the canceled context and abort.
+		select {
+		case <-schedDone:
+		case <-time.After(10 * time.Second):
+			// Bounded: never hold the process hostage to a hung fire.
 		}
 		return nil
 	}

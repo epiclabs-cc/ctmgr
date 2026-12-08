@@ -175,7 +175,7 @@ func TestRunBackupTargetsSingleStackHappyPath(t *testing.T) {
 	f := &patternRunner{rules: liveRules(gzPayload(t))}
 
 	var out strings.Builder
-	err := runBackupTargets(context.Background(), cfg, f, "web", false, "", &out)
+	err := runBackupTargets(context.Background(), cfg, f, "default", nil, "web", false, "", &out)
 	if err != nil {
 		t.Fatalf("runBackupTargets = %v, want nil", err)
 	}
@@ -213,7 +213,7 @@ func TestRunBackupTargetsStackDownExitsOne(t *testing.T) {
 	}, liveRules(gz)...)}
 
 	var out strings.Builder
-	err := runBackupTargets(context.Background(), cfg, f, "web", false, "", &out)
+	err := runBackupTargets(context.Background(), cfg, f, "default", nil, "web", false, "", &out)
 
 	var ee ExitError
 	if !errors.As(err, &ee) || ee.Code != 1 {
@@ -251,7 +251,7 @@ func TestRunBackupTargetsAllMixed(t *testing.T) {
 	}, liveRules(gz)...)}
 
 	var out strings.Builder
-	err := runBackupTargets(context.Background(), cfg, f, "", true, "", &out)
+	err := runBackupTargets(context.Background(), cfg, f, "default", nil, "", true, "", &out)
 
 	var ee ExitError
 	if !errors.As(err, &ee) || ee.Code != 1 {
@@ -289,7 +289,7 @@ func TestRunBackupTargetsAllZeroStacks(t *testing.T) {
 	}}
 
 	var out strings.Builder
-	err := runBackupTargets(context.Background(), cfg, f, "", true, "", &out)
+	err := runBackupTargets(context.Background(), cfg, f, "default", nil, "", true, "", &out)
 	if err != nil {
 		t.Fatalf("runBackupTargets = %v, want nil for zero stacks", err)
 	}
@@ -313,7 +313,7 @@ func TestRunBackupTargetsModeOverride(t *testing.T) {
 	f := &patternRunner{rules: liveRules(gzPayload(t))}
 
 	var out strings.Builder
-	err := runBackupTargets(context.Background(), cfg, f, "web", false, config.ModeLive, &out)
+	err := runBackupTargets(context.Background(), cfg, f, "default", nil, "web", false, config.ModeLive, &out)
 	if err != nil {
 		t.Fatalf("runBackupTargets = %v, want nil (the override must reach the library)", err)
 	}

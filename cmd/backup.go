@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"time"
 
 	"github.com/spf13/cobra"
 
@@ -13,6 +14,7 @@ import (
 	"github.com/epiclabs-cc/ctmgr/internal/config"
 	"github.com/epiclabs-cc/ctmgr/internal/core"
 	"github.com/epiclabs-cc/ctmgr/internal/ssh"
+	"github.com/epiclabs-cc/ctmgr/internal/store"
 )
 
 var (
@@ -82,6 +84,15 @@ func runBackup(ctx context.Context, flagPath string, args []string, all bool, mo
 	if err != nil {
 		return err
 	}
+	// History recording (ADR-0013): the rows need the SELECTION's host name
+	// (the view does not carry it) and the history database, both resolved
+	// best-effort — a failed open never changes this run's outcome.
+	histHost, err := selectHostName(cfg, hostName)
+	if err != nil {
+		return err
+	}
+	hist := openStoreForHistory(flagPath)
+	defer closeStoreForHistory(hist)
 
 	client, err := ssh.Connect(ctx, view.Host)
 	if err != nil {
@@ -95,14 +106,16 @@ func runBackup(ctx context.Context, flagPath string, args []string, all bool, mo
 		}
 	}()
 
-	return runBackupTargets(ctx, view, client, stack, useAll, mode, out)
+	return runBackupTargets(ctx, view, client, histHost, hist, stack, useAll, mode, out)
 }
 
-// runBackupTargets backs up the target stack(s) sequentially and prints one
-// line per result plus a summary. It takes the Runner as a parameter so the
-// cmd layer is testable end-to-end with a fake runner (same seam as
-// runStatusTable and runChecks).
-func runBackupTargets(ctx context.Context, cfg config.Config, r ssh.Runner, stack string, useAll bool, mode string, out io.Writer) error {
+// runBackupTargets backs up the target stack(s) sequentially, records each
+// actual run into backup history (best-effort; host + store may be nil-safe
+// no-ops when the history side is unavailable), and prints one line per
+// result plus a summary. It takes the Runner as a parameter so the cmd
+// layer is testable end-to-end with a fake runner (same seam as
+// runStatusTable and runChecks); tests pass a nil store.
+func runBackupTargets(ctx context.Context, cfg config.Config, r ssh.Runner, host string, hist *store.Store, stack string, useAll bool, mode string, out io.Writer) error {
 	// A --mode flag wins over the config — including clearing per-stack
 	// stacks.<name>.backup.mode overrides (config owns the rule).
 	if mode != "" {
@@ -130,7 +143,17 @@ func runBackupTargets(ctx context.Context, cfg config.Config, r ssh.Runner, stac
 
 	ok, failed := 0, 0
 	for _, t := range targets {
+		started := time.Now()
 		res, err := backup.Run(ctx, r, cfg, t)
+		finished := time.Now()
+		// The recorded row carries the run's CAUSE (the scheduler's
+		// recording path does the same fold): a library failure path can
+		// end with Result.StateError and an empty Detail, the Go error
+		// holding what actually went wrong.
+		if err != nil && res.Detail == "" {
+			res.Detail = err.Error()
+		}
+		recordBackupRunHistory(ctx, hist, host, t, res, started, finished)
 		switch {
 		case err == nil && res.State == backup.StateOK:
 			ok++

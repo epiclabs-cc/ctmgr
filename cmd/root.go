@@ -110,3 +110,18 @@ func selectHostView(cfg config.Config, hostName string) (config.Config, error) {
 	}
 	return view, nil
 }
+
+// selectHostName resolves the --host selection's NAME for history rows
+// (ADR-0013): the hosts: map key (or the legacy "default"). The single-host
+// VIEW does not carry it — HostView projects the config down to one host
+// and drops the hosts: map — and selectHostView re-wraps the ambiguity
+// error without keeping the name, so the name needs SelectHost directly.
+// Call it only AFTER selectHostView has succeeded with the same arguments:
+// then SelectHost cannot fail either, and the error branch is defensive.
+func selectHostName(cfg config.Config, hostName string) (string, error) {
+	name, _, _, err := cfg.SelectHost(hostName)
+	if err != nil {
+		return "", fmt.Errorf("resolve host name: %w", err)
+	}
+	return name, nil
+}
