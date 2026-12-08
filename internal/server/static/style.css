@@ -146,6 +146,13 @@ tr.state-stopped td.stack { color: var(--stopped); }
 
 tr.detail-row td { border-bottom: none; }
 
+/* The RelWatch "updates" line (pass 5, ADR-0013): subtle on purpose —
+   informational signal, not an alarm. */
+.detail.relwatch {
+    color: var(--drift);
+    font-size: 0.8rem;
+}
+
 .empty {
     color: var(--muted);
     font-style: italic;

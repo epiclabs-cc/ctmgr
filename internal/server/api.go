@@ -14,7 +14,6 @@ import (
 
 	"github.com/epiclabs-cc/ctmgr/internal/config"
 	"github.com/epiclabs-cc/ctmgr/internal/core"
-	"github.com/epiclabs-cc/ctmgr/internal/ssh"
 	"github.com/epiclabs-cc/ctmgr/internal/store"
 )
 
@@ -96,7 +95,7 @@ func (s *Server) handleHostStacks(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, err.Error())
 		return
 	}
-	run, err := ssh.Connect(r.Context(), hc)
+	run, err := s.dial(r.Context(), hc)
 	if err != nil {
 		writeError(w, http.StatusBadGateway, fmt.Sprintf("cannot reach host %q: %v", name, err))
 		return
@@ -126,7 +125,7 @@ func (s *Server) handleStackStatus(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, err.Error())
 		return
 	}
-	run, err := ssh.Connect(r.Context(), view.Host)
+	run, err := s.dial(r.Context(), view.Host)
 	if err != nil {
 		writeError(w, http.StatusBadGateway, fmt.Sprintf("cannot reach host %q: %v", host, err))
 		return
@@ -151,7 +150,7 @@ func (s *Server) handleStackStatus(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadGateway, fmt.Sprintf("host %q: stack %q: %d statuses returned for one stack", host, stack, len(statuses)))
 		return
 	}
-	writeJSON(w, http.StatusOK, toStackStatusJSON(statuses[0]))
+	writeJSON(w, http.StatusOK, toStackStatusJSON(statuses[0], s.relwatchByStack(r.Context(), statuses)[statuses[0].Stack].JSON))
 }
 
 // serviceImageJSON is one RUNNING-column entry.
@@ -164,24 +163,29 @@ type serviceImageJSON struct {
 // /api/v1/hosts/{host}/stacks/{stack}/status). The projection lives here,
 // not in core: core's types are CLI-facing (State is a Go enum), and the
 // API shape — state as its human string, empty arrays not nulls — is the
-// daemon's contract.
+// daemon's contract. RelWatch (pass 5, ADR-0013) is the per-repo
+// availability map when serve.relwatch is configured AND matched; the key
+// is absent entirely when RelWatch is unconfigured, unreachable, or matched
+// nothing (degrade to absent, never an error).
 type stackStatusJSON struct {
-	Stack         string             `json:"stack"`
-	ComposeFile   string             `json:"compose_file"`
-	State         string             `json:"state"`
-	Configured    bool               `json:"configured"`
-	ConfiguredTag string             `json:"configured_tag"`
-	TrackedVars   []string           `json:"tracked_vars"`
-	VarValues     map[string]string  `json:"var_values"`
-	VarSatisfied  map[string]bool    `json:"var_satisfied"`
-	VarDetails    []string           `json:"var_details"`
-	Note          string             `json:"note"`
-	Running       []serviceImageJSON `json:"running"`
-	Detail        string             `json:"detail"`
+	Stack         string                      `json:"stack"`
+	ComposeFile   string                      `json:"compose_file"`
+	State         string                      `json:"state"`
+	Configured    bool                        `json:"configured"`
+	ConfiguredTag string                      `json:"configured_tag"`
+	TrackedVars   []string                    `json:"tracked_vars"`
+	VarValues     map[string]string           `json:"var_values"`
+	VarSatisfied  map[string]bool             `json:"var_satisfied"`
+	VarDetails    []string                    `json:"var_details"`
+	Note          string                      `json:"note"`
+	Running       []serviceImageJSON          `json:"running"`
+	Detail        string                      `json:"detail"`
+	RelWatch      map[string]relwatchRepoJSON `json:"relwatch,omitempty"`
 }
 
-// toStackStatusJSON converts one core.StackStatus row.
-func toStackStatusJSON(st core.StackStatus) stackStatusJSON {
+// toStackStatusJSON converts one core.StackStatus row; rw is the stack's
+// RelWatch projection (nil = absent).
+func toStackStatusJSON(st core.StackStatus, rw map[string]relwatchRepoJSON) stackStatusJSON {
 	running := make([]serviceImageJSON, 0, len(st.Running))
 	for _, si := range st.Running {
 		running = append(running, serviceImageJSON{Service: si.Service, Image: si.Image})
@@ -199,6 +203,7 @@ func toStackStatusJSON(st core.StackStatus) stackStatusJSON {
 		Note:          st.Note,
 		Running:       running,
 		Detail:        st.Detail,
+		RelWatch:      rw,
 	}
 }
 

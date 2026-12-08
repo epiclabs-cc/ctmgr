@@ -81,6 +81,9 @@ func runServe(ctx context.Context, flagPath, listenOverride, version string, out
 		return err
 	}
 	sv.Version = version
+	sv.SetLogf(func(format string, args ...any) {
+		_, _ = fmt.Fprintf(out, "ctmgr serve: "+format+"\n", args...)
+	})
 
 	ln, err := net.Listen("tcp", listen)
 	if err != nil {

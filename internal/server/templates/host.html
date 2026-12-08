@@ -26,6 +26,14 @@
       </td>
     </tr>
     {{end}}
+    {{if .RelWatch}}
+    <tr class="detail-row">
+      <td></td>
+      <td colspan="3">
+        {{range .RelWatch}}<div class="detail relwatch">↑ {{.}}</div>{{end}}
+      </td>
+    </tr>
+    {{end}}
   {{end}}
   </tbody>
 </table>

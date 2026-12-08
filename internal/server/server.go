@@ -38,6 +38,7 @@ import (
 	htmltemplate "html/template"
 
 	"github.com/epiclabs-cc/ctmgr/internal/config"
+	"github.com/epiclabs-cc/ctmgr/internal/relwatch"
 	"github.com/epiclabs-cc/ctmgr/internal/ssh"
 	"github.com/epiclabs-cc/ctmgr/internal/store"
 )
@@ -69,6 +70,18 @@ type Server struct {
 	// serving.
 	Version string
 
+	// relwatch is the optional RelWatch read-integration client (ADR-0013
+	// pass 5): non-nil only when serve.relwatch.url is configured. Every
+	// status view uses it to answer "is a newer image available?"; any
+	// failure degrades to absent (relwatch.go), never an error response.
+	relwatch *relwatch.Client
+
+	// logf is the daemon log seam: the RelWatch degrade-to-absent reason
+	// lands here (the Scheduler keeps its own; the Server's is wired by
+	// cmd/serve with SetLogf). Default: quiet — tests capture it via
+	// SetLogf when they assert the degrade line.
+	logf func(format string, args ...any)
+
 	// startedAt seeds the status endpoint's uptime.
 	startedAt time.Time
 }
@@ -97,9 +110,29 @@ func New(st *store.Store, cfg config.Config) (*Server, error) {
 		connect:   func(ctx context.Context, hc config.HostConfig) (runnerCloser, error) { return ssh.Connect(ctx, hc) },
 		Version:   "dev",
 		startedAt: time.Now(),
+		logf:      func(string, ...any) {},
+	}
+	// The RelWatch client (ADR-0013 pass 5): built when serve.relwatch.url
+	// is configured. config's validation already enforced the http(s) URL
+	// form, so a failure here is a build-time bug territory refusal — the
+	// daemon never starts with a client it cannot trust.
+	if cfg.Serve.RelWatch != nil && cfg.Serve.RelWatch.URL != "" {
+		rw, err := relwatch.New(cfg.Serve.RelWatch.URL, cfg.Serve.RelWatch.Token)
+		if err != nil {
+			return nil, fmt.Errorf("server: relwatch client: %w", err)
+		}
+		s.relwatch = rw
 	}
 	s.routes()
 	return s, nil
+}
+
+// SetLogf wires the daemon log seam (the RelWatch degradation reason and
+// future pass logs). cmd/serve calls it with the run's output writer.
+func (s *Server) SetLogf(f func(format string, args ...any)) {
+	if f != nil {
+		s.logf = f
+	}
 }
 
 // routes wires the v0.3.0 endpoint set (read-only + auth) plus the

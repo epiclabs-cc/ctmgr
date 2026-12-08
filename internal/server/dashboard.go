@@ -138,6 +138,11 @@ type stackRow struct {
 	State      string // the human state ("OK", "DRIFT", "STOPPED", ...)
 	Class      string // CSS class: ok | drift | stopped | unconfigured | error
 	Details    []string
+	// RelWatch carries the availability "updates" lines (pass 5, ADR-0013)
+	// — "available: 2.1" when a matched repo's latest is newer, empty when
+	// RelWatch is unconfigured, unreachable, or matched nothing (degrade
+	// to absent: never an error panel, never a 500).
+	RelWatch []string
 }
 
 type hostData struct {
@@ -382,15 +387,21 @@ func (s *Server) handleHostPage(w http.ResponseWriter, r *http.Request) {
 		s.render(w, http.StatusOK, "host.html", data)
 		return
 	}
-	data.Statuses = toStackRows(statuses)
+	// RelWatch availability (pass 5, ADR-0013): ONE fetch for the whole
+	// page, degrading to absent on any failure — the page renders the same
+	// either way.
+	rw := s.relwatchByStack(r.Context(), statuses)
+	data.Statuses = toStackRows(statuses, rw)
 	s.render(w, http.StatusOK, "host.html", data)
 }
 
 // toStackRows converts core statuses to the table rows. CONFIGURED and the
 // ↳ details reuse cmd/status.go's cell semantics (that table is the
 // reference; the logic is a dozen lines — duplicated with a pointer, not
-// shared through cmd, which is the thin CLI layer).
-func toStackRows(statuses []core.StackStatus) []stackRow {
+// shared through cmd, which is the thin CLI layer). rw is the per-stack
+// RelWatch projection (nil map = no availability anywhere: unconfigured,
+// unreachable, or matched nothing).
+func toStackRows(statuses []core.StackStatus, rw map[string]relwatchStack) []stackRow {
 	rows := make([]stackRow, 0, len(statuses))
 	for _, st := range statuses {
 		details := make([]string, 0, 2+len(st.VarDetails))
@@ -403,14 +414,18 @@ func toStackRows(statuses []core.StackStatus) []stackRow {
 			details = append(details, strings.Split(st.Note, "\n")...)
 		}
 		details = append(details, st.VarDetails...)
-		rows = append(rows, stackRow{
+		row := stackRow{
 			Stack:      st.Stack,
 			Configured: configuredCell(st),
 			Running:    strings.Join(st.RunningTags(), ","),
 			State:      st.State.String(),
 			Class:      stateClass(st.State),
 			Details:    details,
-		})
+		}
+		if rws, ok := rw[st.Stack]; ok {
+			row.RelWatch = rws.Lines
+		}
+		rows = append(rows, row)
 	}
 	return rows
 }
