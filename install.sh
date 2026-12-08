@@ -360,8 +360,24 @@ EOF
 
 print_bootstrap() {
 	log ""
-	log "install.sh: done. Next steps — bootstrap the operator's ctmgr account:"
+	log "install.sh: done. FIRST next step — bootstrap the operator's ctmgr account:"
 	log "  sudo -u $OPERATOR_USER $BIN_PATH user add $OPERATOR_USER --admin"
+	case "$INIT" in
+		systemd)
+			log "The service is up and holds until that admin exists: the daemon refuses"
+			log "to start with zero users, and systemd keeps retrying (Restart=on-failure,"
+			log "every 3s) — once the user is added, the next retry succeeds on its own."
+			;;
+		openrc)
+			log "The service holds until that admin exists: the daemon refuses to start"
+			log "with zero users (OpenRC does not retry) — afterwards, start it by hand:"
+			log "  rc-service ctmgr start"
+			;;
+		*)
+			log "Then start the daemon by hand as the operator user:"
+			log "  sudo -u $OPERATOR_USER $BIN_PATH serve"
+			;;
+	esac
 	log "Dashboard: http://127.0.0.1:8080 (the default serve.listen — the daemon listens on localhost only; see docs/deployment.md)"
 }
 

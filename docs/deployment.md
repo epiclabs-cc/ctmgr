@@ -2,12 +2,16 @@
 
 A step-by-step guide to getting ctmgr running against one container host.
 
-**Current scope:** ctmgr is pre-alpha (v0.1 is the tagged-release target, see
-[TODO.md](../TODO.md)). Today the CLI ships three operational commands:
-`ctmgr host check`, `ctmgr status`, and `ctmgr backup` (section 8 below).
-Upgrades/rollback (M4) do not exist yet, and there are no tagged releases yet
-(GoReleaser is M5); CI-built binaries exist today — see step 2. Everything
-below is about what works now.
+If you're starting from zero, read
+[gettingstarted.md](gettingstarted.md) first — this guide is the
+reference.
+
+**Current scope:** ctmgr is pre-alpha but covers the full CLI surface —
+`init`, `ssh-keygen`, `host check`, `status`, `backup`, `list backups`,
+`upgrade`, `rollback`, `self-update`, `version` — plus the Phase 2 daemon
+era: `user`, `serve` (API + dashboard), `schedule`, and SQLite-backed
+history ([ADR-0013](adr/0013-phase-2-serve.md), see
+[section 13](#13-the-daemon-serve-schedules-dashboard-and-relwatch)).
 
 ## 1. Prerequisites
 
@@ -30,9 +34,12 @@ On the **control host** (where you run ctmgr):
 
 ctmgr is agentless: **no ctmgr-specific agent is installed on the container
 host** ([ADR-0002](adr/0002-ssh-remote-exec-no-agent.md)). The only things it
-needs there are standard SSH and the docker CLIs. (Authentication in v1 *is*
-SSH key access — there is no application-level auth yet, see
-[ADR-0007](adr/0007-auth-deferral.md).)
+needs there are standard SSH, the docker CLIs, and `tar` (for backups).
+Authentication is layered: SSH key access for the CLI, and — since the
+daemon era — application-level users and sessions for the dashboard/API
+([ADR-0007](adr/0007-auth-deferral.md) deferred it until there was
+something to protect; [ADR-0013](adr/0013-phase-2-serve.md) delivered it,
+see [section 13](#13-the-daemon-serve-schedules-dashboard-and-relwatch)).
 
 ## 2. Get the binary
 
@@ -97,7 +104,12 @@ their `$HOME` is passed to the daemon because the config, SSH key,
 
 **Bootstrap.** After installing, create the operator's dashboard account
 (the daemon listens on `127.0.0.1:8080` by default — the script prints this
-and points at §5/§6 below):
+and points at §5 below and
+[section 13](#13-the-daemon-serve-schedules-dashboard-and-relwatch)):
+the daemon refuses to run until one admin exists, so the service install.sh
+just started exits immediately (under systemd it is retried every few
+seconds; under OpenRC the service simply shows stopped) — run this, then
+start the service again if needed:
 
 ```console
 $ sudo -u <operator> /usr/local/bin/ctmgr user add <operator> --admin
@@ -376,9 +388,10 @@ $ ctmgr host check
 ✓ docker CLI
 ✓ docker compose
 ✓ stacks dir
+✓ tar
 ```
 
-Four probes, in order:
+Five probes, in order:
 
 1. **whoami** — runs `whoami` remotely and compares it to `host.user`. A
    mismatch reports `connected as "X", config expects "Y"`.
@@ -387,19 +400,21 @@ Four probes, in order:
 4. **stacks dir** — checks the configured `stacks_dir` exists remotely. This
    one is a **warning only**: a failure is printed with `✗` but does not
    affect the exit code.
+5. **tar** — `command -v tar` on the remote host; backups need it. Also a
+   **warning only** (`tar not found on the remote host; backups need it`).
 
 Exit codes: `host check` exits **0** when all hard checks pass (a
-stacks-dir finding is a warning), **1** otherwise. Note that host check
-results are advisory — every probe's output and exit code comes from the
-remote host, so the checks cannot be a security boundary (see the
-[README](../README.md) for the full advisory-trust note).
+stacks-dir or tar finding is a warning), **1** otherwise. Note that host
+check results are advisory — every probe's output and exit code comes from
+the remote host, so the checks cannot be a security boundary: the SSH
+channel itself is ([ADR-0002](adr/0002-ssh-remote-exec-no-agent.md)).
 
 Then check your stacks:
 
 ```console
 $ ctmgr status
-STACK     CONFIGURED  RUNNING    STATE
-nginx     1.27.4      1.27.4     OK
+STACK  CONFIGURED  RUNNING  STATE
+nginx  1.27.4      1.27.4   OK
 ```
 
 Each stack row is one of:
@@ -762,6 +777,7 @@ informational, not an error.
 | `<path>: config file is empty; add a host section (see README)` | Empty config file | Add the `host` section |
 | `… invalid config: …` naming a field and line | Typo'd/unknown YAML field (decoding is strict) | Fix or remove the field named at that line |
 | `stacks dir <dir> not found (stack discovery needs it)` (host check, `✗` but exit 0) | Stacks dir absent on the remote host | Create it (relative paths resolve against the remote user's home) |
+| `tar not found on the remote host; backups need it` (host check, `✗` but exit 0) | `tar` missing on the container host | Install `tar` — backups create the remote tarball with it |
 | `ctmgr: stacks dir "…" not found on the remote host — run 'ctmgr host check' to diagnose` (status, exit 1) | Same, seen from `status` | Create the dir; `host check` confirms |
 | `connected as "X", config expects "Y"` | Wrong user in config, or key installed for a different account | Align `host.user` with the key's account |
 | `docker CLI not found on the remote host; install Docker` | Docker not installed / not on PATH for that user | Install Docker on the container host |
@@ -929,7 +945,11 @@ image is published to `ghcr.io/epiclabs-cc/ctmgr` on every version tag
 `ctmgr ssh-keygen`), and CA certificates. There is deliberately **no docker
 CLI in the image** — ctmgr drives the *remote* host's docker over SSH, so
 the container is a CLI runner: it SSHes out to the container host just like
-the standalone binary would (Phase 1 has no daemon).
+the standalone binary would. (The daemon-era mounts below predate `serve`:
+running the daemon from the container also works — it too only SSHes out —
+but `serve` additionally writes the SQLite database under
+`~/.local/share/ctmgr` (see §5, the database), which is not among the
+volumes below; mount a directory for it if you run `serve` this way.)
 
 **Volumes.** The image runs as root with `HOME=/root`, so the state that the
 bare-metal layout keeps under `$HOME` must be mounted:
@@ -1003,3 +1023,146 @@ linux/amd64 and linux/arm64 only.
 
 See [ADR-0011](adr/0011-publishing-and-self-update.md) for the policy
 behind the artifact contract and the atomic-replace design.
+
+## 13. The daemon: serve, schedules, dashboard, and RelWatch
+
+Phase 2 ([ADR-0013](adr/0013-phase-2-serve.md)) turns ctmgr into a
+daemon-era tool: one process serving a JSON API under `/api/v1` and a
+server-rendered HTML dashboard, backed by the SQLite store
+([§5, the database](#the-database)), running scheduled backups, and —
+optionally — consulting RelWatch for update availability. Everything the
+daemon does is a thin handler over the same `internal/` packages the CLI
+uses, so CLI and daemon never disagree.
+
+### Running `serve`
+
+The [install script](#2-get-the-binary) wires the service unit (systemd
+`Type=simple` / OpenRC `command_background`) that runs
+`ctmgr serve` as the operator user. Manually, run it in the foreground:
+
+```console
+$ ctmgr serve
+ctmgr serve: listening on 127.0.0.1:8080 (JSON API under /api/v1; press Ctrl-C to stop)
+```
+
+- **Bootstrap rule:** the daemon refuses to start while the database has
+  zero users — create the first admin first
+  (`sudo -u <operator> ctmgr user add <operator> --admin`, §2/§5 above).
+  This makes an unauthenticated open dashboard a misconfiguration, not a
+  default.
+- **Listening:** `127.0.0.1:8080` by default — loopback, so a bare install
+  exposes nothing. Override in the config (`serve.listen`) or per run
+  (`ctmgr serve --listen "0.0.0.0:8080"`; IPv6 literals need brackets).
+- **TLS is the reverse proxy's job.** ctmgr never speaks TLS: expose the
+  dashboard beyond localhost by putting a TLS-terminating proxy (nginx,
+  Caddy) in front of it. The ADR-0013 rule stands: default to loopback,
+  and only widen the bind (`--listen 0.0.0.0:…`) when a proxy (or an
+  equally trusted network) is in front of it.
+- **Shutdown:** Ctrl-C / SIGTERM stops accepting, lets in-flight requests
+  finish (bounded at 10 s), and winds down an in-flight scheduled backup
+  cleanly.
+
+### The dashboard (read-only)
+
+Point a browser at the listen address and sign in with a dashboard user.
+The pages: **login**, **home** (one card per configured host — address,
+stacks dir, discovered stack count, and whether the host was reachable —
+plus the daemon version and whether RelWatch is configured),
+**host** (the same STACK / CONFIGURED / RUNNING / STATE table as
+`ctmgr status`, drift and STOPPED included, with the `↳` detail lines and
+RelWatch availability beneath each row), **history** (backup and upgrade
+runs, from the same database the CLI records into), and **schedules**
+(the read-only schedule list).
+
+The dashboard is deliberately VISIBILITY-ONLY
+([ADR-0013](adr/0013-phase-2-serve.md)): there are no upgrade or rollback
+buttons and no browser-triggered stack writes. State-changing flows keep
+requiring the CLI — and therefore a shell on the control host. Schedule
+forms follow when the write-dashboard era arrives; today schedules are
+CLI-managed (below).
+
+### Backup schedules
+
+Schedules are rows in the daemon's database, managed from the CLI:
+
+```console
+$ ctmgr schedule set --host default --cron "0 3 * * *"          # host-wide: every stack on the host
+✓ schedule 1 created: host default (host-wide) --cron "0 3 * * *"
+$ ctmgr schedule set --host default --stack db --cron "0 */6 * * *"
+$ ctmgr schedule list
+ID      HOST      STACK        CRON        ENABLED  NEXT RUN (UTC)
+1       default   (host-wide)  0 3 * * *   yes      2026-12-09 03:00
+2       default   db            0 */6 * * *  yes      2026-12-09 06:00
+$ ctmgr schedule remove 2
+✓ schedule 2 removed
+```
+
+- The cron expression is the **standard 5-field syntax** (minute hour
+  day-of-month month day-of-week), validated at creation — an invalid
+  expression is rejected before it is stored.
+- Without `--stack` the schedule covers the host's whole stacks directory
+  (every discovered stack, one at a time). A duplicate (host, stack) pair
+  is rejected — remove the existing schedule first.
+- `--run-on-next-start` opts the schedule into firing **once at the
+  daemon's next start** — the laptop/desktop pattern for hosts that are
+  off at the scheduled time.
+
+The daemon's tick loop evaluates the schedules every 60 s and runs the due
+ones through the same `internal/backup` path the CLI uses, recording every
+run into backup history. Semantics worth knowing:
+
+- **Durable anchor:** each schedule's last-run time is persisted, so a
+  daemon restart neither re-fires a just-run schedule nor loses a firing
+  that came due while the daemon was down (the next cron slot after the
+  restart catches it).
+- **One backup at a time, daemon-wide:** a firing that arrives while
+  another backup runs is skipped and refires on the next tick.
+- **Failures count as runs:** a schedule that fails (SSH down, backup
+  error) is recorded as a failed history row and stamps the last-run
+  anchor, so an hourly schedule does not hammer a dead host every 60 s —
+  it retries at its next cron slot.
+
+### RelWatch availability (optional)
+
+If `serve.relwatch.url` is configured, the host page and the per-stack
+status API gain availability data fed by RelWatch's JSON API — ctmgr
+consumes RelWatch, it never duplicates it:
+
+```yaml
+serve:
+  relwatch:
+    url: https://relwatch.example.com
+    token: <bearer token>        # optional; sent only to RelWatch
+```
+
+- Availability is matched against each stack's **running** image
+  references (already fetched for the status view — no extra SSH round
+  trip), one RelWatch fetch per request, bounded at 3 s.
+- `update_available` (is RelWatch's `latest_tag` semver-newer than the
+  configured tag?) is claimed only for `IMG_TAG` when the configured tag
+  is actually running; other tracked variables and drifted stacks surface
+  the informational `latest_tag` only.
+- **Degrade, never fail:** an unconfigured, unreachable, slow, or
+  unmatched RelWatch renders as "no availability" and logs a daemon-log
+  line — it is never an error and never blocks anything.
+
+### The JSON API
+
+The API shares the dashboard's session token — one token, two transports:
+the `ctmgr_session` cookie (dashboard) and `Authorization: Bearer <token>`
+(API). `POST /api/v1/login` with `{"username": "…", "password": "…"}`
+returns the raw token and expiry:
+
+```json
+{"token": "…", "expires_at": "2026-12-08T22:15:04Z"}
+```
+
+Routes (all under `/api/v1`): `POST /login`, `POST /logout`,
+`GET /status` (version, uptime, host/user counts, RelWatch configured),
+`GET /hosts`, `GET /hosts/{host}/stacks`,
+`GET /hosts/{host}/stacks/{stack}/status`, `GET /history/backups`,
+`GET /history/upgrades`, and schedule CRUD (`GET/POST /schedules`,
+`PATCH/DELETE /schedules/{id}` — the one API write surface, matching the
+CLI's schedule management). Stack reads dial the container host
+server-side, per request, lazily: nothing dials until a route is hit, and
+an unreachable host becomes an actionable JSON error, never a bare 500.

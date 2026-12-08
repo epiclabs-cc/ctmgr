@@ -112,8 +112,9 @@ long-running process.
   checksum-verified; the daemon runs as a dedicated operator user
   (`SUDO_USER` or `--user`). OpenRC's unit uses
   `command_background`/`command_user` (no supervisor built in).
-  `install.sh --uninstall` removes the unit and (explicitly, with
-  confirmation) the data directory.
+  `install.sh --uninstall` removes the unit and the binary (disabling
+  the service first when running as root); the operator's data is left
+  untouched — the operator decides about their home-directory data.
 
 ## Consequences
 

@@ -27,7 +27,7 @@ var serveSchedulerInterval time.Duration
 
 var serveCmd = &cobra.Command{
 	Use:   "serve",
-	Short: "Run the ctmgr daemon (JSON API under /api/v1; the dashboard arrives in Phase 2 pass 3)",
+	Short: "Run the ctmgr daemon — JSON API and the read-only web dashboard",
 	Long: `Run the ctmgr daemon: a JSON API under /api/v1 (login/logout, status,
 hosts, per-host stack discovery and status, history, schedules) with
 session auth (ADR-0013) — one token, presented as the ctmgr_session cookie
