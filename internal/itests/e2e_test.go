@@ -325,6 +325,53 @@ func TestUpgradeRollbackE2E(t *testing.T) {
 	}
 }
 
+// TestStatusStoppedE2E proves the ADR-0003 amendment (2026-12-08) end to
+// end: a deliberately stopped stack is its own state, NOT drift. The web
+// stack is deployed, verified OK, stopped through the exact compose
+// invocation production builds, and `ctmgr status` must then report
+// STOPPED (informational: exit 0) with the last-run image still shown in
+// the RUNNING column — `ps -a` sees exited containers that a running-only
+// ps would hide.
+func TestStatusStoppedE2E(t *testing.T) {
+	fx := suite(t)
+	deployWebStack(t, fx, "1.0")
+
+	// Sanity: the deployed stack reports OK (statusRetry absorbs the
+	// up -d → compose ps race).
+	out, code := fx.statusRetry(t, 5)
+	if code != 0 {
+		t.Fatalf("ctmgr status after deploy exit = %d, want 0\nstdout:\n%s", code, out)
+	}
+	assertRow(t, out, "web", "1.0", "OK")
+
+	// Stop the stack the way a user would: the exact command shape
+	// core.ComposeCommand builds for the stacks ctmgr manages.
+	out2, code := runSSH(t, fx, core.ComposeCommand("containers/web", "compose.yml", "stop"))
+	if code != 0 {
+		t.Fatalf("docker compose stop exit = %d, want 0\n%s", code, out2)
+	}
+
+	// status: STOPPED, never drift, and exit 0 (informational, like drift).
+	out, stderr, code := fx.runBinary(t, "status")
+	if code != 0 {
+		t.Fatalf("ctmgr status after stop exit = %d, want 0 (stopped is informational)\nstdout:\n%s\nstderr:\n%s", code, out, stderr)
+	}
+	assertRow(t, out, "web", "1.0", "STOPPED")
+	if strings.Contains(out, "DRIFT") {
+		t.Errorf("status reported DRIFT for a deliberately stopped stack:\n%s", out)
+	}
+	if !strings.Contains(out, "no running containers (stack stopped)") {
+		t.Errorf("status output lacks the stopped detail:\n%s", out)
+	}
+	// The last-run image (ps -a reports the exited container) stays visible.
+	if !strings.Contains(out, "1.0") {
+		t.Errorf("STOPPED row lost the last-run tag 1.0:\n%s", out)
+	}
+
+	// Leave the stack stopped: every test (re)deploys its own state first,
+	// so no other test depends on what this one leaves behind.
+}
+
 // ---- fixture-facing helpers ----
 
 // fxExec runs a shell script in the fixture host container (hostExec) with a

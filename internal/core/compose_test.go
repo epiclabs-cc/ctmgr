@@ -195,6 +195,145 @@ func TestRunningImagesTransportError(t *testing.T) {
 	}
 }
 
+func psACmd(dir, file string) string {
+	return "cd '" + dir + "' && docker compose -f '" + file + "' ps -a --format json"
+}
+
+func TestProjectImagesArrayShape(t *testing.T) {
+	// ps -a reports stopped containers too; each row carries its State.
+	out := `[{"Service":"web","Name":"proj-web-1","Image":"nginx:1.2.3","State":"running"},{"Service":"db","Name":"proj-db-1","Image":"postgres:16","State":"exited"}]`
+	f := newFakeRunner().expect(psACmd("containers/web", "compose.yml"), result(0, out+"\n", ""))
+
+	cs, err := ProjectImages(context.Background(), f, "containers/web", "compose.yml")
+	if err != nil {
+		t.Fatalf("ProjectImages = %v, want nil", err)
+	}
+	want := []ContainerState{
+		{Service: "web", Image: "nginx:1.2.3", State: "running"},
+		{Service: "db", Image: "postgres:16", State: "exited"},
+	}
+	if len(cs) != 2 || cs[0] != want[0] || cs[1] != want[1] {
+		t.Errorf("cs = %+v, want %+v", cs, want)
+	}
+}
+
+func TestProjectImagesNDJSONShape(t *testing.T) {
+	// Older compose v2 releases print one JSON object per line — the -a
+	// probe must accept that shape too.
+	out := "{\"Service\":\"web\",\"Image\":\"nginx:1.2.3\",\"State\":\"running\"}\n{\"Service\":\"db\",\"Image\":\"postgres:16\",\"State\":\"exited\"}\n"
+	f := newFakeRunner().expect(psACmd("containers/web", "compose.yml"), result(0, out, ""))
+
+	cs, err := ProjectImages(context.Background(), f, "containers/web", "compose.yml")
+	if err != nil {
+		t.Fatalf("ProjectImages = %v, want nil", err)
+	}
+	if len(cs) != 2 || cs[0].Service != "web" || cs[0].State != "running" || cs[1].State != "exited" {
+		t.Errorf("cs = %+v, want the two NDJSON objects with States", cs)
+	}
+}
+
+func TestProjectImagesMissingStateField(t *testing.T) {
+	// An object without State reports State "" (unknown); the drift
+	// computation treats unknown as NOT running.
+	f := newFakeRunner().expect(psACmd("containers/web", "compose.yml"),
+		result(0, `[{"Service":"web","Name":"proj-web-1","Image":"nginx:1.2.3"}]`, ""))
+
+	cs, err := ProjectImages(context.Background(), f, "containers/web", "compose.yml")
+	if err != nil {
+		t.Fatalf("ProjectImages = %v, want nil", err)
+	}
+	if len(cs) != 1 || cs[0] != (ContainerState{Service: "web", Image: "nginx:1.2.3", State: ""}) {
+		t.Errorf("cs = %+v, want [{web nginx:1.2.3 }]", cs)
+	}
+}
+
+func TestProjectImagesServiceFallbackFromName(t *testing.T) {
+	// The Service fallback from Name works for ps -a rows too.
+	out := `{"Name":"proj-web-1","Image":"nginx:1","State":"exited"}`
+	f := newFakeRunner().expect(psACmd("containers/web", "compose.yml"), result(0, out, ""))
+
+	cs, err := ProjectImages(context.Background(), f, "containers/web", "compose.yml")
+	if err != nil {
+		t.Fatalf("ProjectImages = %v, want nil", err)
+	}
+	if len(cs) != 1 || cs[0].Service != "proj-web" {
+		t.Errorf("cs = %+v, want Service proj-web derived from Name", cs)
+	}
+}
+
+func TestProjectImagesEmptyOutput(t *testing.T) {
+	for name, out := range map[string]string{"nothing": "", "empty array": "[]", "whitespace": "  \n"} {
+		t.Run(name, func(t *testing.T) {
+			f := newFakeRunner().expect(psACmd("containers/web", "compose.yml"), result(0, out, ""))
+			cs, err := ProjectImages(context.Background(), f, "containers/web", "compose.yml")
+			if err != nil {
+				t.Fatalf("ProjectImages = %v, want nil (no containers is valid)", err)
+			}
+			if len(cs) != 0 {
+				t.Errorf("cs = %+v, want empty (no containers)", cs)
+			}
+		})
+	}
+}
+
+func TestProjectImagesExactCommand(t *testing.T) {
+	// The -a probe's command string is part of the contract: cd into the
+	// stack dir, then `docker compose -f <file> ps -a --format json`.
+	f := newFakeRunner().expect(psACmd("containers/web", "compose.yml"), result(0, "[]", ""))
+	if _, err := ProjectImages(context.Background(), f, "containers/web", "compose.yml"); err != nil {
+		t.Fatalf("ProjectImages = %v, want nil", err)
+	}
+	want := "cd 'containers/web' && docker compose -f 'compose.yml' ps -a --format json"
+	if len(f.ran) != 1 || f.ran[0] != want {
+		t.Errorf("ran = %q, want exactly [%q]", f.ran, want)
+	}
+}
+
+func TestProjectImagesMalformedJSON(t *testing.T) {
+	// Malformed output must error with a snippet — never a partial list.
+	f := newFakeRunner().expect(psACmd("containers/web", "compose.yml"),
+		result(0, "{\"Service\":\"web\",\"Im", ""))
+
+	_, err := ProjectImages(context.Background(), f, "containers/web", "compose.yml")
+	if err == nil {
+		t.Fatal("ProjectImages = nil error, want malformed-JSON error")
+	}
+	if !strings.Contains(err.Error(), "malformed JSON") || !strings.Contains(err.Error(), `\"Im`) {
+		t.Errorf("err = %v, want the offending line snippet", err)
+	}
+}
+
+func TestProjectImagesComposeFailure(t *testing.T) {
+	// A broken compose file or missing plugin surfaces with the remote's
+	// own stderr and the exit code.
+	f := newFakeRunner().expect(psACmd("containers/web", "compose.yml"),
+		result(3, "", "no configuration file provided: not found"))
+
+	_, err := ProjectImages(context.Background(), f, "containers/web", "compose.yml")
+	if err == nil || !strings.Contains(err.Error(), "not found") || !strings.Contains(err.Error(), "exit code 3") {
+		t.Errorf("err = %v, want the compose failure with stderr", err)
+	}
+}
+
+func TestProjectImagesTruncated(t *testing.T) {
+	f := newFakeRunner().expect(psACmd("containers/web", "compose.yml"),
+		ssh.Result{ExitCode: 0, Stdout: `[{"Service":"web"`, Truncated: true})
+
+	_, err := ProjectImages(context.Background(), f, "containers/web", "compose.yml")
+	if err == nil || !strings.Contains(err.Error(), "truncated") {
+		t.Errorf("err = %v, want a truncation error", err)
+	}
+}
+
+func TestProjectImagesTransportError(t *testing.T) {
+	f := newFakeRunner().expectErr(psACmd("containers/web", "compose.yml"), errors.New("connection reset"))
+
+	_, err := ProjectImages(context.Background(), f, "containers/web", "compose.yml")
+	if err == nil || !strings.Contains(err.Error(), "connection reset") {
+		t.Errorf("err = %v, want the transport error", err)
+	}
+}
+
 func TestImageRepoTagUnit(t *testing.T) {
 	tests := []struct {
 		image, repo, tag string

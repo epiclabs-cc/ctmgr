@@ -18,10 +18,10 @@ import (
 // in order so callers can assert the full sequence.
 //
 // Some commands legitimately run twice per upgrade with different outcomes
-// (docker compose config --images before/after the rewrite; docker compose
-// ps for the drift advisory and the final verification). expectOnce queues
-// a one-shot result consumed by the FIRST matching call; later calls fall
-// through to the static results.
+// (docker compose config --images before/after the rewrite); the drift
+// advisory's status probe (ps -a) and the final verification (ps) are
+// separate commands. expectOnce queues a one-shot result consumed by the
+// FIRST matching call; later calls fall through to the static results.
 type fakeRunner struct {
 	results map[string]ssh.Result
 	once    map[string][]ssh.Result
@@ -87,7 +87,8 @@ func testCfg() config.Config {
 	}
 }
 
-// psJSON builds a compose ps --format json array response.
+// psJSON builds a compose ps --format json array response (both the status
+// probe and the verification return this shape).
 func psJSON(images ...string) string {
 	var b strings.Builder
 	b.WriteString("[")
@@ -96,6 +97,22 @@ func psJSON(images ...string) string {
 			b.WriteString(",")
 		}
 		b.WriteString(`{"Service":"s` + itoa(i) + `","Name":"web-s` + itoa(i) + `-1","Image":"` + img + `"}`)
+	}
+	return b.String() + "]"
+}
+
+// psJSONRunning is psJSON with compose's "State":"running" on every object —
+// the shape the status probe (`ps -a`) reports for a running stack. The
+// State field is what STOPPED vs DRIFT is decided on, so the status-probe
+// fixture must carry it; the running-only verification ps ignores it.
+func psJSONRunning(images ...string) string {
+	var b strings.Builder
+	b.WriteString("[")
+	for i, img := range images {
+		if i > 0 {
+			b.WriteString(",")
+		}
+		b.WriteString(`{"Service":"s` + itoa(i) + `","Name":"web-s` + itoa(i) + `-1","Image":"` + img + `","State":"running"}`)
 	}
 	return b.String() + "]"
 }
@@ -124,22 +141,26 @@ const (
 	pullCmd    = "cd 'containers/web' && docker compose -f 'compose.yml' pull"
 	upCmd      = "cd 'containers/web' && docker compose -f 'compose.yml' up -d"
 	psCmd      = "cd 'containers/web' && docker compose -f 'compose.yml' ps --format json"
+	// The status probe (drift advisory) now lists ALL containers via ps -a
+	// (ADR-0003 amendment): a stopped stack is STOPPED, not drift. The
+	// verification ps stays running-only (a stopped stack must not verify).
+	statusPsCmd = "cd 'containers/web' && docker compose -f 'compose.yml' ps -a --format json"
 )
 
 // happyRunner wires the full successful upgrade of web 1.2.3 → 1.3.0:
 // old running set (nginx:1.2.3 + postgres:16), new running set
 // (nginx:1.3.0 + postgres:16). The drift flag picks whether the FIRST
-// (status-probe) ps shows the old tag (no drift) or a stale one (drift).
+// (status-probe) ps -a shows the old tag (no drift) or a stale one (drift).
 func happyRunner(drift bool) *fakeRunner {
 	oldRunning := []string{"nginx:1.2.3", "postgres:16"}
 	if drift {
 		oldRunning[0] = "nginx:1.0.0"
 	}
-	return happyRunnerWith(result(0, psJSON(oldRunning...), ""), result(0, "nginx:1.2.3\npostgres:16\n", ""))
+	return happyRunnerWith(result(0, psJSONRunning(oldRunning...), ""), result(0, "nginx:1.2.3\npostgres:16\n", ""))
 }
 
 // happyRunnerWith is happyRunner with arbitrary results for the FIRST
-// (status-probe) `compose ps` call and the FIRST (pre-rewrite)
+// (status-probe) `compose ps -a` call and the FIRST (pre-rewrite)
 // `compose config --images` call; later calls use the static canned
 // results (post-rewrite images, verification ps).
 func happyRunnerWith(statusRes, preImagesRes ssh.Result) *fakeRunner {
@@ -147,7 +168,7 @@ func happyRunnerWith(statusRes, preImagesRes ssh.Result) *fakeRunner {
 		expect(probeCmd, result(0, "compose.yml\n", "")).
 		expect(lsCmd, result(0, "web\n", "")).
 		expect(catCmd, result(0, "IMG_TAG=1.2.3\n", "")).
-		expectOnce(psCmd, statusRes).        // status probe
+		expectOnce(statusPsCmd, statusRes).  // status probe (all containers)
 		expectOnce(imagesCmd, preImagesRes). // pre-rewrite set
 		expect(snapCmd, result(0, "", "")).
 		expect(grepCmd, result(0, "", "")).
@@ -165,20 +186,20 @@ func happyRunnerWith(statusRes, preImagesRes ssh.Result) *fakeRunner {
 
 // fullHappyOrder is the exact command sequence of the no-drift happy path.
 var fullHappyOrder = []string{
-	probeCmd,  // core.ComposeFile
-	catCmd,    // core.ReadConfiguredTag
-	lsCmd,     // core.StackStatuses discovery
-	probeCmd,  // discovery compose-file probe
-	catCmd,    // status: read .env
-	psCmd,     // status: running images (drift advisory)
-	imagesCmd, // pre-rewrite expected images
-	snapCmd,   // rollback sidecar snapshot
-	grepCmd,   // IMG_TAG presence check
-	sedCmd,    // IMG_TAG rewrite
-	pullCmd,   // pull-as-verify
-	upCmd,     // deploy
-	imagesCmd, // post-rewrite expected images
-	psCmd,     // verification
+	probeCmd,    // core.ComposeFile
+	catCmd,      // core.ReadConfiguredTag
+	lsCmd,       // core.StackStatuses discovery
+	probeCmd,    // discovery compose-file probe
+	catCmd,      // status: read .env
+	statusPsCmd, // status: all containers (drift advisory)
+	imagesCmd,   // pre-rewrite expected images
+	snapCmd,     // rollback sidecar snapshot
+	grepCmd,     // IMG_TAG presence check
+	sedCmd,      // IMG_TAG rewrite
+	pullCmd,     // pull-as-verify
+	upCmd,       // deploy
+	imagesCmd,   // post-rewrite expected images
+	psCmd,       // verification
 }
 
 func TestUpgradeHappyPath(t *testing.T) {
@@ -580,7 +601,7 @@ func TestUpgradeAppendPath(t *testing.T) {
 		expect(probeCmd, result(0, "compose.yml\n", "")).
 		expect(lsCmd, result(0, "web\n", "")).
 		expect(catCmd, result(0, "IMG_TAG = 1.2.3\n", "")).
-		expectOnce(psCmd, result(0, psJSON("nginx:1.2.3", "postgres:16"), "")).
+		expectOnce(statusPsCmd, result(0, psJSONRunning("nginx:1.2.3", "postgres:16"), "")). // running stack: State must say so
 		expectOnce(imagesCmd, result(0, "nginx:1.2.3\npostgres:16\n", "")).
 		expect(snapCmd, result(0, "", "")).
 		expect(grepCmd, result(1, "", "")). // no ^IMG_TAG= line → append

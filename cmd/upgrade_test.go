@@ -80,18 +80,22 @@ var (
 	cmdCat     = "cat " + ssh.QuotePOSIX(webEnv)
 	cmdLS      = "ls -1 " + ssh.QuotePOSIX("containers")
 	cmdPS      = core.ComposeCommand(webDir, "compose.yml", "ps --format json")
-	cmdImages  = core.ComposeCommand(webDir, "compose.yml", "config --images")
-	cmdSnap    = fmt.Sprintf("(umask 077; cp %s %s) && chmod 600 %s", ssh.QuotePOSIX(webEnv), ssh.QuotePOSIX(webSidecar), ssh.QuotePOSIX(webSidecar))
-	cmdRestore = "cp " + ssh.QuotePOSIX(webSidecar) + " " + ssh.QuotePOSIX(webEnv)
-	cmdRM      = "rm -f " + ssh.QuotePOSIX(webSidecar)
-	cmdGrep    = "grep -qE " + ssh.QuotePOSIX("^[[:space:]]*(export[[:space:]]+)?IMG_TAG[[:space:]]*=") + " " + ssh.QuotePOSIX(webEnv)
-	cmdPull    = core.ComposeCommand(webDir, "compose.yml", "pull")
-	cmdUp      = core.ComposeCommand(webDir, "compose.yml", "up -d")
-	cmdSed130  = "sed -i -E " + ssh.QuotePOSIX("s|^[[:space:]]*(export[[:space:]]+)?IMG_TAG[[:space:]]*=.*|IMG_TAG=1.3.0|") + " " + ssh.QuotePOSIX(webEnv)
-	oldImgs    = "nginx:1.2.3\npostgres:16\n"
-	newImgs    = "nginx:1.3.0\npostgres:16\n"
-	oldRunning = `[{"Service":"web","Name":"web-1","Image":"nginx:1.2.3"},{"Service":"db","Name":"db-1","Image":"postgres:16"}]`
-	newRunning = `[{"Service":"web","Name":"web-1","Image":"nginx:1.3.0"},{"Service":"db","Name":"db-1","Image":"postgres:16"}]`
+	// cmdStatusPS is the drift-advisory status probe (ps -a, ADR-0003
+	// amendment: a stopped stack must be visible as its own state). The
+	// upgrade/rollback verification ps stays running-only (ps).
+	cmdStatusPS = core.ComposeCommand(webDir, "compose.yml", "ps -a --format json")
+	cmdImages   = core.ComposeCommand(webDir, "compose.yml", "config --images")
+	cmdSnap     = fmt.Sprintf("(umask 077; cp %s %s) && chmod 600 %s", ssh.QuotePOSIX(webEnv), ssh.QuotePOSIX(webSidecar), ssh.QuotePOSIX(webSidecar))
+	cmdRestore  = "cp " + ssh.QuotePOSIX(webSidecar) + " " + ssh.QuotePOSIX(webEnv)
+	cmdRM       = "rm -f " + ssh.QuotePOSIX(webSidecar)
+	cmdGrep     = "grep -qE " + ssh.QuotePOSIX("^[[:space:]]*(export[[:space:]]+)?IMG_TAG[[:space:]]*=") + " " + ssh.QuotePOSIX(webEnv)
+	cmdPull     = core.ComposeCommand(webDir, "compose.yml", "pull")
+	cmdUp       = core.ComposeCommand(webDir, "compose.yml", "up -d")
+	cmdSed130   = "sed -i -E " + ssh.QuotePOSIX("s|^[[:space:]]*(export[[:space:]]+)?IMG_TAG[[:space:]]*=.*|IMG_TAG=1.3.0|") + " " + ssh.QuotePOSIX(webEnv)
+	oldImgs     = "nginx:1.2.3\npostgres:16\n"
+	newImgs     = "nginx:1.3.0\npostgres:16\n"
+	oldRunning  = `[{"Service":"web","Name":"web-1","Image":"nginx:1.2.3","State":"running"},{"Service":"db","Name":"db-1","Image":"postgres:16","State":"running"}]`
+	newRunning  = `[{"Service":"web","Name":"web-1","Image":"nginx:1.3.0","State":"running"},{"Service":"db","Name":"db-1","Image":"postgres:16","State":"running"}]`
 )
 
 // upHappyFake wires the full successful upgrade of web 1.2.3 → 1.3.0 (the
@@ -102,8 +106,8 @@ func upHappyFake() *upFake {
 		expect(cmdProbe, ssh.Result{Stdout: "compose.yml\n"}).
 		expect(cmdLS, ssh.Result{Stdout: "web\n"}).
 		expect(cmdCat, ssh.Result{Stdout: "IMG_TAG=1.2.3\n"}).
-		expectOnce(cmdPS, ssh.Result{Stdout: oldRunning}).  // status probe
-		expectOnce(cmdImages, ssh.Result{Stdout: oldImgs}). // pre-rewrite set
+		expectOnce(cmdStatusPS, ssh.Result{Stdout: oldRunning}). // status probe (drift advisory)
+		expectOnce(cmdImages, ssh.Result{Stdout: oldImgs}).      // pre-rewrite set
 		expect(cmdSnap, ssh.Result{}).
 		expect(cmdGrep, ssh.Result{}).
 		expect(cmdSed130, ssh.Result{}).

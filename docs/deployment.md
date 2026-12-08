@@ -275,8 +275,14 @@ Each stack row is one of:
 - **OK** — some running image reference ends in `:<IMG_TAG>`.
 - **DRIFT** — something is running, but no image carries the configured tag.
   This covers both a stale running tag and images running by digest
-  (digest-pinned references never match a plain tag). An empty running set
-  is drift too. Drift is informational: **the command still exits 0**.
+  (digest-pinned references never match a plain tag). Drift is informational:
+  **the command still exits 0**.
+- **STOPPED** — nothing is running: the project's containers are all exited
+  (a deliberate `docker compose stop`, a crash) or it has none at all. A
+  stopped stack is its own state, **never drift**
+  ([ADR-0003](adr/0003-stack-discovery-conventions.md), amended 2026-12-08),
+  and is informational like drift: exit 0. The RUNNING column shows the
+  **last-run image** (`ps -a` sees exited containers too).
 - **UNCONFIGURED** — the stack has no `.env` or no `IMG_TAG`; exit 1.
 - **ERROR** — a probe failed (transport, truncation, malformed output);
   exit 1. One broken stack does not hide the state of the others.
@@ -460,6 +466,10 @@ What the upgrade does, in order:
    configured tag) — or the status probe fails — the upgrade continues but
    notes it: `advisory: stack status is drift (…); continuing`. Drift is
    never a blocker ([ADR-0003](adr/0003-stack-discovery-conventions.md)).
+   The probe lists all of the stack's containers (`docker compose ps -a`,
+   per the ADR-0003 amendment), so a deliberately stopped stack reports
+   STOPPED — its own state, no advisory — and upgrading it simply pulls the
+   new tag and brings the stack up on it.
 2. **Snapshot.** The stack's `.env` is copied, before any edit, to the
    rollback sidecar `<stacks_dir>/<stack>/.ctmgr-rollback.env` (mode
    `0600`, a full copy of the file). A snapshot failure aborts with `.env`

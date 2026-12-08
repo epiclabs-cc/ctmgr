@@ -14,18 +14,25 @@ import (
 )
 
 // The stop-start command contract. Every path derived from config or remote
-// output is QuotePOSIX-quoted; the ps command string is exactly the one
-// core.RunningImages issues (shared verification, shared parsing). The ps
-// command appears twice in a run — once as the drift/status probe (before
-// the stop) and once as the post-restart verification — so the fake answers
-// it from one canned result unless expectOnce varies it.
+// output is QuotePOSIX-quoted; the verification ps command string is exactly
+// the one core.RunningImages issues (shared verification, shared parsing),
+// and the status probe ps command is exactly the one core.StackStatuses
+// issues (ps -a, ADR-0003 amendment). The two ps commands are distinct: the
+// status probe runs before the stop (ps -a: a stopped stack must be visible
+// as its own state), the post-restart verification stays running-only
+// (ps: a stopped stack must not verify). The verification ps appears twice
+// in a run — the status probe once before the stop — so the fake answers
+// each from its own canned result unless expectOnce varies it.
 const (
 	cmdProbeCompose = "if [ -f 'containers/web/compose.yml' ]; then echo compose.yml; elif [ -f 'containers/web/docker-compose.yml' ]; then echo docker-compose.yml; fi"
 	cmdLSStacks     = "ls -1 'containers'"
 	cmdCatEnv       = "cat 'containers/web/.env'"
-	cmdPs           = "cd 'containers/web' && docker compose -f 'compose.yml' ps --format json"
-	cmdStop         = "cd 'containers/web' && docker compose -f 'compose.yml' stop"
-	cmdUp           = "cd 'containers/web' && docker compose -f 'compose.yml' up -d"
+	// cmdStatusPs is the drift/status probe (ps -a, lists ALL containers).
+	cmdStatusPs = "cd 'containers/web' && docker compose -f 'compose.yml' ps -a --format json"
+	// cmdPs is the post-restart verification (running-only).
+	cmdPs   = "cd 'containers/web' && docker compose -f 'compose.yml' ps --format json"
+	cmdStop = "cd 'containers/web' && docker compose -f 'compose.yml' stop"
+	cmdUp   = "cd 'containers/web' && docker compose -f 'compose.yml' up -d"
 )
 
 // stopStartCfg is testCfg with the stop-start mode selected.
@@ -37,28 +44,31 @@ func stopStartCfg(t *testing.T) config.Config {
 }
 
 // psLine is one `docker compose ps --format json` object (NDJSON shape).
+// It carries compose's "State":"running" — the status-probe fixture must
+// have it (unknown State is treated as NOT running); the running-only
+// verification ps ignores the field.
 func psLine(image string) string {
-	return `{"Service":"web","Name":"web-1","Image":"` + image + `"}` + "\n"
+	return `{"Service":"web","Name":"web-1","Image":"` + image + `","State":"running"}` + "\n"
 }
 
 // envIMGTag is .env content with a configured tag.
 const envIMGTag = "IMG_TAG=1.2.3\n"
 
 // stopStartBase wires the pre-stop part of the flow: the compose-file probe,
-// the drift/status probe (ls + re-probe + .env + ps), with the tag matching
-// the running image (status OK, no advisory). Tests append the stop/tar/
-// restart expectations on top.
+// the drift/status probe (ls + re-probe + .env + ps -a), with the tag
+// matching the running image (status OK, no advisory). Tests append the
+// stop/tar/restart expectations on top.
 func stopStartBase(env, psOut string) *fakeRunner {
 	return newFakeRunner().
 		expect(cmdProbeCompose, result(0, "compose.yml\n", "")).
 		expect(cmdLSStacks, result(0, "web\n", "")).
 		expect(cmdProbeCompose, result(0, "compose.yml\n", "")). // re-probed by the status discovery
 		expect(cmdCatEnv, result(0, env, "")).
-		expect(cmdPs, result(0, psOut, ""))
+		expect(cmdStatusPs, result(0, psOut, ""))
 }
 
 // wantStopStartSeq is the full happy-path command sequence: compose-file
-// probe, status probe (ls, re-probe, .env, ps), stop, then the shared
+// probe, status probe (ls, re-probe, .env, ps -a), stop, then the shared
 // tar/pull/retention core, then the restart (up -d, ps).
 func wantStopStartSeq() []string {
 	return []string{
@@ -66,7 +76,7 @@ func wantStopStartSeq() []string {
 		cmdLSStacks,
 		cmdProbeCompose,
 		cmdCatEnv,
-		cmdPs,
+		cmdStatusPs,
 		cmdStop,
 		cmdUname,
 		cmdMkdir,
@@ -93,7 +103,8 @@ func TestRunStopStartHappyPath(t *testing.T) {
 		expect(cmdTar, result(0, "", "")).
 		expectStream(cmdCat, gz).
 		expect(cmdLs, result(0, "", "")).
-		expect(cmdUp, result(0, "", ""))
+		expect(cmdUp, result(0, "", "")).
+		expect(cmdPs, result(0, psOut, "")) // post-restart verification passes
 
 	res, err := Run(context.Background(), f, cfg, "web")
 	if err != nil {
@@ -177,7 +188,7 @@ func TestRunStopStartStopFailureAbortsBeforeTar(t *testing.T) {
 	}
 
 	// The log must end at the stop: no hostname, no mkdir, no tar, no cat.
-	wantSeq := []string{cmdProbeCompose, cmdLSStacks, cmdProbeCompose, cmdCatEnv, cmdPs, cmdStop}
+	wantSeq := []string{cmdProbeCompose, cmdLSStacks, cmdProbeCompose, cmdCatEnv, cmdStatusPs, cmdStop}
 	if len(f.ran) != len(wantSeq) {
 		t.Fatalf("ran %v, want exactly %v", f.ran, wantSeq)
 	}
@@ -302,9 +313,13 @@ func TestRunStopStartUpRetrySucceeds(t *testing.T) {
 	if ups != 2 {
 		t.Errorf("up -d issued %d times, want exactly two (attempt + retry)", ups)
 	}
-	// A failed up skips the ps; the verification ps runs once.
-	if got := countCmd(f.ran, cmdPs); got != 2 { // status probe + one verification
-		t.Errorf("ps issued %d times, want 2 (status probe + one verification)", got)
+	// A failed up skips the ps; the verification ps runs once. The status
+	// probe (ps -a) ran before the stop.
+	if got := countCmd(f.ran, cmdStatusPs); got != 1 {
+		t.Errorf("status ps -a issued %d times, want 1 (status probe)", got)
+	}
+	if got := countCmd(f.ran, cmdPs); got != 1 {
+		t.Errorf("verification ps issued %d times, want 1", got)
 	}
 	// No advisory (status was OK), no stack-down line.
 	if strings.Contains(res.Detail, "advisory") || strings.Contains(res.Detail, "STACK MAY BE DOWN") {
@@ -329,9 +344,9 @@ func TestRunStopStartEmptyPsDrivesRetry(t *testing.T) {
 		expect(cmdTar, result(0, "", "")).
 		expectStream(cmdCat, gz).
 		expect(cmdLs, result(0, "", "")).
-		expectOnce(cmdPs, result(0, psOK, "")). // first ps call = the status probe: running
-		expectOnce(cmdPs, result(0, "", "")).   // second ps call = first verification: nothing running
-		expect(cmdUp, result(0, "", ""))        // both ups succeed; the third ps falls back to the static running answer
+		expectOnce(cmdPs, result(0, "", "")). // first verification: nothing running → drives the retry
+		expect(cmdUp, result(0, "", "")).     // both ups succeed
+		expect(cmdPs, result(0, psOK, ""))    // the second verification falls back to the static running answer
 
 	res, err := Run(context.Background(), f, cfg, "web")
 	if err != nil {
@@ -458,8 +473,11 @@ func TestRunStopStartUpFailsTwiceIsStackDown(t *testing.T) {
 	if got := countCmd(f.ran, cmdUp); got != 2 {
 		t.Errorf("up -d issued %d times, want exactly two", got)
 	}
-	if got := countCmd(f.ran, cmdPs); got != 1 {
-		t.Errorf("ps issued %d times, want only the status probe", got)
+	if got := countCmd(f.ran, cmdStatusPs); got != 1 {
+		t.Errorf("status ps -a issued %d times, want only the status probe", got)
+	}
+	if got := countCmd(f.ran, cmdPs); got != 0 {
+		t.Errorf("verification ps issued %d times, want 0 (a failed up is never verified)", got)
 	}
 	// The safety net must NOT be deleted on this failure.
 	if _, statErr := os.Stat(localTarball(cfg)); statErr != nil {
@@ -482,7 +500,8 @@ func TestRunStopStartDriftAdvisory(t *testing.T) {
 		expect(cmdTar, result(0, "", "")).
 		expectStream(cmdCat, gz).
 		expect(cmdLs, result(0, "", "")).
-		expect(cmdUp, result(0, "", "")) // ps sees the (drifting) container: running
+		expect(cmdUp, result(0, "", "")).     // ps sees the (drifting) container: running
+		expect(cmdPs, result(0, psDrift, "")) // post-restart verification passes
 
 	res, err := Run(context.Background(), f, cfg, "web")
 	if err != nil {
@@ -513,7 +532,8 @@ func TestRunStopStartUnconfiguredAdvisory(t *testing.T) {
 		expect(cmdTar, result(0, "", "")).
 		expectStream(cmdCat, gz).
 		expect(cmdLs, result(0, "", "")).
-		expect(cmdUp, result(0, "", ""))
+		expect(cmdUp, result(0, "", "")).
+		expect(cmdPs, result(0, psOK, "")) // post-restart verification passes
 
 	res, err := Run(context.Background(), f, cfg, "web")
 	if err != nil {
@@ -724,10 +744,13 @@ func TestRunStopStartRestartSurvivesCallerCancel(t *testing.T) {
 	if got := countCmd(f.ran, cmdUp); got != 1 {
 		t.Errorf("up -d issued %d times, want exactly one (on the independent context)", got)
 	}
-	// The verification ps ran (status probe + one verification): the
-	// recovery did not just skip its checks.
-	if got := countCmd(f.ran, cmdPs); got != 2 {
-		t.Errorf("ps issued %d times, want 2 (status probe + restart verification)", got)
+	// The verification ps ran (status probe ps -a + one running-only ps):
+	// the recovery did not just skip its checks.
+	if got := countCmd(f.ran, cmdStatusPs); got != 1 {
+		t.Errorf("status ps -a issued %d times, want 1 (status probe)", got)
+	}
+	if got := countCmd(f.ran, cmdPs); got != 1 {
+		t.Errorf("verification ps issued %d times, want 1 (restart verification)", got)
 	}
 	// The backup succeeded: the safety net is the pulled tarball.
 	if res.LocalPath != localTarball(cfg) {

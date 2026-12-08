@@ -11,7 +11,10 @@ import (
 )
 
 // statusFixture wires a fakeRunner for the status cmd: two stacks (web, api)
-// with canned probes, overridable per command.
+// with canned probes, overridable per command. The ps probe is the status
+// command's contract: `ps -a --format json` (ADR-0003 amendment — a
+// deliberately stopped stack must be visible as its own state), and running
+// fixtures carry compose's "State":"running".
 func statusFixture() *fakeRunner {
 	f := &fakeRunner{results: map[string]ssh.Result{}}
 	f.results["ls -1 'containers'"] = ssh.Result{Stdout: "web\napi\n", ExitCode: 0}
@@ -20,20 +23,25 @@ func statusFixture() *fakeRunner {
 			" ]; then echo compose.yml; elif [ -f "+ssh.QuotePOSIX("containers/"+name+"/docker-compose.yml")+
 			" ]; then echo docker-compose.yml; fi"] = ssh.Result{Stdout: "compose.yml\n", ExitCode: 0}
 		f.results["cat "+ssh.QuotePOSIX("containers/"+name+"/.env")] = ssh.Result{Stdout: "IMG_TAG=1.0\n", ExitCode: 0}
-		f.results["cd "+ssh.QuotePOSIX("containers/"+name)+
-			" && docker compose -f 'compose.yml' ps --format json"] =
-			ssh.Result{Stdout: `[{"Service":"app","Image":"app:1.0"}]`, ExitCode: 0}
+		f.results[psStackKey(name)] =
+			ssh.Result{Stdout: `[{"Service":"app","Image":"app:1.0","State":"running"}]`, ExitCode: 0}
 	}
 	return f
+}
+
+// psStackKey is the exact status-probe command for one stack (the fixture
+// key and the real command must match byte for byte).
+func psStackKey(name string) string {
+	return "cd " + ssh.QuotePOSIX("containers/"+name) +
+		" && docker compose -f 'compose.yml' ps -a --format json"
 }
 
 func TestRunStatusTableHappyPath(t *testing.T) {
 	f := statusFixture()
 	// api runs an older tag → drift, which is informational (exit stays 0).
 	f.results["cat "+ssh.QuotePOSIX("containers/api/.env")] = ssh.Result{Stdout: "IMG_TAG=2.0\n", ExitCode: 0}
-	f.results["cd "+ssh.QuotePOSIX("containers/api")+
-		" && docker compose -f 'compose.yml' ps --format json"] =
-		ssh.Result{Stdout: `[{"Service":"app","Image":"app:1.9"}]`, ExitCode: 0}
+	f.results[psStackKey("api")] =
+		ssh.Result{Stdout: `[{"Service":"app","Image":"app:1.9","State":"running"}]`, ExitCode: 0}
 
 	var out strings.Builder
 	err := runStatusTable(context.Background(), fakeCfg(), f, "", &out)
@@ -83,8 +91,7 @@ func TestRunStatusTableErrorRowDoesNotStopOthers(t *testing.T) {
 	// api's compose ps probe failing (the fake errors on a missing command)
 	// → ERROR row + exit 1; web is still probed and stays OK.
 	f := statusFixture()
-	delete(f.results, "cd "+ssh.QuotePOSIX("containers/api")+
-		" && docker compose -f 'compose.yml' ps --format json")
+	delete(f.results, psStackKey("api"))
 
 	var out strings.Builder
 	err := runStatusTable(context.Background(), fakeCfg(), f, "", &out)
@@ -176,9 +183,8 @@ func TestRunStatusTableDigestRow(t *testing.T) {
 	// Digest-pinned images are shown as-is in the RUNNING column and always
 	// read as drift against a plain configured tag.
 	f := statusFixture()
-	f.results["cd "+ssh.QuotePOSIX("containers/web")+
-		" && docker compose -f 'compose.yml' ps --format json"] =
-		ssh.Result{Stdout: `[{"Service":"app","Image":"app@sha256:abc123"}]`, ExitCode: 0}
+	f.results[psStackKey("web")] =
+		ssh.Result{Stdout: `[{"Service":"app","Image":"app@sha256:abc123","State":"running"}]`, ExitCode: 0}
 
 	var out strings.Builder
 	if err := runStatusTable(context.Background(), fakeCfg(), f, "web", &out); err != nil {
@@ -190,5 +196,29 @@ func TestRunStatusTableDigestRow(t *testing.T) {
 	}
 	if !strings.Contains(got, core.StateDrift.String()) {
 		t.Errorf("output %q: missing the drift state label", got)
+	}
+}
+
+func TestRunStatusTableStoppedRow(t *testing.T) {
+	// A deliberately stopped stack is STOPPED, never drift (ADR-0003
+	// amendment): exit stays 0, the row names the last-run image, and the
+	// detail explains the state.
+	f := statusFixture()
+	f.results[psStackKey("web")] = ssh.Result{
+		Stdout: `[{"Service":"app","Image":"app:0.9","State":"exited"}]`, ExitCode: 0}
+
+	var out strings.Builder
+	if err := runStatusTable(context.Background(), fakeCfg(), f, "web", &out); err != nil {
+		t.Fatalf("runStatusTable = %v, want nil (stopped is informational)", err)
+	}
+	got := out.String()
+	if !strings.Contains(got, "STOPPED") || !strings.Contains(got, "0.9") {
+		t.Errorf("output %q: want the STOPPED row with the last-run tag 0.9", got)
+	}
+	if strings.Contains(got, "DRIFT") {
+		t.Errorf("output %q: a stopped stack must not read as DRIFT", got)
+	}
+	if !strings.Contains(got, "no running containers (stack stopped)") {
+		t.Errorf("output %q: missing the stopped detail", got)
 	}
 }

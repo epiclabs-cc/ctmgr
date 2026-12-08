@@ -21,7 +21,7 @@ func newStatusFixture() *statusFixture {
 	for _, name := range []string{"web", "api"} {
 		fx.f.expect(probeComposeCmd(name), result(0, "compose.yml\n", ""))
 		fx.f.expect(catEnvCmd(name), result(0, "IMG_TAG=1.0\n", ""))
-		fx.f.expect(psStackCmd(name), result(0, `[{"Service":"app","Image":"app:1.0"}]`, ""))
+		fx.f.expect(psStackCmd(name), result(0, `[{"Service":"app","Image":"app:1.0","State":"running"}]`, ""))
 	}
 	return fx
 }
@@ -37,8 +37,10 @@ func catEnvCmd(name string) string {
 }
 
 func psStackCmd(name string) string {
+	// The status probe lists ALL containers (ps -a, ADR-0003 amendment): a
+	// deliberately stopped stack must be visible as its own state.
 	return "cd " + ssh.QuotePOSIX("containers/"+name) +
-		" && docker compose -f 'compose.yml' ps --format json"
+		" && docker compose -f 'compose.yml' ps -a --format json"
 }
 
 func runStackStatuses(t *testing.T, fx *statusFixture, filter string) []StackStatus {
@@ -65,7 +67,7 @@ func TestStackStatusesHappyPath(t *testing.T) {
 	// web runs the configured tag → OK; api runs an older tag → DRIFT.
 	fx := newStatusFixture()
 	fx.f.expect(catEnvCmd("api"), result(0, "IMG_TAG=2.0\n", ""))
-	fx.f.expect(psStackCmd("api"), result(0, `[{"Service":"app","Image":"app:1.9"}]`, ""))
+	fx.f.expect(psStackCmd("api"), result(0, `[{"Service":"app","Image":"app:1.9","State":"running"}]`, ""))
 
 	statuses := runStackStatuses(t, fx, "")
 	if len(statuses) != 2 {
@@ -100,7 +102,7 @@ func TestStackStatusesRegistryPortAndMultipleServices(t *testing.T) {
 	// row carries every running service.
 	fx := newStatusFixture()
 	fx.f.expect(psStackCmd("web"),
-		result(0, `[{"Service":"app","Image":"registry:5000/app:1.0"},{"Service":"side","Image":"sidecar:9"}]`, ""))
+		result(0, `[{"Service":"app","Image":"registry:5000/app:1.0","State":"running"},{"Service":"side","Image":"sidecar:9","State":"running"}]`, ""))
 
 	statuses := runStackStatuses(t, fx, "")
 	web := findStatus(t, statuses, "web")
@@ -116,7 +118,7 @@ func TestStackStatusesDigestPinnedIsDrift(t *testing.T) {
 	// A digest-pinned running image can never match a plain configured tag;
 	// the drift rule documents this consequence.
 	fx := newStatusFixture()
-	fx.f.expect(psStackCmd("web"), result(0, `[{"Service":"app","Image":"app@sha256:abc"}]`, ""))
+	fx.f.expect(psStackCmd("web"), result(0, `[{"Service":"app","Image":"app@sha256:abc","State":"running"}]`, ""))
 
 	statuses := runStackStatuses(t, fx, "")
 	web := findStatus(t, statuses, "web")
@@ -129,14 +131,111 @@ func TestStackStatusesDigestPinnedIsDrift(t *testing.T) {
 	}
 }
 
-func TestStackStatusesNothingRunningIsDrift(t *testing.T) {
+func TestStackStatusesNothingRunningIsStopped(t *testing.T) {
+	// Empty ps -a output: the project has never been deployed. That is its
+	// own state (STOPPED, ADR-0003 amendment), never drift.
 	fx := newStatusFixture()
 	fx.f.expect(psStackCmd("web"), result(0, "", ""))
 
 	statuses := runStackStatuses(t, fx, "")
 	web := findStatus(t, statuses, "web")
-	if web.State != StateDrift || !strings.Contains(web.Detail, "nothing running") {
-		t.Errorf("web = %+v, want DRIFT with a nothing-running detail", web)
+	if web.State != StateStopped {
+		t.Errorf("web State = %v, want STOPPED", web.State)
+	}
+	want := "no containers found for this project (run 'docker compose up -d' to deploy it)"
+	if web.Detail != want {
+		t.Errorf("web Detail = %q, want %q", web.Detail, want)
+	}
+	if got := StatusExitCode(statuses, nil); got != 0 {
+		t.Errorf("StatusExitCode = %d, want 0 (stopped stacks are informational)", got)
+	}
+}
+
+func TestStackStatusesExitedContainersAreStoppedWithLastImage(t *testing.T) {
+	// Containers exist but none is running → STOPPED, with the last-run
+	// image (first container compose reports) shown in the RUNNING column.
+	fx := newStatusFixture()
+	fx.f.expect(psStackCmd("web"), result(0,
+		`[{"Service":"app","Image":"app:0.9","State":"exited"}]`, ""))
+
+	statuses := runStackStatuses(t, fx, "")
+	web := findStatus(t, statuses, "web")
+	if web.State != StateStopped {
+		t.Errorf("web State = %v, want STOPPED", web.State)
+	}
+	if len(web.Running) != 1 || web.Running[0].Image != "app:0.9" || web.Running[0].Service != "app" {
+		t.Errorf("web Running = %+v, want the last-run image app:0.9", web.Running)
+	}
+	if _, tag := imageRepoTag("app:0.9"); !strings.Contains(web.Detail, tag) {
+		t.Errorf("web Detail = %q, want the last image tag %q via imageRepoTag", web.Detail, tag)
+	}
+	if !strings.Contains(web.Detail, "stack stopped") {
+		t.Errorf("web Detail = %q, want the stack-stopped explanation", web.Detail)
+	}
+}
+
+func TestStackStatusesMixedRunningAndExitedIsDriftOverRunningOnly(t *testing.T) {
+	// One running, one exited: the drift heuristic looks at the RUNNING set
+	// only; the exited container must not rescue a running mismatch.
+	fx := newStatusFixture()
+	fx.f.expect(psStackCmd("web"), result(0,
+		`[{"Service":"app","Image":"app:0.9","State":"running"},{"Service":"side","Image":"app:1.0","State":"exited"}]`, ""))
+
+	statuses := runStackStatuses(t, fx, "")
+	web := findStatus(t, statuses, "web")
+	if web.State != StateDrift {
+		t.Errorf("web State = %v, want DRIFT (the running image mismatches; the exited match is ignored)", web.State)
+	}
+	if len(web.Running) != 1 || web.Running[0].Image != "app:0.9" {
+		t.Errorf("web Running = %+v, want only the running container", web.Running)
+	}
+
+	// Same scenario, but the running image matches → OK.
+	fx = newStatusFixture()
+	fx.f.expect(psStackCmd("web"), result(0,
+		`[{"Service":"app","Image":"app:1.0","State":"running"},{"Service":"side","Image":"app:0.9","State":"exited"}]`, ""))
+	statuses = runStackStatuses(t, fx, "")
+	web = findStatus(t, statuses, "web")
+	if web.State != StateOK {
+		t.Errorf("web State = %v, want OK (running image matches)", web.State)
+	}
+}
+
+func TestStackStatusesUnknownStateIsNotRunning(t *testing.T) {
+	// A container that reports no State field is treated as NOT running
+	// (documented choice): a stopped-looking stack must not claim a healthy
+	// running set status cannot see.
+	fx := newStatusFixture()
+	fx.f.expect(psStackCmd("web"), result(0,
+		`[{"Service":"app","Image":"app:1.0"},{"Service":"side","Image":"sidecar:9","State":"exited"}]`, ""))
+
+	statuses := runStackStatuses(t, fx, "")
+	web := findStatus(t, statuses, "web")
+	if web.State != StateStopped {
+		t.Errorf("web State = %v, want STOPPED (unknown State is not running)", web.State)
+	}
+	if !strings.Contains(web.Detail, "; 1 container(s) report no state (treated as not running)") {
+		t.Errorf("web Detail = %q, want the unknown-state note", web.Detail)
+	}
+	if len(web.Running) != 1 || web.Running[0].Image != "app:1.0" {
+		t.Errorf("web Running = %+v, want the first container as the last-run image", web.Running)
+	}
+}
+
+func TestStackStatusesPSACommandContract(t *testing.T) {
+	// The status probe MUST list ALL containers (ps -a): a deliberately
+	// stopped stack must be visible as STOPPED, not hidden as drift.
+	want := "cd 'containers/web' && docker compose -f 'compose.yml' ps -a --format json"
+	if got := psStackCmd("web"); got != want {
+		t.Errorf("psStackCmd = %q, want %q (ps -a contract)", got, want)
+	}
+	// And StackStatuses actually issues that exact command.
+	fx := newStatusFixture()
+	runStackStatuses(t, fx, "web")
+	for _, ran := range fx.f.ran {
+		if strings.Contains(ran, "docker compose") && strings.Contains(ran, "ps") && !strings.Contains(ran, "ps -a") {
+			t.Errorf("status issued a non-ps -a compose ps: %q", ran)
+		}
 	}
 }
 
@@ -281,6 +380,8 @@ func TestStatusExitCodeMatrix(t *testing.T) {
 		{"empty ok", nil, nil, 0},
 		{"all ok", []StackStatus{{State: StateOK}}, nil, 0},
 		{"drift only", []StackStatus{{State: StateOK}, {State: StateDrift}}, nil, 0},
+		{"stopped", []StackStatus{{State: StateOK}, {State: StateStopped}}, nil, 0},
+		{"all stopped", []StackStatus{{State: StateStopped}}, nil, 0},
 		{"unconfigured", []StackStatus{{State: StateOK}, {State: StateUnconfigured}}, nil, 1},
 		{"error row", []StackStatus{{State: StateOK}, {State: StateError}}, nil, 1},
 		{"all bad", []StackStatus{{State: StateUnconfigured}, {State: StateError}}, nil, 1},
