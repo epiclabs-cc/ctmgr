@@ -24,9 +24,10 @@ const (
 	// (ADR-0003, amended): drift means a running mismatch; "not running" is
 	// its own state. Informational like OK/drift: exit 0.
 	StateStopped
-	// StateUnconfigured: the stack has no tracked variable — compose
-	// references no ${VAR} that .env defines — so there is nothing to
-	// compare the running images against.
+	// StateUnconfigured: the stack has no tracked variable — no ${VAR} the
+	// compose file references that .env defines AND matches the IMG_TAG*
+	// naming convention — so there is nothing to compare the running images
+	// against.
 	StateUnconfigured
 	// StateError: a probe failed (transport, truncation, malformed output).
 	StateError
@@ -57,11 +58,14 @@ type StackStatus struct {
 	// Configured reports whether the stack has anything to compare the
 	// running images against (ADR-0003, amended 2026-12-08: configured means
 	// at least one tracked variable — compose references ${VAR} and .env
-	// defines it — not merely an IMG_TAG assignment).
+	// defines it and the name matches the IMG_TAG* convention — not merely
+	// an IMG_TAG assignment).
 	ConfiguredTag string
 	Configured    bool
 	// TrackedVars are the stack's tracked variables in sorted order: the
-	// variables the compose file references (${VAR}) that .env also defines.
+	// variables the compose file references (${VAR}) that .env also defines
+	// AND that match the IMG_TAG* naming convention (core.IsTagVar) — an
+	// image NAME like IMG_NAME_DB is never tracked, only noted.
 	// When the compose-reference probe failed, this is the IMG_TAG-only
 	// fallback (the v0.1.x semantic) and Note says so. Empty exactly when
 	// Configured is false.
@@ -75,7 +79,7 @@ type StackStatus struct {
 	// drift by itself (the IMG_TAG-only legacy path keeps the v0.1.x
 	// behavior, where an empty configured tag drifts).
 	VarSatisfied map[string]bool
-	// VarDetails are the per-variable status lines ("DB_TAG=16.4: satisfied")
+	// VarDetails are the per-variable status lines ("IMG_TAG_DB=16.4: satisfied")
 	// rendered as additional ↳ detail lines: one per tracked variable OTHER
 	// than IMG_TAG (the CONFIGURED column already shows the IMG_TAG value,
 	// so an IMG_TAG line would repeat it). Kept OFF for the pure-IMG_TAG
@@ -83,9 +87,11 @@ type StackStatus struct {
 	// UNCONFIGURED rows (no per-var drift is claimed there).
 	VarDetails []string
 	// Note carries an informational note shown on ANY state — the
-	// IMG_TAG-only fallback after a failed compose-variable probe, or
-	// compose referencing a variable .env does not define. Empty most of
-	// the time; unlike Detail it is not tied to a non-OK state.
+	// IMG_TAG-only fallback after a failed compose-variable probe,
+	// referenced-but-undefined variables, or referenced+defined variables
+	// outside the IMG_TAG* naming convention ("<VAR>: not tracked (naming
+	// convention: IMG_TAG*)"; multiple note lines are "\n"-joined). Empty
+	// most of the time; unlike Detail it is not tied to a non-OK state.
 	Note string
 	// Running is what the RUNNING column shows: for a running stack the
 	// running images; for a STOPPED stack the last-run image (first
@@ -125,12 +131,20 @@ func (s StackStatus) RunningTags() []string {
 // meaningful status) and carries a Note saying so.
 //
 // Tracked variables and the configured redefinition (ADR-0003, amended
-// 2026-12-08 — per-var drift): a stack's tracked variables are the ones its
-// compose file references AND its .env defines (referenced-but-undefined is
-// an informational Note, not unconfigured). A stack is configured iff it
-// has at least one tracked variable; a db-only stack driven by DB_TAG is
-// therefore CONFIGURED without any IMG_TAG, while a stack whose compose
-// file references no variables at all stays UNCONFIGURED exactly as before.
+// 2026-12-08 — per-var drift, then the IMG_TAG* convention): a stack's
+// tracked variables are the ones its compose file references AND its .env
+// defines AND whose names match the IMG_TAG* naming convention
+// (core.IsTagVar — IMG_TAG or IMG_TAG_<SUFFIX>). Referenced-but-undefined is
+// an informational Note, not unconfigured; a referenced+defined variable
+// that fails the convention — an image NAME like IMG_NAME_DB, a port, a
+// setting — is likewise only a Note ("<VAR>: not tracked (naming
+// convention: IMG_TAG*)"), never drift: comparing an image name against tag
+// suffixes would manufacture permanent false drift. A stack is configured
+// iff it has at least one tracked (convention-matching) variable; a db-only
+// stack driven by IMG_TAG_DB is therefore CONFIGURED without any IMG_TAG,
+// while a stack whose compose file references no variables at all — or only
+// non-convention variables — stays UNCONFIGURED exactly as before (with a
+// note explaining the convention in the latter case).
 //
 // Drift rule (heuristic, ADR-0003 as amended 2026-12-08): drift is a RUNNING
 // mismatch only, now per tracked variable — a tracked var is satisfied iff
@@ -230,17 +244,29 @@ func stackStatus(ctx context.Context, r ssh.Runner, c stackCandidate) StackStatu
 		return st
 	}
 
-	// Tracked = referenced ∩ defined. Referenced-but-undefined is
+	// Tracked = referenced ∩ defined ∩ IsTagVar (the IMG_TAG* naming
+	// convention, ADR-0003 as amended). Referenced-but-undefined is
 	// informational (an .env not yet updated for a new compose variable is
-	// worth pointing at, but the stack is not broken by it).
+	// worth pointing at, but the stack is not broken by it); a
+	// referenced+defined variable outside the convention is likewise only a
+	// Note — visible, never silent, never drift (an IMG_NAME value would
+	// never match a tag suffix, so tracking it would report permanent
+	// false drift).
 	if refErr == nil {
+		var noteLines []string
 		if missing := referencedMissing(referenced, envVars); len(missing) > 0 {
-			st.Note = referencedMissingNote(missing)
+			noteLines = append(noteLines, referencedMissingNote(missing))
+		}
+		for _, name := range nonConventionVars(referenced, envVars) {
+			noteLines = append(noteLines, name+": not tracked (naming convention: IMG_TAG*)")
+		}
+		if len(noteLines) > 0 {
+			st.Note = strings.Join(noteLines, "\n")
 		}
 	}
 	tracked := make([]string, 0, len(referenced))
 	for _, name := range referenced {
-		if _, ok := envVars[name]; ok {
+		if _, ok := envVars[name]; ok && IsTagVar(name) {
 			tracked = append(tracked, name)
 		}
 	}
@@ -260,7 +286,7 @@ func stackStatus(ctx context.Context, r ssh.Runner, c stackCandidate) StackStatu
 		// era's "nothing to compare against").
 		st.Running = toServiceImages(running)
 		st.State = StateUnconfigured
-		st.Detail = unconfiguredDetail(c, envVars)
+		st.Detail = unconfiguredDetail(c, referenced, envVars)
 		return st
 	}
 
@@ -384,10 +410,47 @@ func referencedMissingNote(missing []string) string {
 	return "compose references " + strings.Join(refs, ", ") + " but .env does not define them"
 }
 
-// unconfiguredDetail explains a zero-tracked-variable row: the classic
-// no-IMG_TAG wording, or the multi-var-era wording when IMG_TAG is set but
-// the compose file references no ${VAR} at all.
-func unconfiguredDetail(c stackCandidate, envVars map[string]string) string {
+// nonConventionVars returns the referenced variables .env defines but that
+// do NOT match the IMG_TAG* naming convention (image names like IMG_NAME_DB,
+// settings) — the untracked-but-visible set, in referenced (sorted) order.
+func nonConventionVars(referenced []string, envVars map[string]string) []string {
+	var untracked []string
+	for _, name := range referenced {
+		if _, ok := envVars[name]; ok && !IsTagVar(name) {
+			untracked = append(untracked, name)
+		}
+	}
+	return untracked
+}
+
+// unconfiguredDetail explains a zero-tracked-variable row. The cases:
+//
+//   - The compose file references no ${VAR} at all: the classic no-IMG_TAG
+//     wording when .env has no IMG_TAG, otherwise the multi-var-era
+//     "IMG_TAG is set but unused" wording.
+//   - The compose file DOES reference variables that .env defines, but none
+//     matches the IMG_TAG* convention (the tandoor shape: IMG_NAME_* image
+//     names): the convention is named, so the fix (rename the tag vars to
+//     IMG_TAG_<SUFFIX>) is actionable.
+//   - Everything referenced is undefined in .env: the pre-convention
+//     wording stands (IMG_TAG undefined → the legacy line; IMG_TAG defined
+//     but unreferenced → the "no tracked variables" line).
+func unconfiguredDetail(c stackCandidate, referenced []string, envVars map[string]string) string {
+	if len(referenced) == 0 {
+		if _, ok := envVars["IMG_TAG"]; !ok {
+			return fmt.Sprintf("no IMG_TAG in %s/.env — nothing to compare the running images against", c.Dir)
+		}
+		return fmt.Sprintf("no tracked variables: %s references no ${VAR} that .env defines (IMG_TAG is set but unused by the compose file) — nothing to compare the running images against",
+			c.Dir+"/"+c.ComposeFile)
+	}
+	if untracked := nonConventionVars(referenced, envVars); len(untracked) > 0 {
+		refs := make([]string, len(untracked))
+		for i, name := range untracked {
+			refs[i] = "${" + name + "}"
+		}
+		return fmt.Sprintf("no tracked tag variables: %s references %s that .env defines, but none is named IMG_TAG or IMG_TAG_<SUFFIX> — nothing to compare the running images against",
+			c.Dir+"/"+c.ComposeFile, strings.Join(refs, ", "))
+	}
 	if _, ok := envVars["IMG_TAG"]; !ok {
 		return fmt.Sprintf("no IMG_TAG in %s/.env — nothing to compare the running images against", c.Dir)
 	}

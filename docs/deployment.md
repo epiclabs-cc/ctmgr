@@ -296,17 +296,18 @@ ctmgr never changes anything to resolve drift — status only reports
 ### Per-variable status (multi-var stacks)
 
 A compose file may interpolate more than one image variable — `web` on
-`image:${IMG_TAG}` and `db` on `image:${DB_TAG}`, for example (that is
+`image:${IMG_TAG}` and `db` on `image:${IMG_TAG_DB}`, for example (that is
 exactly what `ctmgr upgrade <stack> VAR=TAG …` edits). Status tracks each
-variable the compose file references **and** `.env` defines, and compares
-it against the running set independently:
+variable the compose file references **and** `.env` defines **and** that
+follows the IMG_TAG* naming convention (below), and compares it against
+the running set independently:
 
 ```console
 $ ctmgr status webapp
 STACK   CONFIGURED  RUNNING     STATE
 webapp  2.1.0       2.1.0,16.4  DRIFT
   ↳ IMG_TAG=2.1.0: satisfied
-  ↳ DB_TAG=16.5: no running image ends in :16.5
+  ↳ IMG_TAG_DB=16.5: no running image ends in :16.5
 ```
 
 (CONFIGURED keeps the v0.1.x form — the bare `IMG_TAG` value — even when
@@ -314,17 +315,43 @@ other variables are tracked; `IMG_TAG` itself gets no detail line, its
 value IS the CONFIGURED cell. Every other tracked variable gets one `↳`
 detail line.)
 
+### The IMG_TAG* naming convention
+
+A ctmgr-managed tag variable is **`IMG_TAG`** exactly, or
+**`IMG_TAG_<SUFFIX>`** — case-sensitive, the suffix holding letters,
+digits, and underscores (`IMG_TAG_DB`, `IMG_TAG_REDIS`,
+`IMG_TAG_WEB2`). This is the tracking convention of both `status` and
+`upgrade` ([ADR-0003](adr/0003-stack-discovery-conventions.md), amended
+2026-12-08):
+
+- A compose-referenced, `.env`-defined variable **outside** the convention
+  — an image **NAME** like `IMG_NAME_DB`, a port, a setting — is only an
+  informational note (`IMG_NAME_DB: not tracked (naming convention:
+  IMG_TAG*)`): it is never compared against the running images and never
+  causes drift by itself. (An image name can never match a tag suffix, so
+  tracking one would manufacture permanent false drift — the exact bug
+  the convention prevents on image-name-driven stacks like tandoor.)
+- A stack driven only by non-convention variables is **UNCONFIGURED**
+  (exit 1) with a detail naming the convention, so the fix — renaming the
+  tag variables to `IMG_TAG_<SUFFIX>` — is discoverable.
+- `upgrade` accepts `VAR=TAG` pairs **only** for convention-matching
+  variables; anything else is refused before any remote command:
+
+  ```
+  ✗ refusing to upgrade: variable "IMG_NAME_DB" is not a ctmgr-managed tag variable (naming convention: IMG_TAG or IMG_TAG_<SOMETHING>); nothing was changed
+  ```
+
 The rules, all per [ADR-0003](adr/0003-stack-discovery-conventions.md) as
 amended 2026-12-08:
 
-- **Tracked = referenced ∩ defined.** Status scans the compose file for
-  `${VAR}` references (a plain `grep` over the file — no compose
+- **Tracked = referenced ∩ defined ∩ IMG_TAG*.** Status scans the compose
+  file for `${VAR}` references (a plain `grep` over the file — no compose
   invocation) and reads their values from `.env` in one pass. A variable
   compose references but `.env` does not define is an informational note,
   not a state change.
 - **Satisfied = some RUNNING image ends in `:<value>`.** Suffix match,
-  last-colon semantics — `registry:5000/app:16.4` satisfies `DB_TAG=16.4`
-  without its registry port being mistaken for the tag.
+  last-colon semantics — `registry:5000/app:16.4` satisfies
+  `IMG_TAG_DB=16.4` without its registry port being mistaken for the tag.
 - **Any unsatisfied tracked variable → DRIFT**, naming the stale ones.
   Variables compose does not reference are invisible to status by design:
   a service pinned to a literal image (no `${VAR}`) never drifts.
@@ -669,8 +696,8 @@ What the upgrade does, in order:
    affected images: nginx:1.27.4
    untouched images: redis:7.2-alpine
 
-   $ ctmgr upgrade web IMG_TAG=1.27.4 DB_TAG=16.5
-   ✓ web DB_TAG=16.4, IMG_TAG=1.27.3 → DB_TAG=16.5, IMG_TAG=1.27.4
+   $ ctmgr upgrade web IMG_TAG=1.27.4 IMG_TAG_DB=16.5
+   ✓ web IMG_TAG=1.27.3, IMG_TAG_DB=16.4 → IMG_TAG=1.27.4, IMG_TAG_DB=16.5
    affected images: nginx:1.27.4, postgres:16.5
    untouched images: redis:7.2-alpine
    ```

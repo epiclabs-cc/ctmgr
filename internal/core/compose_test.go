@@ -387,13 +387,13 @@ func TestUsedVarsExtractsDedupesSorts(t *testing.T) {
 	// Untrusted grep output in arbitrary order with duplicates: the result
 	// is sorted and deduplicated.
 	f := newFakeRunner().expect(usedVarsCommand("containers/web", "compose.yml"),
-		result(0, "${DB_TAG}\n${IMG_TAG}\n${DB_TAG}\n${A_1}\n", ""))
+		result(0, "${IMG_TAG_DB}\n${IMG_TAG}\n${IMG_TAG_DB}\n${A_1}\n", ""))
 
 	vars, err := UsedVars(context.Background(), f, "containers/web", "compose.yml")
 	if err != nil {
 		t.Fatalf("UsedVars = %v, want nil", err)
 	}
-	want := []string{"A_1", "DB_TAG", "IMG_TAG"}
+	want := []string{"A_1", "IMG_TAG", "IMG_TAG_DB"}
 	if len(vars) != len(want) {
 		t.Fatalf("vars = %v, want %v", vars, want)
 	}

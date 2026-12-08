@@ -84,7 +84,8 @@ func runStatusTable(ctx context.Context, cfg config.Config, r ssh.Runner, filter
 // printStatusTable renders the status rows: a fixed-width 4-column table
 // with, under any row, its detail lines indented (↳): the state Detail for
 // non-OK rows, an informational Note on any state (the IMG_TAG-only
-// fallback, referenced-but-undefined variables), and the per-variable
+// fallback, referenced-but-undefined variables, non-convention variables
+// outside the IMG_TAG* naming convention), and the per-variable
 // status lines of a multi-var stack.
 //
 // The CONFIGURED column: the IMG_TAG value when IMG_TAG is tracked (the
@@ -144,8 +145,13 @@ func printStatusTable(out io.Writer, statuses []core.StackStatus) error {
 			}
 		}
 		if n := s.Note; n != "" {
-			if _, err := fmt.Fprintf(out, "  ↳ %s\n", n); err != nil {
-				return err
+			// The Note may carry several informational lines (the
+			// referenced-but-undefined note plus one per non-convention
+			// variable); each line gets its own ↳.
+			for _, line := range strings.Split(n, "\n") {
+				if _, err := fmt.Fprintf(out, "  ↳ %s\n", line); err != nil {
+					return err
+				}
 			}
 		}
 		for _, line := range s.VarDetails {

@@ -43,8 +43,8 @@ func (s ResultState) String() string {
 // them): a single-var upgrade (including the bare-tag compat form) shows
 // the bare tag ("1.2.3" → "1.3.0", unchanged from v0.1.x); a multi-var
 // upgrade shows "VAR=tag" pairs in sorted-variable order — the same order
-// the edits run in — comma-separated ("DB_TAG=16.4, IMG_TAG=1.2.3" →
-// "DB_TAG=16.5, IMG_TAG=1.3.0"). Affected/Untouched are image refs that
+// the edits run in — comma-separated ("IMG_TAG_DB=16.4, IMG_TAG=1.2.3" →
+// "IMG_TAG_DB=16.5, IMG_TAG=1.3.0"). Affected/Untouched are image refs that
 // changed / stayed the same, nil when either side of the comparison could
 // not be resolved.
 type Result struct {
@@ -87,8 +87,13 @@ func Upgrade(ctx context.Context, r ssh.Runner, cfg config.Config, stack, newTag
 // flow, generalized all-or-nothing:
 //
 //   - EVERY requested variable is preflighted (name charset via
-//     core.ValidateVarName, tag charset via core.ValidateTag) BEFORE any
+//     core.ValidateVarName, the IMG_TAG* naming convention via
+//     core.IsTagVar, tag charset via core.ValidateTag) BEFORE any
 //     remote command, so a bad variable name or tag changes nothing at all.
+//     A variable outside the IMG_TAG* convention (an image NAME like
+//     IMG_NAME_DB) is refused with an actionable error — only IMG_TAG /
+//     IMG_TAG_<SUFFIX> variables are ctmgr-managed; the bare-tag compat
+//     form (IMG_TAG) is unaffected.
 //     The same gates apply to the CURRENT value of each variable read from
 //     .env: a digest-pinned stack refuses to upgrade loudly. Every requested
 //     variable must be configured in .env — a missing one is a loud
@@ -143,10 +148,18 @@ func UpgradeVars(ctx context.Context, r ssh.Runner, cfg config.Config, stack str
 	sort.Strings(names)
 
 	// Preflight per variable, BEFORE any remote command: name charset, then
-	// tag charset. Zero commands on any failure.
+	// the IMG_TAG* naming convention, then tag charset. Zero commands on
+	// any failure. The convention gate is what keeps `upgrade web
+	// IMG_NAME_DB=postgres` from rewriting an image-NAME variable (which
+	// the status layer would then report as permanent false drift): only
+	// IMG_TAG / IMG_TAG_<SUFFIX> variables are ctmgr-managed.
 	for _, name := range names {
 		if err := core.ValidateVarName(name); err != nil {
 			return errorResult(stack, "", "", "refusing to upgrade: "+err.Error()+"; nothing was changed")
+		}
+		if !core.IsTagVar(name) {
+			return errorResult(stack, "", "",
+				fmt.Sprintf("refusing to upgrade: variable %q is not a ctmgr-managed tag variable (naming convention: IMG_TAG or IMG_TAG_<SOMETHING>); nothing was changed", name))
 		}
 		if err := core.ValidateTag(vars[name]); err != nil {
 			return errorResult(stack, "", "", "refusing to upgrade: "+err.Error()+"; nothing was changed")

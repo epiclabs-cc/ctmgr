@@ -113,3 +113,40 @@ to the IMG_TAG-only check (the v0.1.x semantic) and carries a Note saying
 so — an old compose file that references no variables must not blind
 status. Everything else in this ADR, including the never-auto-correct
 rule and the running-mismatch-only drift definition, is unchanged.
+
+## Amendment — 2026-12-08: the IMG_TAG* variable-naming convention
+
+The per-var amendment made "referenced ∩ defined" the tracked set — which
+worked until a real stack (tandoor) referenced image **NAME** variables
+(`IMG_NAME_WEB`, `IMG_NAME_DB`) that its `.env` also defined. Those became
+"tracked", and status manufactured **permanent false drift**: an image
+name like `tandoor/recipes` can never end in `:<tag>`, so the row could
+never be OK. The tracked set needed a shape, not just an intersection.
+
+- **The convention**: a ctmgr-managed tag variable is `IMG_TAG` exactly, or
+  `IMG_TAG_<SUFFIX>` (case-sensitive; the suffix may hold letters, digits,
+  and underscores — `IMG_TAG_DB`, `IMG_TAG_REDIS`, `IMG_TAG_WEB2`).
+  `core.IsTagVar` is the one predicate; both the status layer and the
+  upgrade preflight gate on it.
+- **Status**: tracked = referenced ∩ defined ∩ convention-matching. A
+  referenced+defined variable that fails the convention — an image NAME
+  like `IMG_NAME_DB`, a port, a setting — is an informational Note
+  (`IMG_NAME_DB: not tracked (naming convention: IMG_TAG*)`), never
+  compared against the running images, never a drift cause by itself. A
+  stack driven only by non-convention variables is UNCONFIGURED with an
+  actionable detail naming the convention, so the fix (rename the tag vars
+  to `IMG_TAG_<SUFFIX>`) is discoverable; image-NAME neighbors of a
+  tracked `IMG_TAG` never disturb the OK row.
+- **Upgrade**: `VAR=TAG` pairs are accepted **only** for
+  convention-matching variables. `ctmgr upgrade web IMG_NAME_DB=postgres`
+  is refused before any remote command with
+  `refusing to upgrade: variable "IMG_NAME_DB" is not a ctmgr-managed tag
+  variable (naming convention: IMG_TAG or IMG_TAG_<SOMETHING>); nothing
+  was changed` — the same false-drift argument, applied to rewrites.
+- **Existing `.env` files keep working**: `DB_TAG` and friends were never
+  a convention, but stacks using them lose drift visibility and
+  upgradeability until renamed (`DB_TAG` → `IMG_TAG_DB`); status's note
+  and the upgrade refusal both point at the convention by name.
+
+Everything else in this ADR — the per-var drift rule, the stopped-state
+amendment, and the never-auto-correct rule — is unchanged.

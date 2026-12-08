@@ -235,14 +235,14 @@ func TestRunStatusTableStoppedRow(t *testing.T) {
 }
 
 // multiVarFixture turns the web stack of statusFixture into a two-var stack:
-// the compose file interpolates ${IMG_TAG} and ${DB_TAG}, .env defines both,
-// and the ps -a probe carries the caller's canned containers.
+// the compose file interpolates ${IMG_TAG} and ${IMG_TAG_DB}, .env defines
+// both, and the ps -a probe carries the caller's canned containers.
 func multiVarFixture(psOut string) *fakeRunner {
 	f := statusFixture()
 	f.results[usedVarsStackKey("web", "compose.yml")] = ssh.Result{
-		Stdout: "${DB_TAG}\n${IMG_TAG}\n", ExitCode: 0}
+		Stdout: "${IMG_TAG}\n${IMG_TAG_DB}\n", ExitCode: 0}
 	f.results["cat "+ssh.QuotePOSIX("containers/web/.env")] = ssh.Result{
-		Stdout: "DB_TAG=16.4\nIMG_TAG=1.3\n", ExitCode: 0}
+		Stdout: "IMG_TAG=1.3\nIMG_TAG_DB=16.4\n", ExitCode: 0}
 	f.results[psStackKey("web")] = ssh.Result{Stdout: psOut, ExitCode: 0}
 	return f
 }
@@ -262,13 +262,13 @@ func TestRunStatusTableMultiVarRowOK(t *testing.T) {
 	got := out.String()
 	if !strings.Contains(got, "web    1.3") {
 		// CONFIGURED keeps the v0.1.x form (the bare IMG_TAG value) even when
-		// other vars are tracked; the per-var line carries DB_TAG's value.
+		// other vars are tracked; the per-var line carries IMG_TAG_DB's value.
 		t.Errorf("output %q: want the bare IMG_TAG value in CONFIGURED", got)
 	}
 	if !strings.Contains(got, "1.3,16.4") {
 		t.Errorf("output %q: want both running tags in RUNNING", got)
 	}
-	if !strings.Contains(got, "↳ DB_TAG=16.4: satisfied") {
+	if !strings.Contains(got, "↳ IMG_TAG_DB=16.4: satisfied") {
 		t.Errorf("output %q: want the per-var satisfied line", got)
 	}
 	if strings.Contains(got, "IMG_TAG=1.3: satisfied") {
@@ -280,10 +280,10 @@ func TestRunStatusTableMultiVarRowOK(t *testing.T) {
 }
 
 func TestRunStatusTableMultiVarRowDrift(t *testing.T) {
-	// One stale var: DB_TAG 16.4 is configured but db:16.3 is running. The
-	// row is DRIFT (informational, exit 0) naming the stale variable, and
-	// the per-var line says which var is unsatisfied while IMG_TAG's value
-	// still shows in CONFIGURED.
+	// One stale var: IMG_TAG_DB 16.4 is configured but db:16.3 is running.
+	// The row is DRIFT (informational, exit 0) naming the stale variable,
+	// and the per-var line says which var is unsatisfied while IMG_TAG's
+	// value still shows in CONFIGURED.
 	f := multiVarFixture(`[{"Service":"app","Image":"app:1.3","State":"running"},` +
 		`{"Service":"db","Image":"db:16.3","State":"running"}]`)
 
@@ -295,10 +295,10 @@ func TestRunStatusTableMultiVarRowDrift(t *testing.T) {
 	if !strings.Contains(got, "DRIFT") {
 		t.Errorf("output %q: want DRIFT", got)
 	}
-	if !strings.Contains(got, "no running image ends in :16.4 (DB_TAG)") {
+	if !strings.Contains(got, "no running image ends in :16.4 (IMG_TAG_DB)") {
 		t.Errorf("output %q: want the drift detail naming the stale var", got)
 	}
-	if !strings.Contains(got, "↳ DB_TAG=16.4: no running image ends in :16.4") {
+	if !strings.Contains(got, "↳ IMG_TAG_DB=16.4: no running image ends in :16.4") {
 		t.Errorf("output %q: want the per-var unsatisfied line", got)
 	}
 }

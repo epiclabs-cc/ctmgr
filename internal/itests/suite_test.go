@@ -211,7 +211,7 @@ backup:
 	// an accepted CI dependency; the tag is pinned. :2.0 is pushed too so
 	// the next pass (upgrade/rollback) does not have to. The itests/db
 	// tags (:16.4, :16.5) back the two-var status/upgrade e2e: a stack
-	// with web on ${IMG_TAG} and db on ${DB_TAG}.
+	// with web on ${IMG_TAG} and db on ${IMG_TAG_DB}.
 	step("seed the registry (itests/web:1.0, :2.0; itests/db:16.4, :16.5)")
 	ctxSeed, cancelSeed := context.WithTimeout(context.Background(), 4*time.Minute)
 	defer cancelSeed()

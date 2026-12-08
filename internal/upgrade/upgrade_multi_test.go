@@ -8,24 +8,24 @@ import (
 )
 
 // The multi-var upgrade tests (the ADR-0005 amended follow-up). The stack
-// "web" carries two upgradeable variables, IMG_TAG and DB_TAG; the compose
-// file interpolates both, so the post-rewrite `config --images` set shows
-// BOTH new tags — the assertion that the expected-set check resolves all
-// interpolations and verifies multi-var changes with no new machinery.
+// "web" carries two upgradeable variables, IMG_TAG and IMG_TAG_DB; the
+// compose file interpolates both, so the post-rewrite `config --images` set
+// shows BOTH new tags — the assertion that the expected-set check resolves
+// all interpolations and verifies multi-var changes with no new machinery.
 
-// The DB_TAG remote command contracts of the multi-var flow (same shape as
-// the IMG_TAG constants in upgrade_test.go).
+// The IMG_TAG_DB remote command contracts of the multi-var flow (same shape
+// as the IMG_TAG constants in upgrade_test.go).
 const (
-	dbGrepCmd = "grep -qE '^[[:space:]]*(export[[:space:]]+)?DB_TAG[[:space:]]*=' 'containers/web/.env'"
-	dbSedCmd  = "sed -i -E 's|^[[:space:]]*(export[[:space:]]+)?DB_TAG[[:space:]]*=.*|DB_TAG=16.5|' 'containers/web/.env'"
+	dbGrepCmd = "grep -qE '^[[:space:]]*(export[[:space:]]+)?IMG_TAG_DB[[:space:]]*=' 'containers/web/.env'"
+	dbSedCmd  = "sed -i -E 's|^[[:space:]]*(export[[:space:]]+)?IMG_TAG_DB[[:space:]]*=.*|IMG_TAG_DB=16.5|' 'containers/web/.env'"
 )
 
-// multiVars is the requested change: IMG_TAG 1.2.3 → 1.3.0 AND DB_TAG
+// multiVars is the requested change: IMG_TAG 1.2.3 → 1.3.0 AND IMG_TAG_DB
 // 16.4 → 16.5. Map iteration order is random; the flow must not care.
-var multiVars = map[string]string{"IMG_TAG": "1.3.0", "DB_TAG": "16.5"}
+var multiVars = map[string]string{"IMG_TAG": "1.3.0", "IMG_TAG_DB": "16.5"}
 
 // multiVarRunner wires the full successful two-var upgrade: the .env holds
-// IMG_TAG=1.2.3 and DB_TAG=16.4; the pre-rewrite set is
+// IMG_TAG=1.2.3 and IMG_TAG_DB=16.4; the pre-rewrite set is
 // nginx:1.2.3/postgres:16/redis:7 and the post-rewrite set is
 // nginx:1.3.0/postgres:16.5/redis:7 (both interpolations resolved, redis
 // untouched).
@@ -33,15 +33,15 @@ func multiVarRunner() *fakeRunner {
 	return newFakeRunner().
 		expect(probeCmd, result(0, "compose.yml\n", "")).
 		expect(lsCmd, result(0, "web\n", "")).
-		expect(catCmd, result(0, "DB_TAG=16.4\nIMG_TAG=1.2.3\n", "")).
+		expect(catCmd, result(0, "IMG_TAG=1.2.3\nIMG_TAG_DB=16.4\n", "")).
 		expectOnce(statusPsCmd, result(0, psJSONRunning("nginx:1.2.3", "postgres:16.4", "redis:7"), "")).
-		expect(usedVarsCmd, result(0, "${DB_TAG}\n${IMG_TAG}\n", "")).               // status: compose ${VAR} scan
+		expect(usedVarsCmd, result(0, "${IMG_TAG}\n${IMG_TAG_DB}\n", "")).           // status: compose ${VAR} scan
 		expectOnce(imagesCmd, result(0, "nginx:1.2.3\npostgres:16\nredis:7\n", "")). // pre-rewrite set
 		expect(snapCmd, result(0, "", "")).
-		expect(dbGrepCmd, result(0, "", "")).
-		expect(dbSedCmd, result(0, "", "")).
 		expect(grepCmd, result(0, "", "")).
 		expect(sedCmd, result(0, "", "")).
+		expect(dbGrepCmd, result(0, "", "")).
+		expect(dbSedCmd, result(0, "", "")).
 		expect(pullCmd, result(0, "", "")).
 		expect(upCmd, result(0, "", "")).
 		expect(imagesCmd, result(0, "nginx:1.3.0\npostgres:16.5\nredis:7\n", "")).       // post-rewrite set
@@ -54,8 +54,9 @@ func multiVarRunner() *fakeRunner {
 
 // multiVarHappyOrder is the exact command sequence of the two-var happy
 // path: ONE cat parses every variable, ONE sidecar snapshot precedes the
-// FIRST edit, and the edits run in sorted-variable order (DB_TAG before
-// IMG_TAG).
+// FIRST edit, and the edits run in sorted-variable order (IMG_TAG before
+// IMG_TAG_DB — "IMG_TAG" is a prefix of "IMG_TAG_DB", so the shorter name
+// sorts first).
 var multiVarHappyOrder = []string{
 	probeCmd,    // core.ComposeFile
 	catCmd,      // core.ReadConfiguredVars (ONE cat for every variable)
@@ -66,10 +67,10 @@ var multiVarHappyOrder = []string{
 	catCmd,      // status: read .env (referenced ∪ IMG_TAG)
 	imagesCmd,   // pre-rewrite expected images
 	snapCmd,     // rollback sidecar snapshot (ONE, before the FIRST edit)
-	dbGrepCmd,   // DB_TAG presence check (sorted-var edit order)
-	dbSedCmd,    // DB_TAG rewrite
-	grepCmd,     // IMG_TAG presence check
+	grepCmd,     // IMG_TAG presence check (sorted-var edit order)
 	sedCmd,      // IMG_TAG rewrite
+	dbGrepCmd,   // IMG_TAG_DB presence check
+	dbSedCmd,    // IMG_TAG_DB rewrite
 	pullCmd,     // pull-as-verify
 	upCmd,       // deploy
 	imagesCmd,   // post-rewrite expected images (ALL interpolations resolved)
@@ -85,7 +86,7 @@ func TestUpgradeVarsHappyPath(t *testing.T) {
 	}
 	// From/To are per-var renderings in sorted-variable order (the same
 	// order the edits ran in).
-	if res.From != "DB_TAG=16.4, IMG_TAG=1.2.3" || res.To != "DB_TAG=16.5, IMG_TAG=1.3.0" {
+	if res.From != "IMG_TAG=1.2.3, IMG_TAG_DB=16.4" || res.To != "IMG_TAG=1.3.0, IMG_TAG_DB=16.5" {
 		t.Errorf("From/To = %q/%q, want the per-var renderings", res.From, res.To)
 	}
 	// config --images resolved BOTH interpolations: both changed images are
@@ -97,7 +98,7 @@ func TestUpgradeVarsHappyPath(t *testing.T) {
 		t.Errorf("Untouched = %v, want [redis:7]", res.Untouched)
 	}
 	for _, want := range []string{
-		"upgraded web: DB_TAG=16.4, IMG_TAG=1.2.3 → DB_TAG=16.5, IMG_TAG=1.3.0",
+		"upgraded web: IMG_TAG=1.2.3, IMG_TAG_DB=16.4 → IMG_TAG=1.3.0, IMG_TAG_DB=16.5",
 		"affected images: nginx:1.3.0, postgres:16.5",
 		"untouched images: redis:7",
 		"rollback sidecar kept at containers/web/.ctmgr-rollback.env",
@@ -133,8 +134,8 @@ func TestUpgradeVarsThenRollbackRestoresEveryVar(t *testing.T) {
 	// The sidecar is a FULL .env copy: the rollback's single cp restores
 	// BOTH variables at once (no per-var rewrites), then the restored file
 	// deploys and verifies, and the sidecar is consumed.
-	oldEnv := "DB_TAG=16.4\nIMG_TAG=1.2.3\n"
-	upgradedEnv := "DB_TAG=16.5\nIMG_TAG=1.3.0\n"
+	oldEnv := "IMG_TAG=1.2.3\nIMG_TAG_DB=16.4\n"
+	upgradedEnv := "IMG_TAG=1.3.0\nIMG_TAG_DB=16.5\n"
 	f := newFakeRunner().
 		expect(probeCmd, result(0, "compose.yml\n", "")).
 		expect(sidecarProbeCmd, result(0, "", "")).
@@ -144,15 +145,15 @@ func TestUpgradeVarsThenRollbackRestoresEveryVar(t *testing.T) {
 		expectOnce(catCmd, result(0, oldEnv, "")).      // rollback To (restored: BOTH vars old)
 		expect(lsCmd, result(0, "web\n", "")).
 		expectOnce(statusPsCmd, result(0, psJSONRunning("nginx:1.2.3", "postgres:16.4", "redis:7"), "")).
-		expect(usedVarsCmd, result(0, "${DB_TAG}\n${IMG_TAG}\n", "")).
+		expect(usedVarsCmd, result(0, "${IMG_TAG}\n${IMG_TAG_DB}\n", "")).
 		expectOnce(imagesCmd, result(0, "nginx:1.2.3\npostgres:16\nredis:7\n", "")).   // upgrade pre-rewrite
 		expectOnce(imagesCmd, result(0, "nginx:1.3.0\npostgres:16.5\nredis:7\n", "")). // upgrade post-rewrite
 		expect(imagesCmd, result(0, "nginx:1.2.3\npostgres:16\nredis:7\n", "")).       // rollback post-deploy
 		expect(snapCmd, result(0, "", "")).
-		expect(dbGrepCmd, result(0, "", "")).
-		expect(dbSedCmd, result(0, "", "")).
 		expect(grepCmd, result(0, "", "")).
 		expect(sedCmd, result(0, "", "")).
+		expect(dbGrepCmd, result(0, "", "")).
+		expect(dbSedCmd, result(0, "", "")).
 		expect(pullCmd, result(0, "", "")).
 		expect(upCmd, result(0, "", "")).
 		expectOnce(psCmd, result(0, psJSON("nginx:1.3.0", "postgres:16.5", "redis:7"), "")). // upgrade verification
@@ -193,17 +194,17 @@ func TestUpgradeVarsThenRollbackRestoresEveryVar(t *testing.T) {
 }
 
 func TestUpgradeVarsMidEditFailureRestoresFromSidecar(t *testing.T) {
-	// The SECOND edit fails (IMG_TAG, after DB_TAG was rewritten): .env is
-	// restored from the sidecar — BOTH variables back — and the flow aborts
-	// before pull/up.
-	f := multiVarRunner().expect(sedCmd, result(1, "", "sed: cannot rename"))
+	// The SECOND edit fails (IMG_TAG_DB, after IMG_TAG was rewritten): .env
+	// is restored from the sidecar — BOTH variables back — and the flow
+	// aborts before pull/up.
+	f := multiVarRunner().expect(dbSedCmd, result(1, "", "sed: cannot rename"))
 	res := UpgradeVars(context.Background(), f, testCfg(), "web", multiVars)
 	if res.State != StateError {
 		t.Fatalf("State = %v, want error", res.State)
 	}
 	for _, want := range []string{
-		"rewrite IMG_TAG in containers/web/.env failed with exit code 1",
-		".env restored to DB_TAG=16.4, IMG_TAG=1.2.3 from the rollback sidecar (which is kept for the retry)",
+		"rewrite IMG_TAG_DB in containers/web/.env failed with exit code 1",
+		".env restored to IMG_TAG=1.2.3, IMG_TAG_DB=16.4 from the rollback sidecar (which is kept for the retry)",
 	} {
 		if !strings.Contains(res.Detail, want) {
 			t.Errorf("Detail %q missing %q", res.Detail, want)
@@ -217,19 +218,27 @@ func TestUpgradeVarsMidEditFailureRestoresFromSidecar(t *testing.T) {
 			t.Errorf("the sidecar rm ran after a mid-edit failure (sidecar kept for the retry)")
 		}
 	}
-	wantTail := []string{grepCmd, sedCmd, restoreCmd}
+	wantTail := []string{dbGrepCmd, dbSedCmd, restoreCmd}
 	if gotTail := f.ran[len(f.ran)-3:]; !reflect.DeepEqual(gotTail, wantTail) {
 		t.Errorf("command tail = %v, want %v", gotTail, wantTail)
 	}
 
 	// The FIRST edit failing is the same story: nothing further is edited,
 	// .env restored, loud error.
-	f2 := multiVarRunner().expect(dbSedCmd, result(1, "", "sed: cannot rename"))
+	f2 := multiVarRunner().expect(sedCmd, result(1, "", "sed: cannot rename"))
 	res2 := UpgradeVars(context.Background(), f2, testCfg(), "web", multiVars)
 	if res2.State != StateError {
 		t.Fatalf("first-edit failure: State = %v, want error", res2.State)
 	}
-	wantTail2 := []string{dbGrepCmd, dbSedCmd, restoreCmd}
+	for _, want := range []string{
+		"rewrite IMG_TAG in containers/web/.env failed with exit code 1",
+		".env restored to IMG_TAG=1.2.3, IMG_TAG_DB=16.4 from the rollback sidecar (which is kept for the retry)",
+	} {
+		if !strings.Contains(res2.Detail, want) {
+			t.Errorf("first-edit failure Detail %q missing %q", res2.Detail, want)
+		}
+	}
+	wantTail2 := []string{grepCmd, sedCmd, restoreCmd}
 	if gotTail := f2.ran[len(f2.ran)-3:]; !reflect.DeepEqual(gotTail, wantTail2) {
 		t.Errorf("first-edit failure tail = %v, want %v", gotTail, wantTail2)
 	}
@@ -237,7 +246,7 @@ func TestUpgradeVarsMidEditFailureRestoresFromSidecar(t *testing.T) {
 
 func TestUpgradeVarsMidEditRestoreFailureWarns(t *testing.T) {
 	f := multiVarRunner().
-		expect(sedCmd, result(1, "", "sed: cannot rename")).
+		expect(dbSedCmd, result(1, "", "sed: cannot rename")).
 		expect(restoreCmd, result(1, "", "cp: cannot stat"))
 	res := UpgradeVars(context.Background(), f, testCfg(), "web", multiVars)
 	if !strings.Contains(res.Detail, "restoring .env from the sidecar failed too") {
@@ -245,14 +254,35 @@ func TestUpgradeVarsMidEditRestoreFailureWarns(t *testing.T) {
 	}
 }
 
+func TestUpgradeVarsNonConventionVarRefusedWithZeroCommands(t *testing.T) {
+	// The IMG_TAG* naming convention gate (ADR-0003 amended 2026-12-08): a
+	// VAR=TAG request for a variable outside the convention — an image NAME
+	// like IMG_NAME_DB, a port, a setting — is refused BEFORE any remote
+	// command with the exact refusal message. Tracking an image-NAME var
+	// would manufacture permanent false drift (an IMG_NAME value never
+	// matches a tag suffix), so upgrades are restricted to IMG_TAG* vars.
+	f := newFakeRunner()
+	res := UpgradeVars(context.Background(), f, testCfg(), "web",
+		map[string]string{"IMG_NAME_DB": "postgres"})
+	if res.State != StateError {
+		t.Fatalf("State = %v, want error", res.State)
+	}
+	if want := `refusing to upgrade: variable "IMG_NAME_DB" is not a ctmgr-managed tag variable (naming convention: IMG_TAG or IMG_TAG_<SOMETHING>); nothing was changed`; res.Detail != want {
+		t.Errorf("Detail = %q, want the exact non-convention refusal %q", res.Detail, want)
+	}
+	if len(f.ran) != 0 {
+		t.Errorf("ran %v, want zero commands (preflight refusal)", f.ran)
+	}
+}
+
 func TestUpgradeVarsPreflightCharsetErrorsRunZeroCommands(t *testing.T) {
 	for name, vars := range map[string]map[string]string{
 		"bad var name (dash)":      {"IMG_TAG": "1.3.0", "DB-TAG": "16.5"},
 		"bad var name (dot)":       {"IMG_TAG": "1.3.0", "DB.TAG": "16.5"},
-		"bad tag (space)":          {"IMG_TAG": "1.3 0", "DB_TAG": "16.5"},
-		"bad tag (digest)":         {"IMG_TAG": "1.3.0", "DB_TAG": "sha256:abc"},
-		"bad tag (empty)":          {"IMG_TAG": "1.3.0", "DB_TAG": ""},
-		"bad var name (semicolon)": {"I;M": "1.3 0", "DB_TAG": "16.5"},
+		"bad tag (space)":          {"IMG_TAG": "1.3 0", "IMG_TAG_DB": "16.5"},
+		"bad tag (digest)":         {"IMG_TAG": "1.3.0", "IMG_TAG_DB": "sha256:abc"},
+		"bad tag (empty)":          {"IMG_TAG": "1.3.0", "IMG_TAG_DB": ""},
+		"bad var name (semicolon)": {"I;M": "1.3 0", "IMG_TAG_DB": "16.5"},
 	} {
 		f := newFakeRunner()
 		res := UpgradeVars(context.Background(), f, testCfg(), "web", vars)
@@ -278,8 +308,9 @@ func TestUpgradeVarsPreflightCharsetErrorsRunZeroCommands(t *testing.T) {
 }
 
 func TestUpgradeVarsMissingVariableRunsZeroEdits(t *testing.T) {
-	// The .env declares IMG_TAG but not DB_TAG: loud "nothing to upgrade",
-	// and the flow stops right after the read (no snapshot, no edits).
+	// The .env declares IMG_TAG but not IMG_TAG_DB: loud "nothing to
+	// upgrade", and the flow stops right after the read (no snapshot, no
+	// edits).
 	f := newFakeRunner().
 		expect(probeCmd, result(0, "compose.yml\n", "")).
 		expect(catCmd, result(0, "IMG_TAG=1.2.3\n", ""))
@@ -288,7 +319,7 @@ func TestUpgradeVarsMissingVariableRunsZeroEdits(t *testing.T) {
 	if res.State != StateError {
 		t.Fatalf("State = %v, want error", res.State)
 	}
-	if want := "stack has no DB_TAG; nothing to upgrade (no DB_TAG assignment found in containers/web/.env)"; !strings.Contains(res.Detail, want) {
+	if want := "stack has no IMG_TAG_DB; nothing to upgrade (no IMG_TAG_DB assignment found in containers/web/.env)"; !strings.Contains(res.Detail, want) {
 		t.Errorf("Detail %q missing the missing-variable message", res.Detail)
 	}
 	if want := []string{probeCmd, catCmd}; !reflect.DeepEqual(f.ran, want) {
@@ -297,25 +328,26 @@ func TestUpgradeVarsMissingVariableRunsZeroEdits(t *testing.T) {
 }
 
 func TestUpgradeVarsCurrentTagCharsetGate(t *testing.T) {
-	// A digest-pinned DB_TAG in the .env cannot be upgraded: the current-
-	// value gate fires before anything is changed, naming the variable.
+	// A digest-pinned IMG_TAG_DB in the .env cannot be upgraded: the
+	// current-value gate fires before anything is changed, naming the
+	// variable.
 	f := newFakeRunner().
 		expect(probeCmd, result(0, "compose.yml\n", "")).
-		expect(catCmd, result(0, "DB_TAG=sha256:deadbeef\nIMG_TAG=1.2.3\n", ""))
+		expect(catCmd, result(0, "IMG_TAG=1.2.3\nIMG_TAG_DB=sha256:deadbeef\n", ""))
 
 	res := UpgradeVars(context.Background(), f, testCfg(), "web", multiVars)
 	if res.State != StateError {
 		t.Fatalf("State = %v, want error", res.State)
 	}
 	for _, want := range []string{
-		`the current DB_TAG "sha256:deadbeef" is not a valid tag`,
+		`the current IMG_TAG_DB "sha256:deadbeef" is not a valid tag`,
 		"fix the .env manually first",
 	} {
 		if !strings.Contains(res.Detail, want) {
 			t.Errorf("Detail %q missing %q", res.Detail, want)
 		}
 	}
-	if res.From != "DB_TAG=sha256:deadbeef, IMG_TAG=1.2.3" {
+	if res.From != "IMG_TAG=1.2.3, IMG_TAG_DB=sha256:deadbeef" {
 		t.Errorf("From = %q, want the current per-var rendering", res.From)
 	}
 	if want := []string{probeCmd, catCmd}; !reflect.DeepEqual(f.ran, want) {
@@ -348,7 +380,7 @@ func TestUpgradeVarsPullFailureRestoresAndCleansUp(t *testing.T) {
 		t.Fatalf("State = %v, want error", res.State)
 	}
 	for _, want := range []string{
-		"pull failed — .env restored to DB_TAG=16.4, IMG_TAG=1.2.3, sidecar removed; stack untouched (old containers still running)",
+		"pull failed — .env restored to IMG_TAG=1.2.3, IMG_TAG_DB=16.4, sidecar removed; stack untouched (old containers still running)",
 		"manifest for postgres:16.5 not found",
 	} {
 		if !strings.Contains(res.Detail, want) {
@@ -360,7 +392,7 @@ func TestUpgradeVarsPullFailureRestoresAndCleansUp(t *testing.T) {
 			t.Errorf("command %q ran after a failed pull", cmd)
 		}
 	}
-	wantTail := []string{sedCmd, pullCmd, restoreCmd, rmCmd}
+	wantTail := []string{dbSedCmd, pullCmd, restoreCmd, rmCmd}
 	if gotTail := f.ran[len(f.ran)-4:]; !reflect.DeepEqual(gotTail, wantTail) {
 		t.Errorf("command tail = %v, want %v", gotTail, wantTail)
 	}
@@ -385,7 +417,8 @@ func TestUpgradeVarsFallbackHeuristic(t *testing.T) {
 
 func TestUpgradeVarsFallbackHeuristicFails(t *testing.T) {
 	// The fallback heuristic AND no running image for either requested tag:
-	// verification failure naming both missing tags.
+	// verification failure naming both missing tags (in sorted-var order:
+	// IMG_TAG's 1.3.0 first, IMG_TAG_DB's 16.5 second).
 	f := multiVarRunner().
 		expect(imagesCmd, result(1, "", "unknown flag: --images")).
 		expect(psCmd, result(0, psJSON("redis:7"), ""))
@@ -394,7 +427,7 @@ func TestUpgradeVarsFallbackHeuristicFails(t *testing.T) {
 	if res.State != StateError {
 		t.Fatalf("State = %v, want error", res.State)
 	}
-	if !strings.Contains(res.Detail, "no running image ends in :16.5,1.3.0") {
+	if !strings.Contains(res.Detail, "no running image ends in :1.3.0,16.5") {
 		t.Errorf("Detail %q missing the fallback failure cause", res.Detail)
 	}
 	for _, cmd := range f.ran {
