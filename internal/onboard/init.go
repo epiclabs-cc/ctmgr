@@ -198,8 +198,18 @@ func InitConfig(path, hostName string, cfg config.Config, prompt func(label, def
 // are named by, so repromptOffendingField's matching keeps pointing at the
 // same prompt. The hosts: map key itself is swapped for the field-free
 // "host" prefix; the rest of the message (and its actionable fix text) is
-// carried through untouched.
+// carried through untouched. Typed FieldErrors are rewritten in BOTH halves
+// — Field ("hosts.<name>.address" → "host.address") and text — so the
+// re-prompt routing keeps its exact-field match; untyped errors keep the
+// plain text rewrite.
 func legacyShapeError(shapeErr error, hostName string) error {
+	var fe *config.FieldError
+	if errors.As(shapeErr, &fe) {
+		return &config.FieldError{
+			Field: strings.ReplaceAll(fe.Field, "hosts."+hostName+".", "host."),
+			Err:   errors.New(strings.ReplaceAll(fe.Err.Error(), "hosts."+hostName+".", "host.")),
+		}
+	}
 	return errors.New(strings.ReplaceAll(shapeErr.Error(), "hosts."+hostName+".", "host."))
 }
 
@@ -288,24 +298,48 @@ func fillEmptyFields(cfg *config.Config, prompt func(label, def string) (string,
 
 // repromptOffendingField maps a ValidateShape error back to its field and
 // re-prompts exactly that one (even when it already has a value, so the user
-// can fix it).
+// can fix it). Routing: a typed FieldError (L7) names the offending field
+// exactly, so it is matched against the prompt fields by exact Field — a
+// message that happens to MENTION another field's path (e.g. the @-form
+// address error points at host.user in its fix text) can no longer misroute
+// the re-prompt. Only when the error carries NO FieldError does the old
+// substring match apply (it covers the non-FieldError paths, e.g. backup
+// schema errors).
 func repromptOffendingField(cfg *config.Config, shapeErr error, prompt func(label, def string) (string, error)) error {
+	var fe *config.FieldError
+	if errors.As(shapeErr, &fe) {
+		for _, f := range promptFields {
+			if f.name != fe.Field {
+				continue
+			}
+			return repromptField(cfg, f, fe, prompt)
+		}
+		// The offending field is typed but has no prompt of its own (e.g. a
+		// host-name error): fall through to the generic refusal below —
+		// guessing via substring would re-prompt the wrong field.
+		return fmt.Errorf("invalid config: %w", shapeErr)
+	}
 	for _, f := range promptFields {
 		if !strings.Contains(shapeErr.Error(), f.name) {
 			continue
 		}
-		def, err := f.def()
-		if err != nil {
-			return fmt.Errorf("%s: %w", f.name, err)
-		}
-		v, err := ask(prompt, f.label+" — "+shapeErr.Error(), def)
-		if err != nil {
-			return err
-		}
-		*f.getSet(cfg) = v
-		return nil
+		return repromptField(cfg, f, shapeErr, prompt)
 	}
 	return fmt.Errorf("invalid config: %w", shapeErr)
+}
+
+// repromptField prompts for one promptable field and stores the answer.
+func repromptField(cfg *config.Config, f field, shapeErr error, prompt func(label, def string) (string, error)) error {
+	def, err := f.def()
+	if err != nil {
+		return fmt.Errorf("%s: %w", f.name, err)
+	}
+	v, err := ask(prompt, f.label+" — "+shapeErr.Error(), def)
+	if err != nil {
+		return err
+	}
+	*f.getSet(cfg) = v
+	return nil
 }
 
 // ask prompts once and normalizes the answer: surrounding whitespace is

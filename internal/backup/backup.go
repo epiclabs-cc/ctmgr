@@ -3,6 +3,8 @@ package backup
 import (
 	"compress/gzip"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"os"
@@ -66,6 +68,30 @@ type Result struct {
 // [A-Za-z0-9._-]+ is rejected up front. It mirrors config's stacks-map-key
 // rule so both layers agree.
 var stackNameRe = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
+
+// claimCollisionMsg is the message the remote claim command echoes when the
+// ln lost the atomic race because the final tarball name already exists
+// (EEXIST). It is the contract between the remote shell branch and this
+// package: the Go side keys on it to tell a same-minute collision apart
+// from any other staging-claim failure (which gets its own loud error).
+const claimCollisionMsg = "backup already exists for this minute"
+
+// newPartToken generates the unique staging token for one backup
+// invocation: 8 lowercase hex chars from crypto/rand (no new dependency).
+// One token per backup invocation — NOT one per remote command — because
+// each r.Run is a fresh remote session, so the remote shell's $$ would
+// expand to a DIFFERENT PID in every command (tar would stage
+// part.<PID-A> while the ln claims part.<PID-B> — never matching, every
+// backup misreporting a collision). A package-level variable so tests can
+// pin it, mirroring naming.go's `now`; the token is inert in a file name
+// by construction ([0-9a-f]{8}).
+var newPartToken = func() (string, error) {
+	var b [4]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b[:]), nil
+}
 
 // backupSpec is the resolved, validated backup policy for one stack: the
 // shared preflight both modes run before any remote command is issued.
@@ -216,9 +242,12 @@ const recoveryTimeout = 2 * time.Minute
 //     error (a stopped stack is never left behind silently, ADR-0004);
 //     that recovery runs on an independent, 2-minute-bounded context that
 //     survives caller-context cancellation (see recoveryTimeout);
-//  5. `docker compose up -d`, then 6. `docker compose ps` must report at
-//     least one running container. One failed attempt (a failed up, or a
-//     ps that reports nothing) buys ONE automatic retry; still failing →
+//  5. `docker compose up -d`, then 6. `docker compose ps -a` must report at
+//     least one container whose State is "running" (M5.2 review L5: counting
+//     ps objects was not enough — a crash-looping container is still LISTED
+//     by compose while restarting, and must not verify). One failed attempt
+//     (a failed up, or a ps with no running-state container) buys ONE
+//     automatic retry; still failing →
 //     Result{State: StateStackDown} with a Detail that states STACK MAY BE
 //     DOWN and names the local tarball (the safety net, already pulled and
 //     verified) and the remote copy. The local file is never deleted on
@@ -329,23 +358,33 @@ func runCompose(ctx context.Context, r ssh.Runner, stackDir, composeFile, verb s
 }
 
 // verifyRunning asks compose whether the stack is running again. It reuses
-// core.RunningImages (same command and parsing rules as status); "running"
-// means at least one container reported. Empty output is a verification
+// core.ProjectImages (the ps -a probe — the same command and parsing rules
+// as the status layer) and requires at least one container whose State is
+// "running" (M5.2 review L5): a crash-looping container is still LISTED by
+// `docker compose ps` while it restarts, so counting objects would verify a
+// stack that is not actually up. Empty output — or every container in
+// another state ("restarting", "exited", unknown) — is a verification
 // FAILURE here, not a valid state: a stack that came back with nothing
 // running is exactly the loud failure stop-start exists to catch.
 func verifyRunning(ctx context.Context, r ssh.Runner, stackDir, composeFile string) (bool, error) {
-	imgs, err := core.RunningImages(ctx, r, stackDir, composeFile)
+	states, err := core.ProjectImages(ctx, r, stackDir, composeFile)
 	if err != nil {
 		return false, err
 	}
-	return len(imgs) > 0, nil
+	for _, st := range states {
+		if st.State == "running" {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // restartAndVerify brings the stack back up and verifies it is running: up
-// -d, then ps must report at least one container. A failed up skips the ps
-// (the attempt failed on its own terms) and a ps that reports nothing (or
-// fails) both buy ONE automatic retry; a second failure returns the last
-// cause for the caller's loud stack-down Detail.
+// -d, then ps -a must report at least one container in the "running" state.
+// A failed up skips the ps (the attempt failed on its own terms) and a ps
+// with no running-state container (or a failing ps) both buy ONE automatic
+// retry; a second failure returns the last cause for the caller's loud
+// stack-down Detail.
 //
 // Every attempt runs on an independent context (recoveryTimeout, 2 minutes,
 // via context.WithoutCancel): a caller whose ctx was canceled — SIGINT or a
@@ -409,8 +448,9 @@ func driftAdvisory(ctx context.Context, r ssh.Runner, cfg config.Config, stack s
 }
 
 // remoteFilePath joins remoteDir and a tarball file name into the full
-// remote path every command that touches the file uses (the [ -f ] probe,
-// tar czf, cat, and the retention rm). remoteDir is allowlist-validated by
+// remote path every command that touches the file uses (the tar czf to the
+// staging ".part.<token>" name, the ln claim, the staging rm, cat, and the
+// retention rm). remoteDir is allowlist-validated by
 // config.ValidateRemoteDir and embedded UNQUOTED (tilde expansion intact —
 // see tarPullRetain); the name is built locally from sanitized/allowlisted
 // parts, and callers QuotePOSIX-quote it whenever it is remote-derived.
@@ -419,15 +459,27 @@ func remoteFilePath(remoteDir, name string) string {
 }
 
 // tarPullRetain is the shared core of both backup modes: read the container
-// host's hostname, ensure the remote backup dir exists, refuse a same-minute
-// name collision, tar the stack directory remotely, pull the tarball through
-// Stream, verify the full gzip stream (the trailer's CRC/ISIZE included,
-// matching ADR-0010's claim), then enforce retention — remote first
-// (pruneRemote), then the local pulled copies when keep_local opted into
-// pruning (pruneLocal). Errors are loud and carry the stack prefix;
+// host's hostname, ensure the remote backup dir exists, tar the stack
+// directory remotely to a unique staging ("part") file, claim the final
+// tarball name with an atomic `ln` — a same-minute collision fails loudly
+// instead of overwriting, and the claim is race-free where the old
+// `[ -f ]` probe was TOCTOU-racy (M5.2 review L4) — then pull the tarball
+// through Stream, verify the full gzip stream (the trailer's CRC/ISIZE
+// included, matching ADR-0010's claim), and enforce retention — remote
+// first (pruneRemote), then the local pulled copies when keep_local opted
+// into pruning (pruneLocal). Errors are loud and carry the stack prefix;
 // retention hiccups are warnings on the outcome, never errors.
 func tarPullRetain(ctx context.Context, r ssh.Runner, spec backupSpec) (tarOutcome, error) {
 	stack := spec.stack
+
+	// The staging token FIRST — one per invocation (see the part file below
+	// for why it cannot be per-command) — so a generator failure aborts
+	// before ANY remote command, not after the mkdir has already mutated
+	// the remote host.
+	token, err := newPartToken()
+	if err != nil {
+		return tarOutcome{}, fmt.Errorf("backup %s: cannot generate the staging token: %w", stack, err)
+	}
 
 	// Remote hostname — untrusted output, sanitized before it reaches a
 	// name; the (already sanitized) address is the fallback.
@@ -465,29 +517,96 @@ func tarPullRetain(ctx context.Context, r ssh.Runner, spec backupSpec) (tarOutco
 	name := TarballName(hostname, stack, now().In(spec.loc), spec.tz)
 	file := remoteFilePath(remoteDir, name)
 
-	// Per-minute collision: `[ -f ]` is true when a backup with this name
-	// already exists. Refuse loudly instead of silently overwriting (or
-	// racing a concurrent backup of the same minute).
-	probe, err := r.Run(ctx, "[ -f "+file+" ]")
-	if err != nil {
-		return tarOutcome{}, fmt.Errorf("backup %s: cannot check for an existing tarball: %w", stack, err)
-	}
-	if probe.ExitCode == 0 {
-		return tarOutcome{}, fmt.Errorf("backup %s: %s already exists: backup already exists for this minute; retry in a minute", stack, name)
-	}
+	// The staging ("part") file: tar writes here first, and only a winning
+	// claim below links it to the final name (M5.2 review L4). The suffix is
+	// a Go-generated unique token (newPartToken, crypto/rand — generated at
+	// the top of this function), consistent across every command of this
+	// invocation: each r.Run is a fresh remote session, so the remote
+	// shell's $$ is unusable — it would expand to a different PID per
+	// command and the tar's part name would never match the ln's (caught by
+	// the Docker integration suite before release). Concurrent runs tar to
+	// distinct part names and cannot clobber each other's staging file. The
+	// part name is built from the same sanitized/allowlisted parts as file
+	// plus the inert ".part.<token>" suffix, so it is inert by construction
+	// too. The part name never escapes this function: every failure path
+	// removes it — synchronously inside the remote ln command's failure
+	// branches on the failed-claim paths, best-effort from here on the other
+	// paths — before the error is returned.
+	part := file + ".part." + token
+	rmPart := "rm -f " + part
 
 	// tar runs inside a subshell with umask 077: the tarball holds plaintext
 	// secrets (ADR-0004), and the REMOTE copy must be 0600 in a 0700 dir too
 	// — the remote umask is typically 0022, which would leave it 0644 in a
 	// 0755 dir (CWE-732). The local pull writes 0600 explicitly; this is the
 	// remote half of the same contract. remote_dir is allowlist-validated
-	// (safe unquoted per ADR-0010); the -C path is QuotePOSIX'd.
-	tarRes, err := r.Run(ctx, "(umask 077; tar czf "+file+" -C "+ssh.QuotePOSIX(spec.stacksDir+"/"+stack)+" .)")
+	// (safe unquoted per ADR-0010); the -C path is QuotePOSIX'd. Tar goes to
+	// the PART name, not the final one: a failed tar leaves at most a partial
+	// staging file, which the best-effort rm removes — it can never leave a
+	// partial file wearing the final tarball's name.
+	tarRes, err := r.Run(ctx, "(umask 077; tar czf "+part+" -C "+ssh.QuotePOSIX(spec.stacksDir+"/"+stack)+" .)")
 	if err != nil {
+		_, _ = r.Run(ctx, rmPart) // best-effort: the part file must not escape
 		return tarOutcome{}, fmt.Errorf("backup %s: tar failed: %w", stack, err)
 	}
 	if tarRes.ExitCode != 0 {
+		_, _ = r.Run(ctx, rmPart) // best-effort: the part file must not escape
 		return tarOutcome{}, fmt.Errorf("backup %s: tar failed (exit %d): %s", stack, tarRes.ExitCode, strings.TrimSpace(tarRes.Stderr))
+	}
+
+	// Atomic same-minute claim — replaces the old `[ -f ]` probe, which was
+	// TOCTOU-racy: two concurrent runs could both pass the probe and the
+	// second tar would silently overwrite the first's tarball. `ln` fails
+	// with EEXIST when the final name already exists, making the
+	// check-and-claim ONE atomic step: both runs tar to their own distinct
+	// part names (one Go-generated token per invocation — see part above),
+	// and exactly ONE ln wins. On a lost claim, the failure branch checks
+	// `[ -f <final> ]` to tell the two failure kinds apart — an EEXIST
+	// collision ("backup already exists for this minute", the familiar loud
+	// error) vs any OTHER ln failure ("staging claim failed", a staging
+	// failure that must abort loudly BEFORE the pull, consistent with the
+	// staging-cleanup-failure-is-loud rule) — and both branches remove the
+	// part file and exit 1. A transport failure on the ln itself gets the
+	// same best-effort part cleanup before its own loud error — on the happy
+	// path the part link is dropped right after (the final name keeps the
+	// inode), so no failure leaves a staging file behind.
+	lnCmd := "ln " + part + " " + file + " 2>/dev/null || { if [ -f " + file + " ]; then " + rmPart + "; echo " + ssh.QuotePOSIX(claimCollisionMsg) + "; exit 1; fi; " + rmPart + "; echo " + ssh.QuotePOSIX("staging claim failed") + "; exit 1; }"
+	lnRes, err := r.Run(ctx, lnCmd)
+	if err != nil {
+		_, _ = r.Run(ctx, rmPart) // best-effort: the claim may not have run at all
+		return tarOutcome{}, fmt.Errorf("backup %s: cannot claim %s: %w", stack, name, err)
+	}
+	if lnRes.ExitCode != 0 {
+		// The ln lost the claim or could not link at all: its failure branch
+		// already removed the part file remotely — nothing local or remote
+		// to clean here. The branch's own echo says which failure it was.
+		if strings.Contains(lnRes.Stdout, claimCollisionMsg) {
+			return tarOutcome{}, fmt.Errorf("backup %s: %s already exists: %s; retry in a minute", stack, name, claimCollisionMsg)
+		}
+		cause := strings.TrimSpace(lnRes.Stdout)
+		if cause == "" {
+			cause = strings.TrimSpace(lnRes.Stderr)
+		}
+		if cause == "" {
+			cause = fmt.Sprintf("exit %d", lnRes.ExitCode)
+		}
+		return tarOutcome{}, fmt.Errorf("backup %s: staging claim for %s failed: %s (no local copy was pulled)", stack, name, cause)
+	}
+
+	// The claim won: the final name now shares the part file's inode. Drop
+	// the part link — a hard link, so the final name keeps the inode and the
+	// complete tarball. A failure here is loud (not a warning): a lingering
+	// staging file would defeat the no-part-escapes invariant this flow
+	// exists for, and no local copy has been pulled yet, so aborting is
+	// cheap — the remote final tarball is left in place, like every other
+	// post-tar failure.
+	rmRes, err := r.Run(ctx, rmPart)
+	if err != nil {
+		return tarOutcome{}, fmt.Errorf("backup %s: claimed %s but could not remove the staging file: %w (the remote tarball is complete and left in place; no local copy was pulled)", stack, name, err)
+	}
+	if rmRes.ExitCode != 0 {
+		return tarOutcome{}, fmt.Errorf("backup %s: claimed %s but could not remove the staging file (exit %d): %s (the remote tarball is complete and left in place; no local copy was pulled)",
+			stack, name, rmRes.ExitCode, strings.TrimSpace(rmRes.Stderr))
 	}
 
 	// Pull through Stream: Run/Result cap stdout at 8 MiB, which would

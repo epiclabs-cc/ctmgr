@@ -513,6 +513,134 @@ func TestInitConfigHostNameRepromptAndBounded(t *testing.T) {
 	})
 }
 
+// TestInitConfigRepromptTargetsAddressField runs the hosts-form bad-address
+// case end to end: the @-form address error's fix text names host.user, but
+// the FieldError's Field says host.address — so the re-prompt must target
+// the ADDRESS prompt (routed via errors.As on Field), never the user prompt.
+func TestInitConfigRepromptTargetsAddressField(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yaml")
+	cfg := fullCfg(dir)
+	cfg.Host.Address = "ops@host.example.com" // invalid @-form; the fix text says "put the user in host.user"
+	prompt, calls := scriptedPrompt(
+		promptRule{
+			match:  func(label string) bool { return strings.Contains(label, `contains "@"`) },
+			answer: "host.example.com",
+		},
+	)
+
+	written, err := InitConfig(path, "default", cfg, prompt)
+	if err != nil {
+		t.Fatalf("InitConfig: %v", err)
+	}
+	if len(*calls) != 1 {
+		t.Fatalf("prompts %v: want exactly one call — the address re-prompt", *calls)
+	}
+	c := (*calls)[0]
+	if !strings.HasPrefix(c.label, "Container host address") {
+		t.Errorf("re-prompt label %q: routed away from the address field", c.label)
+	}
+	// The label carries the error text, which mentions host.user — proof
+	// that routing did not substring-match on that mention.
+	if !strings.Contains(c.label, `put the user in host.user`) {
+		t.Errorf("re-prompt label %q: lost the offending error text", c.label)
+	}
+	body, _ := os.ReadFile(written)
+	if !strings.Contains(string(body), "address: host.example.com") {
+		t.Errorf("written config %q: want the corrected address", body)
+	}
+	if strings.Contains(string(body), "ops@") {
+		t.Errorf("written config %q still carries the invalid address", body)
+	}
+}
+
+// TestRepromptOffendingFieldRoutesOnFieldNotText is the misroute trap
+// inverted: the FieldError's Field says host.user while its TEXT mentions
+// host.address. Exact-Field routing must re-ask the USER prompt.
+func TestRepromptOffendingFieldRoutesOnFieldNotText(t *testing.T) {
+	fe := &config.FieldError{
+		Field: "host.user",
+		Err:   errors.New(`host.user is required: the SSH user to connect as (e.g. "ctmgr"); the user belongs here, not in host.address`),
+	}
+	cfg := config.Config{Host: config.HostConfig{Address: "host.example.com"}}
+	prompt, calls := scriptedPrompt(
+		promptRule{
+			match:  func(label string) bool { return strings.HasPrefix(label, "SSH user") },
+			answer: "ctmgr",
+		},
+	)
+
+	if err := repromptOffendingField(&cfg, fe, prompt); err != nil {
+		t.Fatalf("repromptOffendingField: %v", err)
+	}
+	if len(*calls) != 1 {
+		t.Fatalf("prompts %v: want exactly one call — the user re-prompt", *calls)
+	}
+	if !strings.HasPrefix((*calls)[0].label, "SSH user") {
+		t.Errorf("re-prompt label %q: misrouted off the host.user field", (*calls)[0].label)
+	}
+	if cfg.Host.User != "ctmgr" {
+		t.Errorf("cfg.Host.User = %q, want the re-prompt answer", cfg.Host.User)
+	}
+	if cfg.Host.Address != "host.example.com" {
+		t.Errorf("cfg.Host.Address = %q, want it untouched by the text's host.address mention", cfg.Host.Address)
+	}
+}
+
+// TestRepromptOffendingFieldSubstringFallback proves the fallback still
+// routes for a PLAIN (non-FieldError) error whose text names a prompted
+// field — the path left untyped by the L7 design (backup schema fields &c.).
+func TestRepromptOffendingFieldSubstringFallback(t *testing.T) {
+	plain := errors.New(`host.address is required: the container host to connect to`)
+	cfg := config.Config{}
+	prompt, calls := scriptedPrompt(
+		promptRule{
+			match:  func(label string) bool { return strings.HasPrefix(label, "Container host address") },
+			answer: "host.example.com",
+		},
+	)
+
+	if err := repromptOffendingField(&cfg, plain, prompt); err != nil {
+		t.Fatalf("repromptOffendingField: %v", err)
+	}
+	if len(*calls) != 1 {
+		t.Fatalf("prompts %v: want exactly one call — the substring-matched address prompt", *calls)
+	}
+	if !strings.HasPrefix((*calls)[0].label, "Container host address") {
+		t.Errorf("re-prompt label %q: substring fallback matched the wrong field", (*calls)[0].label)
+	}
+	if cfg.Host.Address != "host.example.com" {
+		t.Errorf("cfg.Host.Address = %q, want the re-prompt answer", cfg.Host.Address)
+	}
+}
+
+// TestRepromptOffendingFieldRefusesUnmatchedField proves a typed error whose
+// Field matches no prompted field (the hosts map key error) takes the
+// generic refusal path WITHOUT prompting — substring guessing would re-ask
+// the wrong field.
+func TestRepromptOffendingFieldRefusesUnmatchedField(t *testing.T) {
+	fe := &config.FieldError{
+		Field: "hosts",
+		Err:   errors.New(`hosts: invalid host name "bad.name"; host names may contain only letters, digits, underscore, dash (they must be file-name-safe and are used in stacks.<host> keys)`),
+	}
+	cfg := config.Config{}
+	prompt, calls := scriptedPrompt() // no rules: any prompt would answer the default
+
+	err := repromptOffendingField(&cfg, fe, prompt)
+	if err == nil {
+		t.Fatal("repromptOffendingField succeeded, want the generic refusal")
+	}
+	if !strings.Contains(err.Error(), "invalid config") {
+		t.Errorf("error %q does not carry the generic refusal", err)
+	}
+	if !strings.Contains(err.Error(), "invalid host name") {
+		t.Errorf("error %q lost the offending error text", err)
+	}
+	if len(*calls) != 0 {
+		t.Errorf("prompts %v: the refusal path must not prompt", *calls)
+	}
+}
+
 // currentUserForTest returns the OS user name the same way the default
 // prompt does, for asserting prompted defaults.
 func currentUserForTest(t *testing.T) string {

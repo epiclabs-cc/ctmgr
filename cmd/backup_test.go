@@ -107,15 +107,18 @@ func backupCfg(t *testing.T) config.Config {
 }
 
 // liveRules is the pattern set the live-tar backup flow needs: hostname,
-// remote dir creation, no name collision, tar, the tarball pull, and
+// remote dir creation, tar to the staging part name, the atomic ln claim
+// (L4: replaces the removed `[ -f ]` probe — the claim always wins here,
+// so no collision), dropping the part link, the tarball pull, and
 // retention. Stacks-specific rules (e.g. a failing tar for one stack) go
 // BEFORE the generic rules — first match wins.
 func liveRules(gz []byte) []patternRule {
 	return []patternRule{
 		{match: prefix("uname -n"), res: ssh.Result{Stdout: "host1\n"}},
 		{match: prefix("[ -d "), res: ssh.Result{}},                    // mkdir remote dir
-		{match: prefix("[ -f "), res: ssh.Result{ExitCode: 1}},         // no name collision
-		{match: contains("tar czf "), res: ssh.Result{}},               // tar succeeds
+		{match: contains("tar czf "), res: ssh.Result{}},               // tar to the part name succeeds
+		{match: prefix("ln "), res: ssh.Result{}},                      // atomic claim: no EEXIST, the ln wins
+		{match: prefix("rm -f "), res: ssh.Result{}},                   // drop the part link (also the best-effort cleanup)
 		{match: prefix("cat ~/backups/"), res: ssh.Result{}, data: gz}, // tarball pull
 		{match: prefix("ls -1 "), res: ssh.Result{}},                   // retention: nothing to prune
 	}
@@ -202,7 +205,7 @@ func TestRunBackupTargetsStackDownExitsOne(t *testing.T) {
 	gz := gzPayload(t)
 	f := &patternRunner{rules: append([]patternRule{
 		{match: prefix("ls -1 'containers'"), res: ssh.Result{Stdout: "web\n"}}, // the drift probe's discovery
-		{match: contains("ps --format json"), res: ssh.Result{}},                // nothing running, ever
+		{match: contains("ps -a --format json"), res: ssh.Result{}},             // nothing running, ever (L5: no running-state container)
 		{match: contains("compose.yml' stop"), res: ssh.Result{}},
 		{match: suffix("up -d"), res: ssh.Result{}},
 		{match: prefix("cat 'containers/"), res: ssh.Result{Stdout: "IMG_TAG=1.0\n"}},

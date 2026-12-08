@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -162,6 +163,40 @@ func testCfg(t *testing.T) config.Config {
 	}
 }
 
+// pinToken pins the package's staging-token generator (backup.go's
+// newPartToken) to tok for the test's duration; t.Cleanup restores the
+// real crypto/rand generator so tests never leak state. Every flow test
+// must pin it: the exact-contract strings above hard-code testToken, and
+// the real generator would produce a different random token per Run.
+func pinToken(t *testing.T, tok string) {
+	t.Helper()
+	orig := newPartToken
+	newPartToken = func() (string, error) { return tok, nil }
+	t.Cleanup(func() { newPartToken = orig })
+}
+
+// Part-name helpers for the dynamic-name tests (fallback hostname,
+// dot-only hostname, Berlin timezone): they build the same commands as the
+// cmdTar/cmdLn/cmdRmPart contract constants, but for an arbitrary tarball
+// name — always carrying the SAME pinned testToken, so the tar/ln/rm
+// triple stays consistent (TestPartTokenConsistency pins that property).
+func partPath(name string) string {
+	return "~/backups/ctmgr/" + name + ".part." + testToken
+}
+
+func tarPartCmd(name string) string {
+	return "(umask 077; tar czf " + partPath(name) + " -C 'containers/web' .)"
+}
+
+func lnClaimCmd(name string) string {
+	final := "~/backups/ctmgr/" + name
+	return "ln " + partPath(name) + " " + final + " 2>/dev/null || { if [ -f " + final + " ]; then rm -f " + partPath(name) + "; echo 'backup already exists for this minute'; exit 1; fi; rm -f " + partPath(name) + "; echo 'staging claim failed'; exit 1; }"
+}
+
+func rmPartCmd(name string) string {
+	return "rm -f " + partPath(name)
+}
+
 // The remote command contract (ADR-0004, ADR-0002/CWE-78 rules):
 //   - remote_dir is allowlisted (config.ValidateRemoteDir: optional leading
 //     ~, then [A-Za-z0-9._/-]+), so it is embedded UNQUOTED on purpose —
@@ -170,13 +205,29 @@ func testCfg(t *testing.T) config.Config {
 //     (hostname), allowlisted (stack), or QuotePOSIX-quoted.
 //
 // The exact strings are the contract; a change here must be deliberate.
+// The tar→ln→rm triple is the atomic same-minute claim (M5.2 review L4):
+// tar writes a unique staging ".part.<token>" name (the token is
+// Go-generated, ONE per backup invocation — pinned to testToken here —
+// because each Run is a fresh remote session, so the remote shell's $$
+// would expand to a different PID per command), `ln` claims the final name
+// atomically (EEXIST when it already exists), and the staging link is
+// dropped on success.
 const (
-	cmdUname = "uname -n"
-	cmdMkdir = "[ -d ~/backups/ctmgr ] || mkdir -m 700 -p ~/backups/ctmgr"
-	cmdProbe = "[ -f ~/backups/ctmgr/host1_web_20261207-0905_UTC.tar.gz ]"
-	cmdTar   = "(umask 077; tar czf ~/backups/ctmgr/host1_web_20261207-0905_UTC.tar.gz -C 'containers/web' .)"
-	cmdCat   = "cat ~/backups/ctmgr/host1_web_20261207-0905_UTC.tar.gz"
-	cmdLs    = "ls -1 ~/backups/ctmgr"
+	testToken = "0a1b2c3d" // the pinned part token: 8 lowercase hex chars
+	cmdUname  = "uname -n"
+	cmdMkdir  = "[ -d ~/backups/ctmgr ] || mkdir -m 700 -p ~/backups/ctmgr"
+	cmdTar    = "(umask 077; tar czf ~/backups/ctmgr/host1_web_20261207-0905_UTC.tar.gz.part." + testToken + " -C 'containers/web' .)"
+	// cmdLn is the atomic claim. The failure branch runs only when the ln
+	// lost the race or could not link at all; it checks `[ -f <final> ]` to
+	// tell the two failure kinds apart — an EEXIST collision (the familiar
+	// loud "backup already exists for this minute") vs any OTHER ln failure
+	// ("staging claim failed", which aborts before the pull) — and both
+	// branches remove the part file remotely and exit 1; the cleanup
+	// travels inside the claim command itself.
+	cmdLn     = "ln ~/backups/ctmgr/host1_web_20261207-0905_UTC.tar.gz.part." + testToken + " ~/backups/ctmgr/host1_web_20261207-0905_UTC.tar.gz 2>/dev/null || { if [ -f ~/backups/ctmgr/host1_web_20261207-0905_UTC.tar.gz ]; then rm -f ~/backups/ctmgr/host1_web_20261207-0905_UTC.tar.gz.part." + testToken + "; echo 'backup already exists for this minute'; exit 1; fi; rm -f ~/backups/ctmgr/host1_web_20261207-0905_UTC.tar.gz.part." + testToken + "; echo 'staging claim failed'; exit 1; }"
+	cmdRmPart = "rm -f ~/backups/ctmgr/host1_web_20261207-0905_UTC.tar.gz.part." + testToken
+	cmdCat    = "cat ~/backups/ctmgr/host1_web_20261207-0905_UTC.tar.gz"
+	cmdLs     = "ls -1 ~/backups/ctmgr"
 )
 
 // gzBytes gzips payload into real gzip bytes: the pull assertions must run
@@ -216,6 +267,7 @@ func assertNoTildeQuoted(t *testing.T, ran []string) {
 
 func TestRunHappyPath(t *testing.T) {
 	pinNow(t, fixedAt)
+	pinToken(t, testToken)
 	cfg := testCfg(t)
 	payload := []byte("hello tarball\n")
 	gz := gzBytes(t, payload)
@@ -223,8 +275,9 @@ func TestRunHappyPath(t *testing.T) {
 	f := newFakeRunner().
 		expect(cmdUname, result(0, "host1\n", "")).
 		expect(cmdMkdir, result(0, "", "")).
-		expect(cmdProbe, result(1, "", "")). // no collision
 		expect(cmdTar, result(0, "", "")).
+		expect(cmdLn, result(0, "", "")). // the atomic claim wins
+		expect(cmdRmPart, result(0, "", "")).
 		expectStream(cmdCat, gz).
 		expect(cmdLs, result(0, "", "")) // retention: nothing to prune
 
@@ -239,10 +292,11 @@ func TestRunHappyPath(t *testing.T) {
 		t.Errorf("Stack = %q, want web", res.Stack)
 	}
 
-	// The exact command sequence is the contract. In particular cmdMkdir
-	// must keep the tilde path UNQUOTED (asserted byte-for-byte above, and
-	// again below over the whole log).
-	wantSeq := []string{cmdUname, cmdMkdir, cmdProbe, cmdTar, cmdCat, cmdLs}
+	// The exact command sequence is the contract: tar to the staging name,
+	// the atomic ln claim, the staging-file removal, then the pull and
+	// retention. In particular cmdMkdir must keep the tilde path UNQUOTED
+	// (asserted byte-for-byte above, and again below over the whole log).
+	wantSeq := []string{cmdUname, cmdMkdir, cmdTar, cmdLn, cmdRmPart, cmdCat, cmdLs}
 	if len(f.ran) != len(wantSeq) {
 		t.Fatalf("ran %v, want %v", f.ran, wantSeq)
 	}
@@ -341,12 +395,13 @@ func TestRunUnknownModeIsLoud(t *testing.T) {
 
 func TestRunTarFailure(t *testing.T) {
 	pinNow(t, fixedAt)
+	pinToken(t, testToken)
 	cfg := testCfg(t)
 	f := newFakeRunner().
 		expect(cmdUname, result(0, "host1\n", "")).
 		expect(cmdMkdir, result(0, "", "")).
-		expect(cmdProbe, result(1, "", "")).
-		expect(cmdTar, result(1, "", "tar: containers/web: Cannot open: No such file or directory"))
+		expect(cmdTar, result(1, "", "tar: containers/web: Cannot open: No such file or directory")).
+		expect(cmdRmPart, result(0, "", "")) // best-effort staging-file cleanup
 
 	res, err := Run(context.Background(), f, cfg, "web")
 	if err == nil {
@@ -366,11 +421,16 @@ func TestRunTarFailure(t *testing.T) {
 		t.Errorf("LocalPath = %q, want empty on the error path", res.LocalPath)
 	}
 
-	// A failed tar means no pull: no cat was ever issued.
+	// A failed tar means no pull: no cat was ever issued. And the part file
+	// never escapes: the best-effort staging cleanup ran after the failed
+	// tar (M5.2 review L4 — the part name is removed on every failure path).
 	for _, c := range f.ran {
 		if strings.HasPrefix(c, "cat ") {
 			t.Errorf("cat issued after tar failure: %q", c)
 		}
+	}
+	if got := countCmd(f.ran, cmdRmPart); got != 1 {
+		t.Errorf("staging-file cleanup issued %d times after the failed tar, want exactly 1", got)
 	}
 	if _, statErr := os.Stat(filepath.Dir(localTarball(cfg))); !os.IsNotExist(statErr) {
 		t.Errorf("local backup dir exists after tar failure (stat err %v), want none", statErr)
@@ -379,12 +439,14 @@ func TestRunTarFailure(t *testing.T) {
 
 func TestRunPullStreamError(t *testing.T) {
 	pinNow(t, fixedAt)
+	pinToken(t, testToken)
 	cfg := testCfg(t)
 	f := newFakeRunner().
 		expect(cmdUname, result(0, "host1\n", "")).
 		expect(cmdMkdir, result(0, "", "")).
-		expect(cmdProbe, result(1, "", "")).
 		expect(cmdTar, result(0, "", "")).
+		expect(cmdLn, result(0, "", "")).
+		expect(cmdRmPart, result(0, "", "")).
 		expectStreamErr(cmdCat, []byte("partial-bytes"), errors.New("connection reset by peer"))
 
 	res, err := Run(context.Background(), f, cfg, "web")
@@ -406,9 +468,16 @@ func TestRunPullStreamError(t *testing.T) {
 	if _, statErr := os.Stat(localTarball(cfg)); !os.IsNotExist(statErr) {
 		t.Errorf("partial local file still exists (stat err %v), want it removed", statErr)
 	}
-	// The remote tarball is untouched: no rm, and retention never started.
+	// The remote tarball is untouched: no retention command AFTER the pull
+	// (the staging-file rm runs BEFORE the pull by design — the claim has
+	// already happened at that point).
+	sawPull := false
 	for _, c := range f.ran {
-		if strings.HasPrefix(c, "rm -f") || strings.HasPrefix(c, "ls -1") {
+		if c == cmdCat {
+			sawPull = true
+			continue
+		}
+		if sawPull && (strings.HasPrefix(c, "rm -f") || strings.HasPrefix(c, "ls -1")) {
 			t.Errorf("retention ran after a failed pull: %q", c)
 		}
 	}
@@ -416,14 +485,16 @@ func TestRunPullStreamError(t *testing.T) {
 
 func TestRunPullExitNonZero(t *testing.T) {
 	pinNow(t, fixedAt)
+	pinToken(t, testToken)
 	cfg := testCfg(t)
 	// cat exits 2 (e.g. the file vanished between tar and cat); bytes may
 	// still have streamed before the failure — they must not survive.
 	f := newFakeRunner().
 		expect(cmdUname, result(0, "host1\n", "")).
 		expect(cmdMkdir, result(0, "", "")).
-		expect(cmdProbe, result(1, "", "")).
 		expect(cmdTar, result(0, "", "")).
+		expect(cmdLn, result(0, "", "")).
+		expect(cmdRmPart, result(0, "", "")).
 		expectStreamRes(cmdCat, []byte("partial-bytes"), result(2, "", "cat: missing file"))
 
 	res, err := Run(context.Background(), f, cfg, "web")
@@ -441,14 +512,30 @@ func TestRunPullExitNonZero(t *testing.T) {
 	}
 }
 
+// TestRunNameCollision pins the atomic same-minute claim (M5.2 review L4).
+//
+// CONCURRENT-RACE PROPERTY: two ctmgr runs starting in the same minute each
+// tar to their OWN staging file — the ".part.$$" suffix carries the remote
+// shell's PID, so the staging names cannot collide — and then both attempt
+// `ln <part> <final>`. ln fails with EEXIST when the final name already
+// exists, so the check-and-claim is ONE atomic kernel step: exactly one run
+// wins the ln and its tarball becomes the final name; the loser's failure
+// branch removes its staging file and exits 1, which surfaces as this loud
+// collision error with no pull and no retention. The atomicity is ln's, not
+// this test's: a fake runner cannot replay true kernel-level concurrency,
+// so the test pins the CONTRACT (claim-or-fail, part cleaned inside the
+// failed claim command, loud error) that makes the real race safe.
 func TestRunNameCollision(t *testing.T) {
 	pinNow(t, fixedAt)
+	pinToken(t, testToken)
 	cfg := testCfg(t)
-	// `[ -f ]` exits 0: a tarball with this minute's name already exists.
+	// The claim's failure branch exits 1 (EEXIST simulated via the canned
+	// exit code): the tarball for this minute already exists.
 	f := newFakeRunner().
 		expect(cmdUname, result(0, "host1\n", "")).
 		expect(cmdMkdir, result(0, "", "")).
-		expect(cmdProbe, result(0, "", ""))
+		expect(cmdTar, result(0, "", "")).
+		expect(cmdLn, result(1, "backup already exists for this minute\n", ""))
 
 	res, err := Run(context.Background(), f, cfg, "web")
 	if err == nil {
@@ -461,15 +548,239 @@ func TestRunNameCollision(t *testing.T) {
 		t.Errorf("err = %v, want the loud collision message", err)
 	}
 
-	// Refusal happens BEFORE any tar: the log must end at the probe.
+	// No pull, no retention after a lost claim.
 	for _, c := range f.ran {
-		if strings.Contains(c, "tar czf") {
-			t.Errorf("tar issued despite a name collision: %q", c)
+		if strings.HasPrefix(c, "cat ") || strings.HasPrefix(c, "ls -1") {
+			t.Errorf("pull/retention ran despite a lost claim: %q", c)
 		}
 	}
-	wantSeq := []string{cmdUname, cmdMkdir, cmdProbe}
+	// The part file never escapes: the cleanup travels INSIDE the failed
+	// claim command (the ln's failure branch rm -f's the part), so no
+	// separate cleanup command was needed after it.
+	if len(f.ran) == 0 || !strings.Contains(f.ran[len(f.ran)-1], "rm -f ") {
+		t.Errorf("claim command %q lacks the in-command part cleanup", f.ran[len(f.ran)-1:])
+	}
+	wantSeq := []string{cmdUname, cmdMkdir, cmdTar, cmdLn}
 	if len(f.ran) != len(wantSeq) {
 		t.Fatalf("ran %v, want exactly %v", f.ran, wantSeq)
+	}
+	for i, c := range wantSeq {
+		if f.ran[i] != c {
+			t.Errorf("command %d = %q, want %q", i, f.ran[i], c)
+		}
+	}
+}
+
+// TestPartTokenConsistency pins the cross-session part-token property the
+// Docker integration suite caught before release (review L4 regression):
+// ONE Go-generated token per backup invocation must be shared by ALL THREE
+// claim commands — tar, ln, rm — because each r.Run is a fresh remote
+// session, so a per-command token (like the remote shell's $$) would make
+// the tar's part name and the ln's part name never match, and every real
+// backup would misreport "backup already exists for this minute". The
+// exact-string fake already enforces this for the pinned token; this test
+// states the property over the whole issued command log explicitly.
+func TestPartTokenConsistency(t *testing.T) {
+	pinNow(t, fixedAt)
+	pinToken(t, testToken)
+	cfg := testCfg(t)
+	gz := gzBytes(t, []byte("z"))
+	f := newFakeRunner().
+		expect(cmdUname, result(0, "host1\n", "")).
+		expect(cmdMkdir, result(0, "", "")).
+		expect(cmdTar, result(0, "", "")).
+		expect(cmdLn, result(0, "", "")).
+		expect(cmdRmPart, result(0, "", "")).
+		expectStream(cmdCat, gz).
+		expect(cmdLs, result(0, "", ""))
+	if _, err := Run(context.Background(), f, cfg, "web"); err != nil {
+		t.Fatalf("Run = error %v, want nil", err)
+	}
+	re := regexp.MustCompile(`\.part\.([0-9a-f]+)`)
+	tokens := map[string]int{}
+	for _, c := range f.ran {
+		for _, m := range re.FindAllStringSubmatch(c, -1) {
+			tokens[m[1]]++
+		}
+	}
+	if len(tokens) != 1 {
+		t.Errorf("staging tokens across the commands = %v, want exactly ONE token shared by tar/ln/rm (a per-command token — e.g. the remote $$ — makes the tar and the ln never match); commands:\n%s", tokens, strings.Join(f.ran, "\n"))
+	}
+	if tokens[testToken] == 0 {
+		t.Errorf("the pinned token %q never appeared across the commands:\n%s", testToken, strings.Join(f.ran, "\n"))
+	}
+}
+
+// TestNewPartTokenDefaultIsCryptoRand: the real (unpinned) generator must
+// produce 8 lowercase hex chars — inert in a file name by construction —
+// and two invocations must differ, the uniqueness concurrent backups'
+// distinct staging names rely on.
+func TestNewPartTokenDefaultIsCryptoRand(t *testing.T) {
+	re := regexp.MustCompile(`^[0-9a-f]{8}$`)
+	seen := map[string]bool{}
+	for range 2 {
+		tok, err := newPartToken()
+		if err != nil {
+			t.Fatalf("newPartToken() = error %v, want nil", err)
+		}
+		if !re.MatchString(tok) {
+			t.Errorf("newPartToken() = %q, want 8 lowercase hex chars", tok)
+		}
+		seen[tok] = true
+	}
+	if len(seen) != 2 {
+		t.Errorf("two newPartToken() calls produced a collision: %v", seen)
+	}
+}
+
+// TestRunTokenGenerationFailureIsLoud: an injected generator failure aborts
+// before ANY remote command — the token is generated at the top of the
+// flow precisely so no remote mutation (the mkdir) happens first.
+func TestRunTokenGenerationFailureIsLoud(t *testing.T) {
+	pinNow(t, fixedAt)
+	orig := newPartToken
+	newPartToken = func() (string, error) { return "", errors.New("getrandom failed") }
+	t.Cleanup(func() { newPartToken = orig })
+	cfg := testCfg(t)
+	f := newFakeRunner()
+
+	res, err := Run(context.Background(), f, cfg, "web")
+	if err == nil || !strings.Contains(err.Error(), "cannot generate the staging token") {
+		t.Fatalf("Run = (%v, %v), want the loud token-generation failure", res, err)
+	}
+	if res.State != StateError {
+		t.Errorf("State = %v, want error", res.State)
+	}
+	if len(f.ran) != 0 {
+		t.Errorf("ran %v, want no commands at all", f.ran)
+	}
+}
+
+// TestRunStagingClaimFailureIsLoud: when the ln fails for any reason OTHER
+// than an EEXIST collision (the final name does not exist — e.g. a missing
+// part file or a permission problem), the claim command's `[ -f ]` check
+// routes it to its own loud "staging claim failed" error, which must abort
+// BEFORE the pull — consistent with the staging-cleanup-failure-is-loud
+// rule — and must never be misreported as a same-minute collision.
+func TestRunStagingClaimFailureIsLoud(t *testing.T) {
+	pinNow(t, fixedAt)
+	pinToken(t, testToken)
+	cfg := testCfg(t)
+	f := newFakeRunner().
+		expect(cmdUname, result(0, "host1\n", "")).
+		expect(cmdMkdir, result(0, "", "")).
+		expect(cmdTar, result(0, "", "")).
+		expect(cmdLn, result(1, "staging claim failed\n", ""))
+
+	res, err := Run(context.Background(), f, cfg, "web")
+	if err == nil {
+		t.Fatal("Run = nil error, want the staging-claim failure")
+	}
+	if res.State != StateError {
+		t.Errorf("State = %v, want error", res.State)
+	}
+	if !strings.Contains(err.Error(), "staging claim for host1_web_20261207-0905_UTC.tar.gz failed") ||
+		strings.Contains(err.Error(), "already exists for this minute") {
+		t.Errorf("err = %v, want the loud staging-claim failure WITHOUT the collision message", err)
+	}
+	if res.LocalPath != "" {
+		t.Errorf("LocalPath = %q, want empty on the staging-claim failure", res.LocalPath)
+	}
+	// No pull, no retention after a failed claim.
+	for _, c := range f.ran {
+		if strings.HasPrefix(c, "cat ") || strings.HasPrefix(c, "ls -1") {
+			t.Errorf("pull/retention ran despite a failed claim: %q", c)
+		}
+	}
+	// The part file never escapes: the cleanup travels INSIDE the failed
+	// claim command (both failure branches rm -f the part), so the flow
+	// ends at the claim.
+	wantSeq := []string{cmdUname, cmdMkdir, cmdTar, cmdLn}
+	if len(f.ran) != len(wantSeq) {
+		t.Fatalf("ran %v, want exactly %v", f.ran, wantSeq)
+	}
+	for i, c := range wantSeq {
+		if f.ran[i] != c {
+			t.Errorf("command %d = %q, want %q", i, f.ran[i], c)
+		}
+	}
+}
+
+// TestRunClaimTransportErrorCleansPart: when the ln claim itself dies on a
+// transport error, the failure branch may never have run remotely — the
+// best-effort staging-file cleanup must still be attempted from here before
+// the loud error (the part name never escapes, M5.2 review L4).
+func TestRunClaimTransportErrorCleansPart(t *testing.T) {
+	pinNow(t, fixedAt)
+	pinToken(t, testToken)
+	cfg := testCfg(t)
+	f := newFakeRunner().
+		expect(cmdUname, result(0, "host1\n", "")).
+		expect(cmdMkdir, result(0, "", "")).
+		expect(cmdTar, result(0, "", "")).
+		expectErr(cmdLn, errors.New("connection reset by peer")).
+		expect(cmdRmPart, result(0, "", "")) // best-effort cleanup attempt
+
+	res, err := Run(context.Background(), f, cfg, "web")
+	if err == nil {
+		t.Fatal("Run = nil error, want the claim failure")
+	}
+	if res.State != StateError {
+		t.Errorf("State = %v, want error", res.State)
+	}
+	if !strings.Contains(err.Error(), "cannot claim host1_web_20261207-0905_UTC.tar.gz") ||
+		!strings.Contains(err.Error(), "connection reset by peer") {
+		t.Errorf("err = %v, want the loud claim failure with the cause", err)
+	}
+	// No pull after a failed claim, and the cleanup was attempted.
+	for _, c := range f.ran {
+		if strings.HasPrefix(c, "cat ") {
+			t.Errorf("pull ran despite a failed claim: %q", c)
+		}
+	}
+	if got := countCmd(f.ran, cmdRmPart); got != 1 {
+		t.Errorf("staging-file cleanup issued %d times, want exactly the one best-effort attempt", got)
+	}
+}
+
+// TestRunStagingCleanupFailureIsLoud: a won claim whose staging-file rm
+// fails aborts before the pull — a lingering ".part.$$" link would defeat
+// the no-part-escapes invariant, and no local copy has been pulled yet, so
+// aborting is cheap and honest.
+func TestRunStagingCleanupFailureIsLoud(t *testing.T) {
+	pinNow(t, fixedAt)
+	pinToken(t, testToken)
+	cfg := testCfg(t)
+	f := newFakeRunner().
+		expect(cmdUname, result(0, "host1\n", "")).
+		expect(cmdMkdir, result(0, "", "")).
+		expect(cmdTar, result(0, "", "")).
+		expect(cmdLn, result(0, "", "")).
+		expect(cmdRmPart, result(1, "", "rm: permission denied"))
+
+	res, err := Run(context.Background(), f, cfg, "web")
+	if err == nil {
+		t.Fatal("Run = nil error, want the staging-cleanup failure")
+	}
+	if res.State != StateError {
+		t.Errorf("State = %v, want error", res.State)
+	}
+	if !strings.Contains(err.Error(), "could not remove the staging file") ||
+		!strings.Contains(err.Error(), "exit 1") ||
+		!strings.Contains(err.Error(), "no local copy was pulled") {
+		t.Errorf("err = %v, want the loud staging-cleanup failure", err)
+	}
+	for _, c := range f.ran {
+		if strings.HasPrefix(c, "cat ") || strings.HasPrefix(c, "ls -1") {
+			t.Errorf("pull/retention ran despite the staging-cleanup failure: %q", c)
+		}
+	}
+	// Nothing was pulled, so nothing exists locally.
+	if res.LocalPath != "" {
+		t.Errorf("LocalPath = %q, want empty on the staging-cleanup failure", res.LocalPath)
+	}
+	if _, statErr := os.Stat(filepath.Dir(localTarball(cfg))); !os.IsNotExist(statErr) {
+		t.Errorf("local backup dir exists despite no pull (stat err %v), want none", statErr)
 	}
 }
 
@@ -478,15 +789,18 @@ func TestRunSanitizesRemoteHostname(t *testing.T) {
 	// thus the commands) sanitized, never raw. A hostname carrying shell
 	// substitution must never appear in any issued command.
 	pinNow(t, fixedAt)
+	pinToken(t, testToken)
 	cfg := testCfg(t)
-	probe := "[ -f ~/backups/ctmgr/htouchtmppwned_web_20261207-0905_UTC.tar.gz ]"
+	tarPart := tarPartCmd("htouchtmppwned_web_20261207-0905_UTC")
+	rmPart := rmPartCmd("htouchtmppwned_web_20261207-0905_UTC")
 	f := newFakeRunner().
 		expect(cmdUname, result(0, "h;$(touch /tmp/pwned)\n", "")).
 		expect(cmdMkdir, result(0, "", "")).
-		expect(probe, result(0, "", "")) // collision ends the flow
+		expect(tarPart, result(1, "", "tar: error")). // fails → ends the flow
+		expect(rmPart, result(0, "", ""))             // best-effort staging cleanup
 
 	if _, err := Run(context.Background(), f, cfg, "web"); err == nil {
-		t.Fatal("Run = nil error, want the (deliberate) collision refusal")
+		t.Fatal("Run = nil error, want the (deliberate) tar failure")
 	}
 	if len(f.ran) == 0 || f.ran[0] != cmdUname {
 		t.Fatalf("ran %v, want uname -n first", f.ran)
@@ -506,14 +820,16 @@ func TestRunHostnameFallbackLocalDirNaming(t *testing.T) {
 	// address) must name BOTH the tarball and the local dir's hostname
 	// level — one source, one sanitizer, dir and filename always agree.
 	pinNow(t, fixedAt)
+	pinToken(t, testToken)
 	cfg := testCfg(t) // address host.example.com:2222 → fallback host-example-com-2222
 	const name = "host-example-com-2222_web_20261207-0905_UTC.tar.gz"
 	gz := gzBytes(t, []byte("z"))
 	f := newFakeRunner().
 		expect(cmdUname, result(0, "  \n", "")). // sanitizes to ""
 		expect(cmdMkdir, result(0, "", "")).
-		expect("[ -f ~/backups/ctmgr/"+name+" ]", result(1, "", "")).
-		expect("(umask 077; tar czf ~/backups/ctmgr/"+name+" -C 'containers/web' .)", result(0, "", "")).
+		expect(tarPartCmd(name), result(0, "", "")).
+		expect(lnClaimCmd(name), result(0, "", "")).
+		expect(rmPartCmd(name), result(0, "", "")).
 		expectStream("cat ~/backups/ctmgr/"+name, gz).
 		expect(cmdLs, result(0, "", ""))
 
@@ -544,14 +860,16 @@ func TestRunDotOnlyHostnameStaysUnderBackupDir(t *testing.T) {
 	// the local dir's hostname level, and the local path stays under
 	// backup.dir with no ".." segment in the cleaned path.
 	pinNow(t, fixedAt)
+	pinToken(t, testToken)
 	cfg := testCfg(t) // address host.example.com:2222 → fallback host-example-com-2222
 	const name = "host-example-com-2222_web_20261207-0905_UTC.tar.gz"
 	gz := gzBytes(t, []byte("z"))
 	f := newFakeRunner().
 		expect(cmdUname, result(0, "..\n", "")).
 		expect(cmdMkdir, result(0, "", "")).
-		expect("[ -f ~/backups/ctmgr/"+name+" ]", result(1, "", "")).
-		expect("(umask 077; tar czf ~/backups/ctmgr/"+name+" -C 'containers/web' .)", result(0, "", "")).
+		expect(tarPartCmd(name), result(0, "", "")).
+		expect(lnClaimCmd(name), result(0, "", "")).
+		expect(rmPartCmd(name), result(0, "", "")).
 		expectStream("cat ~/backups/ctmgr/"+name, gz).
 		expect(cmdLs, result(0, "", ""))
 
@@ -582,6 +900,7 @@ func TestRunTimezoneHonored(t *testing.T) {
 	// timezone: Europe/Berlin (UTC+1 in December) shifts the stamp to 10:05;
 	// every derived command must use the shifted name.
 	pinNow(t, fixedAt)
+	pinToken(t, testToken)
 	cfg := testCfg(t)
 	cfg.Backup.Timezone = "Europe/Berlin"
 	const name = "host1_web_20261207-1005_Europe-Berlin.tar.gz"
@@ -589,8 +908,9 @@ func TestRunTimezoneHonored(t *testing.T) {
 	f := newFakeRunner().
 		expect(cmdUname, result(0, "host1\n", "")).
 		expect(cmdMkdir, result(0, "", "")).
-		expect("[ -f ~/backups/ctmgr/"+name+" ]", result(1, "", "")).
-		expect("(umask 077; tar czf ~/backups/ctmgr/"+name+" -C 'containers/web' .)", result(0, "", "")).
+		expect(tarPartCmd(name), result(0, "", "")).
+		expect(lnClaimCmd(name), result(0, "", "")).
+		expect(rmPartCmd(name), result(0, "", "")).
 		expectStream("cat ~/backups/ctmgr/"+name, gz).
 		expect(cmdLs, result(0, "", ""))
 
@@ -638,6 +958,7 @@ func TestRunHostnameErrors(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			pinNow(t, fixedAt)
+			pinToken(t, testToken)
 			cfg := testCfg(t)
 			f := newFakeRunner()
 			tt.setup(f)
@@ -697,6 +1018,7 @@ func TestRunValidationBeforeAnyCommand(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			pinNow(t, fixedAt)
+			pinToken(t, testToken)
 			cfg := testCfg(t)
 			tt.mutate(&cfg)
 			f := newFakeRunner()
@@ -721,6 +1043,7 @@ func TestRunTruncatedLsIsWarningOnly(t *testing.T) {
 	// A truncated retention listing must never decide deletions — pruning is
 	// skipped with a warning, and the backup itself stays ok.
 	pinNow(t, fixedAt)
+	pinToken(t, testToken)
 	cfg := testCfg(t)
 	gz := gzBytes(t, []byte("z"))
 	ls := result(0, "host1_web_20261201-0900.tar.gz\n", "") // partial data
@@ -728,8 +1051,9 @@ func TestRunTruncatedLsIsWarningOnly(t *testing.T) {
 	f := newFakeRunner().
 		expect(cmdUname, result(0, "host1\n", "")).
 		expect(cmdMkdir, result(0, "", "")).
-		expect(cmdProbe, result(1, "", "")).
 		expect(cmdTar, result(0, "", "")).
+		expect(cmdLn, result(0, "", "")).
+		expect(cmdRmPart, result(0, "", "")).
 		expectStream(cmdCat, gz).
 		expect(cmdLs, ls)
 
@@ -743,8 +1067,16 @@ func TestRunTruncatedLsIsWarningOnly(t *testing.T) {
 	if !strings.Contains(res.Detail, "warning: listing ~/backups/ctmgr was truncated; skipping retention") {
 		t.Errorf("Detail = %q, want the truncated-listing warning", res.Detail)
 	}
+	// The staging-file rm (M5.2 review L4) ran BEFORE the pull, by design.
+	// The invariant here is what the truncated listing must never cause: no
+	// rm AFTER the ls.
+	sawLs := false
 	for _, c := range f.ran {
-		if strings.HasPrefix(c, "rm -f") {
+		if c == cmdLs {
+			sawLs = true
+			continue
+		}
+		if sawLs && strings.HasPrefix(c, "rm -f") {
 			t.Errorf("rm issued from a truncated listing: %q", c)
 		}
 	}
@@ -754,14 +1086,16 @@ func TestRunPruneFailureIsWarningOnly(t *testing.T) {
 	// A failing rm must not fail the already-successful backup; the warning
 	// lands in Detail next to the summary line.
 	pinNow(t, fixedAt)
+	pinToken(t, testToken)
 	cfg := testCfg(t)
 	cfg.Backup.KeepRemote = 1
 	gz := gzBytes(t, []byte("z"))
 	f := newFakeRunner().
 		expect(cmdUname, result(0, "host1\n", "")).
 		expect(cmdMkdir, result(0, "", "")).
-		expect(cmdProbe, result(1, "", "")).
 		expect(cmdTar, result(0, "", "")).
+		expect(cmdLn, result(0, "", "")).
+		expect(cmdRmPart, result(0, "", "")).
 		expectStream(cmdCat, gz).
 		expect(cmdLs, result(0, "host1_web_20261201-0900.tar.gz\nhost1_web_20261207-0905_UTC.tar.gz\n", "")).
 		expect("rm -f ~/backups/ctmgr/'host1_web_20261201-0900.tar.gz'", result(1, "", "rm: permission denied"))
@@ -818,6 +1152,7 @@ func TestRunLocalRetentionPrunesBeforeSummary(t *testing.T) {
 	// (3 of ours), pruning removes the OLDEST seed, and the summary reports
 	// the POST-prune count — "2 tarball(s)", not 3.
 	pinNow(t, fixedAt)
+	pinToken(t, testToken)
 	cfg := testCfg(t)
 	cfg.Backup.KeepLocal = 2
 	seeds := seedLocalTarballs(t, cfg,
@@ -828,8 +1163,9 @@ func TestRunLocalRetentionPrunesBeforeSummary(t *testing.T) {
 	f := newFakeRunner().
 		expect(cmdUname, result(0, "host1\n", "")).
 		expect(cmdMkdir, result(0, "", "")).
-		expect(cmdProbe, result(1, "", "")).
 		expect(cmdTar, result(0, "", "")).
+		expect(cmdLn, result(0, "", "")).
+		expect(cmdRmPart, result(0, "", "")).
 		expectStream(cmdCat, gz).
 		expect(cmdLs, result(0, "", "")) // remote retention: nothing to prune
 
@@ -856,7 +1192,7 @@ func TestRunLocalRetentionPrunesBeforeSummary(t *testing.T) {
 	}
 	// Local pruning is pure filesystem work: the command sequence must be
 	// exactly the remote flow — no extra SSH commands for the local prune.
-	wantSeq := []string{cmdUname, cmdMkdir, cmdProbe, cmdTar, cmdCat, cmdLs}
+	wantSeq := []string{cmdUname, cmdMkdir, cmdTar, cmdLn, cmdRmPart, cmdCat, cmdLs}
 	if len(f.ran) != len(wantSeq) {
 		t.Fatalf("ran %v, want exactly %v", f.ran, wantSeq)
 	}
@@ -872,6 +1208,7 @@ func TestRunLocalRetentionZeroKeepsEverything(t *testing.T) {
 	// the fresh pull all survive, and the summary reports all of them — the
 	// v0.1.x posture, preserved unless pruning is explicitly opted into.
 	pinNow(t, fixedAt)
+	pinToken(t, testToken)
 	cfg := testCfg(t)
 	cfg.Backup.KeepLocal = 0
 	seeds := seedLocalTarballs(t, cfg,
@@ -883,8 +1220,9 @@ func TestRunLocalRetentionZeroKeepsEverything(t *testing.T) {
 	f := newFakeRunner().
 		expect(cmdUname, result(0, "host1\n", "")).
 		expect(cmdMkdir, result(0, "", "")).
-		expect(cmdProbe, result(1, "", "")).
 		expect(cmdTar, result(0, "", "")).
+		expect(cmdLn, result(0, "", "")).
+		expect(cmdRmPart, result(0, "", "")).
 		expectStream(cmdCat, gz).
 		expect(cmdLs, result(0, "", ""))
 
@@ -971,14 +1309,16 @@ func TestRunRejectsTruncatedPull(t *testing.T) {
 	// post-pull verification loudly, remove the local file, and never run
 	// retention — a mangled tarball must never be called a good backup.
 	pinNow(t, fixedAt)
+	pinToken(t, testToken)
 	cfg := testCfg(t)
 	gz := gzBytes(t, []byte("hello tarball\n"))
 
 	f := newFakeRunner().
 		expect(cmdUname, result(0, "host1\n", "")).
 		expect(cmdMkdir, result(0, "", "")).
-		expect(cmdProbe, result(1, "", "")).
 		expect(cmdTar, result(0, "", "")).
+		expect(cmdLn, result(0, "", "")).
+		expect(cmdRmPart, result(0, "", "")).
 		expectStream(cmdCat, truncatedGz(t, gz)) // pull "succeeds", bytes are cut
 
 	res, err := Run(context.Background(), f, cfg, "web")
@@ -1003,13 +1343,13 @@ func TestRunRejectsTruncatedPull(t *testing.T) {
 		t.Errorf("partial local file still exists (stat err %v), want it removed", statErr)
 	}
 	// The flow must stop at the cat: no retention commands after a failed
-	// verification.
-	wantSeq := []string{cmdUname, cmdMkdir, cmdProbe, cmdTar, cmdCat}
+	// verification (the staging-file rm runs BEFORE the pull, by design).
+	wantSeq := []string{cmdUname, cmdMkdir, cmdTar, cmdLn, cmdRmPart, cmdCat}
 	if len(f.ran) != len(wantSeq) {
 		t.Fatalf("ran %v, want exactly %v", f.ran, wantSeq)
 	}
 	for _, c := range f.ran {
-		if strings.HasPrefix(c, "ls -1") || strings.HasPrefix(c, "rm -f") {
+		if strings.HasPrefix(c, "ls -1") || strings.HasPrefix(c, "rm -f ~/backups/ctmgr/'") {
 			t.Errorf("retention ran after a failed verification: %q", c)
 		}
 	}

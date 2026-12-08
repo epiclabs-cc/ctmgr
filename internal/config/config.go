@@ -353,6 +353,22 @@ func strictDecode(data []byte, target any) error {
 // the legacy host: block and the hosts: map (ADR-0012).
 var errHostAndHosts = errors.New("host: and hosts: are mutually exclusive: the config defines both; a legacy host: block keeps working unchanged on its own (one implicit host named \"default\") — to define multiple hosts, move its fields under hosts: and drop host")
 
+// FieldError is a validation error tagged with the config field it belongs
+// to, so callers can route on the FIELD (e.g. `ctmgr init` re-prompting the
+// one offending field) instead of substring-matching the message text. Field
+// is the field's YAML path exactly as the message spells it — "host.address"
+// for the legacy block, "hosts.<name>.address" for a hosts: entry,
+// "stacks_dir" for the global directory — and Err carries the original
+// message untouched: Error() renders Err's text BYTE-IDENTICALLY, so every
+// message assertion and user-facing string is unchanged by the tagging.
+type FieldError struct {
+	Field string
+	Err   error
+}
+
+func (e *FieldError) Error() string { return e.Err.Error() }
+func (e *FieldError) Unwrap() error { return e.Err }
+
 // ValidateShape checks the config's format rules only: the address form
 // ("host" or "host:port", no "@", no whitespace), that user / key /
 // known_hosts are non-empty, and the stacks_dir allowlist (an empty
@@ -375,21 +391,21 @@ func ValidateShape(cfg Config) error {
 	// exclusion is enforced at decode time (decodeStacksPolymorphic).
 	if len(cfg.Hosts) == 0 {
 		if err := validateAddress(cfg.Host.Address); err != nil {
-			return err
+			return err // already a FieldError (Field "host.address")
 		}
 		if strings.TrimSpace(cfg.Host.User) == "" {
-			return errors.New("host.user is required: the SSH user to connect as (e.g. \"ctmgr\")")
+			return &FieldError{Field: "host.user", Err: errors.New("host.user is required: the SSH user to connect as (e.g. \"ctmgr\")")}
 		}
 		if strings.TrimSpace(cfg.Host.Key) == "" {
-			return errors.New("host.key is required: path to your private SSH key (e.g. \"~/.ssh/id_ed25519\"), or set CTMGR_SSH_KEY")
+			return &FieldError{Field: "host.key", Err: errors.New("host.key is required: path to your private SSH key (e.g. \"~/.ssh/id_ed25519\"), or set CTMGR_SSH_KEY")}
 		}
 		if strings.TrimSpace(cfg.Host.KnownHosts) == "" {
-			return errors.New("host.known_hosts is required: path to your known_hosts file (e.g. \"~/.ssh/known_hosts\"); fix: create it with ssh-keyscan <host> >> ~/.ssh/known_hosts")
+			return &FieldError{Field: "host.known_hosts", Err: errors.New("host.known_hosts is required: path to your known_hosts file (e.g. \"~/.ssh/known_hosts\"); fix: create it with ssh-keyscan <host> >> ~/.ssh/known_hosts")}
 		}
 	}
 	if cfg.StacksDir != "" {
 		if err := validateStacksDir(cfg.StacksDir); err != nil {
-			return err
+			return &FieldError{Field: "stacks_dir", Err: err}
 		}
 	}
 	if err := validateBackupFields("backup", cfg.Backup); err != nil {
@@ -412,23 +428,23 @@ func ValidateShape(cfg Config) error {
 	for _, name := range sortedHostNames(cfg.Hosts) {
 		hc := cfg.Hosts[name]
 		if err := ValidateHostName(name); err != nil {
-			return err
+			return &FieldError{Field: "hosts", Err: err}
 		}
 		if err := validateAddressField("hosts."+name+".address", "hosts."+name+".user", hc.Address); err != nil {
-			return err
+			return err // already a FieldError (Field "hosts.<name>.address")
 		}
 		if strings.TrimSpace(hc.User) == "" {
-			return fmt.Errorf("hosts.%s.user is required: the SSH user to connect as (e.g. \"ctmgr\")", name)
+			return &FieldError{Field: "hosts." + name + ".user", Err: fmt.Errorf("hosts.%s.user is required: the SSH user to connect as (e.g. \"ctmgr\")", name)}
 		}
 		if strings.TrimSpace(hc.Key) == "" {
-			return fmt.Errorf("hosts.%s.key is required: path to your private SSH key (e.g. \"~/.ssh/id_ed25519\")", name)
+			return &FieldError{Field: "hosts." + name + ".key", Err: fmt.Errorf("hosts.%s.key is required: path to your private SSH key (e.g. \"~/.ssh/id_ed25519\")", name)}
 		}
 		if strings.TrimSpace(hc.KnownHosts) == "" {
-			return fmt.Errorf("hosts.%s.known_hosts is required: path to your known_hosts file (e.g. \"~/.ssh/known_hosts\"); fix: create it with ssh-keyscan <host> >> ~/.ssh/known_hosts", name)
+			return &FieldError{Field: "hosts." + name + ".known_hosts", Err: fmt.Errorf("hosts.%s.known_hosts is required: path to your known_hosts file (e.g. \"~/.ssh/known_hosts\"); fix: create it with ssh-keyscan <host> >> ~/.ssh/known_hosts", name)}
 		}
 		if hc.StacksDir != "" {
 			if err := validateStacksDir(hc.StacksDir); err != nil {
-				return fmt.Errorf("hosts.%s.stacks_dir: %w", name, err)
+				return &FieldError{Field: "hosts." + name + ".stacks_dir", Err: fmt.Errorf("hosts.%s.stacks_dir: %w", name, err)}
 			}
 		}
 	}
@@ -649,16 +665,18 @@ func validateAddress(addr string) error {
 // field is the address field's path ("host.address" for the legacy block,
 // "hosts.<name>.address" for a hosts: entry) and userField the sibling user
 // field the @-form fix points at, so hosts: entries get actionable errors
-// under their own path.
+// under their own path. Every failure is returned as a FieldError tagged
+// with the address field's path, so callers can route on the field; the
+// rendered text is unchanged (FieldError.Error() is byte-identical).
 func validateAddressField(field, userField, addr string) error {
 	if strings.TrimSpace(addr) == "" {
-		return fmt.Errorf("%s is required: the container host to connect to (e.g. \"host.example.com\" or \"host.example.com:2222\")", field)
+		return &FieldError{Field: field, Err: fmt.Errorf("%s is required: the container host to connect to (e.g. \"host.example.com\" or \"host.example.com:2222\")", field)}
 	}
 	if strings.Contains(addr, "@") {
-		return fmt.Errorf("%s %q contains \"@\"; put the user in %s, not in the address", field, addr, userField)
+		return &FieldError{Field: field, Err: fmt.Errorf("%s %q contains \"@\"; put the user in %s, not in the address", field, addr, userField)}
 	}
 	if strings.ContainsAny(addr, " \t\r\n\f\v") {
-		return fmt.Errorf("%s %q contains whitespace; use a bare host name or \"host:port\" without spaces", field, addr)
+		return &FieldError{Field: field, Err: fmt.Errorf("%s %q contains whitespace; use a bare host name or \"host:port\" without spaces", field, addr)}
 	}
 	host, portStr, err := net.SplitHostPort(addr)
 	if err != nil {
@@ -666,14 +684,14 @@ func validateAddressField(field, userField, addr string) error {
 		if !strings.Contains(addr, ":") {
 			return nil
 		}
-		return fmt.Errorf("%s %q is malformed; use \"host\" or \"host:port\" (bracket IPv6 literals: \"[::1]:22\")", field, addr)
+		return &FieldError{Field: field, Err: fmt.Errorf("%s %q is malformed; use \"host\" or \"host:port\" (bracket IPv6 literals: \"[::1]:22\")", field, addr)}
 	}
 	if host == "" {
-		return fmt.Errorf("%s %q is missing the host name; use \"host\" or \"host:port\"", field, addr)
+		return &FieldError{Field: field, Err: fmt.Errorf("%s %q is missing the host name; use \"host\" or \"host:port\"", field, addr)}
 	}
 	port, err := strconv.Atoi(portStr)
 	if err != nil || port < 1 || port > 65535 {
-		return fmt.Errorf("%s %q has invalid port %q; port must be a number between 1 and 65535", field, addr, portStr)
+		return &FieldError{Field: field, Err: fmt.Errorf("%s %q has invalid port %q; port must be a number between 1 and 65535", field, addr, portStr)}
 	}
 	return nil
 }
