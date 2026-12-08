@@ -34,7 +34,7 @@ func listCfgs(t *testing.T) config.Config {
 // localBackupsForTest is the same listing call renderListBackups receives
 // from runListBackups, so the tests exercise the real library seam.
 func localBackupsForTest(cfg config.Config, stack string) ([]backup.StackBackups, error) {
-	return backup.LocalBackups(cfg, stack)
+	return backup.LocalBackups(cfg, "", stack)
 }
 
 func TestRunListBackupsFullListingRender(t *testing.T) {
@@ -136,7 +136,7 @@ func TestRunListBackupsZeroBackupsMessage(t *testing.T) {
 	// Zero groups overall: an informative message naming backup.dir, exit 0.
 	cfg := listCfgs(t)
 	var out strings.Builder
-	if err := renderListBackups(cfg, "", nil, &out); err != nil {
+	if err := renderListBackups(cfg, "", "", nil, &out); err != nil {
 		t.Fatalf("renderListBackups = %v, want nil (exit 0)", err)
 	}
 	if got := out.String(); !strings.Contains(got, "no backups yet (backup.dir: "+cfg.Backup.Dir+")") {
@@ -150,7 +150,7 @@ func TestRunListBackupsMissingDirMessage(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "absent")
 	cfg := config.Config{Backup: config.BackupConfig{Dir: dir}}
 	var out strings.Builder
-	if err := renderListBackups(cfg, "", nil, &out); err != nil {
+	if err := renderListBackups(cfg, "", "", nil, &out); err != nil {
 		t.Fatalf("renderListBackups = %v, want nil (exit 0)", err)
 	}
 	if got := out.String(); !strings.Contains(got, "no backups yet (backup.dir: "+dir+")") {
@@ -167,7 +167,7 @@ func TestRunListBackupsFilterMissMessage(t *testing.T) {
 		t.Fatalf("filter(nope) = (%+v, %v), want zero groups, nil error", groups, err)
 	}
 	var out strings.Builder
-	if err := renderListBackups(cfg, "nope", groups, &out); err != nil {
+	if err := renderListBackups(cfg, "", "nope", groups, &out); err != nil {
 		t.Fatalf("renderListBackups(nope) = %v, want nil (exit 0)", err)
 	}
 	if got := out.String(); got != "no backups for stack 'nope'\n" {
@@ -222,7 +222,7 @@ func TestRunListBackupsRealErrorExitsOne(t *testing.T) {
 	t.Cleanup(func() { _ = os.Chmod(stackDir, 0o700) })
 
 	var out strings.Builder
-	err := runListBackups(cfgPath, "web", &out)
+	err := runListBackups(cfgPath, "", "web", &out)
 	if err == nil {
 		t.Fatalf("runListBackups = nil error, output %q; want the loud error (exit 1)", out.String())
 	}
@@ -241,7 +241,7 @@ func TestRunListBackupsEndToEnd(t *testing.T) {
 	writeBackup(t, filepath.Join(backupDir, "host1", "web"), "host1_web_20261207-0905_UTC.tar.gz", 1024)
 
 	var out strings.Builder
-	if err := runListBackups(cfgPath, "", &out); err != nil {
+	if err := runListBackups(cfgPath, "", "", &out); err != nil {
 		t.Fatalf("runListBackups = %v, want nil", err)
 	}
 	if got := out.String(); !strings.Contains(got, "host1/web: 1 backups, 1.0 KB") ||
@@ -251,12 +251,86 @@ func TestRunListBackupsEndToEnd(t *testing.T) {
 
 	// Filter miss through the full path: the per-stack message, exit 0.
 	out.Reset()
-	if err := runListBackups(cfgPath, "nope", &out); err != nil {
+	if err := runListBackups(cfgPath, "", "nope", &out); err != nil {
 		t.Fatalf("runListBackups(nope) = %v, want nil (exit 0)", err)
 	}
 	if got := out.String(); got != "no backups for stack 'nope'\n" {
 		t.Errorf("output %q: want the per-stack message", got)
 	}
+}
+
+func TestRunListBackupsHostFilterMatchAndMiss(t *testing.T) {
+	// The --host filter matches the REMOTE-HOSTNAME directory, not the
+	// config's hosts: entry name (ADR-0012): the config entry here is
+	// "ct-a" but the backups live under the container host's own hostname.
+	cfg := listCfgs(t)
+	writeBackup(t, filepath.Join(cfg.Backup.Dir, "he-ct01", "web"), "he-ct01_web_20261207-0905_UTC.tar.gz", 1024)
+	writeBackup(t, filepath.Join(cfg.Backup.Dir, "he-ct02", "web"), "he-ct02_web_20261207-0905_UTC.tar.gz", 1024)
+
+	// Match: exactly he-ct01's groups, nothing from he-ct02.
+	groups, err := localBackupsHostForTest(cfg, "he-ct01", "")
+	if err != nil || len(groups) != 1 || groups[0].Host != "he-ct01" || groups[0].Stack != "web" {
+		t.Fatalf("filter(host=he-ct01) = (%+v, %v), want exactly he-ct01's group", groups, err)
+	}
+	var out strings.Builder
+	if err := printBackupGroups(&out, groups); err != nil {
+		t.Fatal(err)
+	}
+	if got := out.String(); strings.Contains(got, "he-ct02") {
+		t.Errorf("output %q: he-ct02's group leaked through the host filter", got)
+	}
+
+	// Miss: zero groups, nil error; the zero-groups message names the host
+	// (and backup.dir), exit 0.
+	out.Reset()
+	if err := renderListBackups(cfg, "ghost-host", "", nil, &out); err != nil {
+		t.Fatalf("renderListBackups(host=ghost-host) = %v, want nil (exit 0)", err)
+	}
+	if got := out.String(); got != "no backups for host 'ghost-host' (backup.dir: "+cfg.Backup.Dir+")\n" {
+		t.Errorf("output %q: want the per-host no-backups message", got)
+	}
+
+	// The host message wins over the stack message when both filters miss.
+	out.Reset()
+	if err := renderListBackups(cfg, "ghost-host", "nope", nil, &out); err != nil {
+		t.Fatalf("renderListBackups(host+stack miss) = %v, want nil (exit 0)", err)
+	}
+	if got := out.String(); !strings.Contains(got, "host 'ghost-host'") {
+		t.Errorf("output %q: want the host message to dominate with --host given", got)
+	}
+}
+
+func TestRunListBackupsHostFilterEndToEnd(t *testing.T) {
+	// The full runListBackups path with a real config file and the host
+	// filter threaded through: the filtered listing renders, and a host
+	// filter miss prints the host message (exit 0) — all purely local.
+	dir := t.TempDir()
+	backupDir := filepath.Join(dir, "backups")
+	cfgPath := writeListConfig(t, dir, backupDir)
+	writeBackup(t, filepath.Join(backupDir, "he-ct01", "web"), "he-ct01_web_20261207-0905_UTC.tar.gz", 1024)
+	writeBackup(t, filepath.Join(backupDir, "he-ct02", "web"), "he-ct02_web_20261207-0905_UTC.tar.gz", 1024)
+
+	var out strings.Builder
+	if err := runListBackups(cfgPath, "he-ct02", "", &out); err != nil {
+		t.Fatalf("runListBackups(host=he-ct02) = %v, want nil", err)
+	}
+	if got := out.String(); !strings.Contains(got, "he-ct02/web: 1 backups, 1.0 KB") || strings.Contains(got, "he-ct01") {
+		t.Errorf("output %q: want only he-ct02's group", got)
+	}
+
+	out.Reset()
+	if err := runListBackups(cfgPath, "ghost-host", "", &out); err != nil {
+		t.Fatalf("runListBackups(host=ghost-host) = %v, want nil (exit 0)", err)
+	}
+	if got := out.String(); !strings.Contains(got, "no backups for host 'ghost-host'") {
+		t.Errorf("output %q: want the per-host message through the full path", got)
+	}
+}
+
+// localBackupsHostForTest is the host-filtered listing call renderListBackups
+// receives from runListBackups.
+func localBackupsHostForTest(cfg config.Config, host, stack string) ([]backup.StackBackups, error) {
+	return backup.LocalBackups(cfg, host, stack)
 }
 
 // writeListConfig writes a valid (Load-able) config file whose backup.dir is

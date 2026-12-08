@@ -11,10 +11,13 @@ import (
 	"github.com/epiclabs-cc/ctmgr/internal/ssh"
 )
 
-// initFlags is a complete non-interactive flag set for runInit.
+// initFlags is a complete non-interactive flag set for runInit. stacks_dir is
+// non-default ("services"): init leaves the default "containers" implicit in
+// the new hosts-form format (ADR-0012), so a default value would not appear
+// in the written file for the assertions below to find.
 func initFlags(dir string) (string, string, string, string, string) {
 	return "host.example.com", "ctmgr",
-		filepath.Join(dir, "key"), filepath.Join(dir, "kh"), "containers"
+		filepath.Join(dir, "key"), filepath.Join(dir, "kh"), "services"
 }
 
 func TestRunInitNonInteractiveWritesConfig(t *testing.T) {
@@ -23,7 +26,7 @@ func TestRunInitNonInteractiveWritesConfig(t *testing.T) {
 	var out, errOut bytes.Buffer
 
 	addr, user, key, kh, stacks := initFlags(dir)
-	err := runInit(cfgPath, addr, user, key, kh, stacks, bytes.NewReader(nil), &out, &errOut)
+	err := runInit(cfgPath, "ct-a", addr, user, key, kh, stacks, bytes.NewReader(nil), &out, &errOut)
 	if err != nil {
 		t.Fatalf("runInit: %v", err)
 	}
@@ -32,10 +35,16 @@ func TestRunInitNonInteractiveWritesConfig(t *testing.T) {
 		t.Fatalf("config not written at the --config path: %v", err)
 	}
 	body := string(data)
-	for _, want := range []string{"address: host.example.com", "user: ctmgr", "stacks_dir: containers"} {
+	for _, want := range []string{"hosts:", "address: host.example.com", "user: ctmgr", "stacks_dir: services"} {
 		if !strings.Contains(body, want) {
 			t.Errorf("config %q: missing %q", body, want)
 		}
+	}
+	if strings.Contains(body, "\nhost:") || strings.HasPrefix(body, "host:") {
+		t.Errorf("config %q carries the legacy host: key", body)
+	}
+	if !strings.Contains(body, "    ct-a:\n") {
+		t.Errorf("config %q lacks the ct-a hosts entry", body)
 	}
 	if !strings.Contains(out.String(), "wrote "+cfgPath) {
 		t.Errorf("output %q lacks the written-path line", out.String())
@@ -58,7 +67,7 @@ func TestRunInitRefusesExistingFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	addr, user, key, kh, stacks := initFlags(dir)
-	err := runInit(cfgPath, addr, user, key, kh, stacks, bytes.NewReader(nil), &bytes.Buffer{}, &bytes.Buffer{})
+	err := runInit(cfgPath, "", addr, user, key, kh, stacks, bytes.NewReader(nil), &bytes.Buffer{}, &bytes.Buffer{})
 	if err == nil || !strings.Contains(err.Error(), "never overwrites") {
 		t.Fatalf("runInit on an existing file = %v, want the no-overwrite error", err)
 	}
@@ -71,13 +80,14 @@ func TestRunInitRefusesExistingFile(t *testing.T) {
 func TestRunInitInteractivePromptsOnStderr(t *testing.T) {
 	// Only --address is given, so the rest is prompted: the labels go to
 	// stderr, the answers come from stdin, and an empty answer selects the
-	// shown default.
+	// shown default. The leading empty line answers the host-name prompt
+	// (ADR-0012), selecting the "default" entry name.
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "config.yaml")
 	var out, errOut bytes.Buffer
 
-	in := strings.NewReader("\n\n\n\n") // user, key, known_hosts, stacks_dir → defaults
-	err := runInit(cfgPath, "host.example.com", "", "", "", "", in, &out, &errOut)
+	in := strings.NewReader("\n\n\n\n\n") // host name, user, key, known_hosts, stacks_dir → defaults
+	err := runInit(cfgPath, "", "host.example.com", "", "", "", "", in, &out, &errOut)
 	if err != nil {
 		t.Fatalf("runInit: %v", err)
 	}
@@ -86,10 +96,18 @@ func TestRunInitInteractivePromptsOnStderr(t *testing.T) {
 		t.Fatal(err)
 	}
 	body := string(data)
-	if !strings.Contains(body, "stacks_dir: containers") {
-		t.Errorf("empty answer did not select the stacks_dir default: %q", body)
+	if !strings.Contains(body, "hosts:") {
+		t.Errorf("written config %q lacks the hosts: key", body)
 	}
-	for _, label := range []string{"SSH user to connect as", "Path to the private SSH key", "Remote stacks directory"} {
+	if !strings.Contains(body, "address: host.example.com") {
+		t.Errorf("written config %q lacks the given address", body)
+	}
+	// The empty stacks_dir answer selected the default "containers", which
+	// stays implicit in the new format (never written).
+	if strings.Contains(body, "stacks_dir") {
+		t.Errorf("written config %q writes the default stacks_dir (must stay implicit)", body)
+	}
+	for _, label := range []string{"host name", "SSH user to connect as", "Path to the private SSH key", "Remote stacks directory"} {
 		if !strings.Contains(errOut.String(), label) {
 			t.Errorf("prompts %q: missing the %q label", errOut.String(), label)
 		}

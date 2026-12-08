@@ -39,6 +39,88 @@ func TestLoadConfigDefaultsKeyNeedNotExist(t *testing.T) {
 	}
 }
 
+func TestLoadConfigDefaultsHostsFormProjectsSingleEntry(t *testing.T) {
+	// ADR-0012: a hosts-form config with ONE entry must populate the legacy
+	// view ssh-keygen reads — user/address/key real, not placeholders — so
+	// the printed ssh-copy-id line is directly runnable. The printed line is
+	// proven further down by feeding the loaded defaults into GenerateKey.
+	dir := t.TempDir()
+	key := filepath.Join(dir, "key")
+	kh := filepath.Join(dir, "kh")
+	for _, f := range []string{key, kh} {
+		if err := os.WriteFile(f, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	path := writeLoadConfig(t, dir, "hosts:\n  ct-a:\n    address: host.example.com\n    user: ctmgr\n    key: "+key+"\n    known_hosts: "+kh+"\n")
+
+	cfg, err := LoadConfigDefaults(path)
+	if err != nil {
+		t.Fatalf("LoadConfigDefaults: %v", err)
+	}
+	if cfg.Host.Address != "host.example.com" || cfg.Host.User != "ctmgr" {
+		t.Errorf("Host = %+v, want the ct-a entry projected into the legacy view", cfg.Host)
+	}
+	if cfg.Host.Key != key || cfg.Host.KnownHosts != kh {
+		t.Errorf("key paths = %q / %q, want the ct-a entry's (absolute) paths", cfg.Host.Key, cfg.Host.KnownHosts)
+	}
+
+	// The printed ssh-copy-id line is real, not placeholders: GenerateKey
+	// fed with the loaded defaults must produce user@address. GenerateKey
+	// refuses existing keys, so it points at a fresh (non-existent) path.
+	fresh := filepath.Join(dir, "generated")
+	run := func(args []string) error { return nil }
+	msg, err := GenerateKey(fresh, cfg.Host.User, cfg.Host.Address, run)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	if !strings.Contains(msg, "ssh-copy-id -i '"+fresh+".pub' ctmgr@host.example.com") {
+		t.Errorf("message %q: want the real ssh-copy-id line (no <user>/<host> placeholders)", msg)
+	}
+	if strings.Contains(msg, "<user>") || strings.Contains(msg, "<host>") {
+		t.Errorf("message %q: placeholders leaked into a hosts-form config's defaults", msg)
+	}
+}
+
+func TestLoadConfigDefaultsHostsFormTwoEntriesDefaultsToDefaultEntry(t *testing.T) {
+	// Several hosts: the projection picks the "default" entry when the
+	// config defines one (documented choice in LoadConfigDefaults).
+	dir := t.TempDir()
+	key := filepath.Join(dir, "key")
+	kh := filepath.Join(dir, "kh")
+	for _, f := range []string{key, kh} {
+		if err := os.WriteFile(f, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	path := writeLoadConfig(t, dir, "hosts:\n  ct-a:\n    address: a.example.com\n    user: ua\n    key: "+key+"\n    known_hosts: "+kh+"\n  default:\n    address: d.example.com\n    user: ud\n    key: "+key+"\n    known_hosts: "+kh+"\n")
+
+	cfg, err := LoadConfigDefaults(path)
+	if err != nil {
+		t.Fatalf("LoadConfigDefaults: %v", err)
+	}
+	if cfg.Host.Address != "d.example.com" || cfg.Host.User != "ud" {
+		t.Errorf("Host = %+v, want the \"default\" entry projected (documented choice)", cfg.Host)
+	}
+}
+
+func TestLoadConfigDefaultsHostsFormNoDefaultEntryLeavesLegacyEmpty(t *testing.T) {
+	// Several hosts, no "default" entry: the legacy fields stay empty —
+	// ssh-keygen cannot guess which host a multi-host key is for, so the
+	// printed commands carry the <user>/<host> placeholders (the Detail
+	// note). Shape validation still applies to every entry.
+	dir := t.TempDir()
+	path := writeLoadConfig(t, dir, "hosts:\n  ct-a:\n    address: a.example.com\n    user: ua\n    key: "+filepath.Join(dir, "k")+"\n    known_hosts: "+filepath.Join(dir, "kh")+"\n  ct-b:\n    address: b.example.com\n    user: ub\n    key: "+filepath.Join(dir, "k")+"\n    known_hosts: "+filepath.Join(dir, "kh")+"\n")
+
+	cfg, err := LoadConfigDefaults(path)
+	if err != nil {
+		t.Fatalf("LoadConfigDefaults: %v", err)
+	}
+	if cfg.Host != (config.HostConfig{}) {
+		t.Errorf("Host = %+v, want the zero value (placeholders path)", cfg.Host)
+	}
+}
+
 func TestLoadConfigDefaultsMissingFileWrapsErrNotExist(t *testing.T) {
 	_, err := LoadConfigDefaults(filepath.Join(t.TempDir(), "nope.yaml"))
 	if !errors.Is(err, os.ErrNotExist) {

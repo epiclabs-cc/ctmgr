@@ -25,6 +25,12 @@ import (
 // DefaultStacksDir is used when stacks_dir is not set in the config file.
 const DefaultStacksDir = "containers"
 
+// DefaultHostName is the host name `ctmgr init` scaffolds when none is given
+// (ADR-0012): the single entry of the written hosts: map. It matches the
+// legacy implicit name, so a freshly scaffolded single-host config keeps
+// behaving like the v0.1 default host.
+const DefaultHostName = "default"
+
 // Backup default values, applied in normalizeAndValidate (ADR-0004, M3).
 const (
 	DefaultBackupDir       = "~/backups/ctmgr"
@@ -120,7 +126,7 @@ type Config struct {
 	Backup BackupConfig `yaml:"backup,omitempty"`
 	// Hosts is the multi-host map (ADR-0012): host name → connection config.
 	// Mutually exclusive with the legacy host: block. Names must match
-	// ^[A-Za-z0-9_-]+$ (see validateHostName).
+	// ^[A-Za-z0-9_-]+$ (see ValidateHostName).
 	Hosts map[string]HostConfig `yaml:"hosts,omitempty"`
 	// Stacks is the LEGACY MIRROR of the flat stacks.<stack> overrides. It
 	// carries no decode role anymore — the polymorphic `stacks:` key is
@@ -395,7 +401,7 @@ func ValidateShape(cfg Config) error {
 	// deterministic errors (map iteration order is randomized).
 	for _, name := range sortedHostNames(cfg.Hosts) {
 		hc := cfg.Hosts[name]
-		if err := validateHostName(name); err != nil {
+		if err := ValidateHostName(name); err != nil {
 			return err
 		}
 		if err := validateAddressField("hosts."+name+".address", "hosts."+name+".user", hc.Address); err != nil {
@@ -666,8 +672,10 @@ func validateAddressField(field, userField, addr string) error {
 // at all; there is no need to special-case them.
 var hostNameRe = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
 
-// validateHostName checks a hosts map key against the host-name allowlist.
-func validateHostName(name string) error {
+// ValidateHostName checks a hosts map key against the host-name allowlist.
+// Exported so `ctmgr init` applies the exact same rule to the host name it
+// scaffolds (one home for the rule, ADR-0012).
+func ValidateHostName(name string) error {
 	if !hostNameRe.MatchString(name) {
 		return fmt.Errorf("hosts: invalid host name %q; host names may contain only letters, digits, underscore, dash (they must be file-name-safe and are used in stacks.<host> keys)", name)
 	}

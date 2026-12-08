@@ -6,6 +6,7 @@ import (
 	"archive/tar"
 	"compress/gzip"
 	"context"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -372,6 +373,141 @@ func TestStatusStoppedE2E(t *testing.T) {
 	// so no other test depends on what this one leaves behind.
 }
 
+// TestMultiHostSelectionE2E proves --host selection end to end (ADR-0012)
+// against the real binary and the real fixture host: a two-host config
+// (ct-a/ct-b — two names for the SAME endpoint, so selection, not routing,
+// is what is under test) must
+//
+//   - refuse an implicit selection: `status` with no --host exits 1 with
+//     the re-wrapped ambiguity hint naming both entries;
+//   - select and succeed per name for the host-touching commands: `status
+//     --host ct-a` reports the deployed web stack OK, `backup web --host
+//     ct-a` runs, and `host check --host ct-b` is green;
+//   - keep the purely local `list backups` keyed by the REMOTE-HOSTNAME
+//     directory the pull created (the container host's own `uname -n`, as
+//     every other backup test asserts), NEVER the ct-a/ct-b aliases — that
+//     entry→hostname mapping runs over ssh (`uname -n` at pull time), and a
+//     listing never does, so no ct-a directory can exist under backup.dir;
+//     `list backups --host ct-a` therefore names the empty miss.
+//
+// Order-independence: the test writes its OWN two-host config (the shared
+// fixture config stays legacy single-host) pointing both entries at the
+// fixture's endpoint, key, and known_hosts, and gives backup its own local
+// dir and remote_dir (~/backups/ctmgr-multihost) — no other test's backup
+// or retention domain is touched, and no other test reads this config.
+// Final stack state: web deployed and left RUNNING at 1.0 (as deployWebStack
+// leaves it) — every other test (re)deploys its own stack state first, so
+// this cannot surprise them either.
+func TestMultiHostSelectionE2E(t *testing.T) {
+	fx := suite(t)
+	deployWebStack(t, fx, "1.0")
+	hostname := remoteHostname(t, fx)
+
+	// The two-host config. Both entries share the fixture's endpoint, key,
+	// and known_hosts (config.Load existence-checks those files, and they
+	// already exist); backup gets its own local dir under the fixture temp
+	// dir and its own remote_dir, keeping this test's backup and retention
+	// domain private (see the file comment on same-minute collisions).
+	cfgPath := filepath.Join(fx.tmp, "config-multihost.yaml")
+	keyAbs := filepath.Join(fx.keysDir, "id_ed25519")
+	knownHosts := filepath.Join(fx.tmp, "known_hosts")
+	multiDir := filepath.Join(fx.tmp, "backups-multihost")
+	entry := func(name string) string {
+		return fmt.Sprintf("  %s:\n"+
+			"    address: 127.0.0.1:%d\n"+
+			"    user: root\n"+
+			"    key: %s\n"+
+			"    known_hosts: %s\n", name, fx.sshPort, keyAbs, knownHosts)
+	}
+	cfgYAML := "hosts:\n" + entry("ct-a") + entry("ct-b") +
+		"stacks_dir: containers\n" +
+		"backup:\n" +
+		"  dir: " + multiDir + "\n" +
+		"  remote_dir: ~/backups/ctmgr-multihost\n"
+	if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// ---- no flag: implicit selection is ambiguous → exit 1 + the hint ----
+	_, stderr, code := fx.runBinaryConfig(t, cfgPath, "status")
+	if code != 1 {
+		t.Fatalf("status without --host on a two-host config exit = %d, want 1\nstdout:\n%s\nstderr:\n%s", code, stderr, stderr)
+	}
+	// The hint is re-wrapped at the cmd layer (selectHostView) around
+	// config.ErrAmbiguousHost, naming the configured entries in the exact
+	// --host a|b form a user can copy.
+	if !strings.Contains(stderr, "config defines multiple hosts") ||
+		!strings.Contains(stderr, "--host ct-a|ct-b") {
+		t.Errorf("ambiguity error lacks the actionable --host hint:\nstderr:\n%s", stderr)
+	}
+
+	// ---- --host ct-a: status selects and reports the deployed stack ----
+	var sout string
+	var statusExit int
+	for i := 0; ; i++ {
+		sout, _, statusExit = fx.runBinaryConfig(t, cfgPath, "status", "--host", "ct-a")
+		if statusExit == 0 || i == 4 {
+			break
+		}
+		t.Logf("status --host ct-a attempt %d exit = %d, retrying to absorb the up -d → compose ps race:\n%s", i+1, statusExit, sout)
+		time.Sleep(2 * time.Second)
+	}
+	if statusExit != 0 {
+		t.Fatalf("status --host ct-a exit = %d, want 0\nstdout:\n%s", statusExit, sout)
+	}
+	assertRow(t, sout, "web", "1.0", "OK")
+
+	// ---- backup web --host ct-a: the selection reaches the backup flow ----
+	out, stderr, code := fx.runBinaryConfig(t, cfgPath, "backup", "web", "--host", "ct-a")
+	if code != 0 {
+		t.Fatalf("backup web --host ct-a exit = %d, want 0\nstdout:\n%s\nstderr:\n%s", code, out, stderr)
+	}
+	if !strings.Contains(out, "✓ web ") || !strings.Contains(out, "1 ok, 0 failed") {
+		t.Errorf("backup output does not read as a successful single-stack backup:\n%s", out)
+	}
+	name := filepath.Base(newestTarballUnder(t, filepath.Join(multiDir, hostname, "web"), hostname, "web"))
+	assertRemoteCopy(t, fx, "~/backups/ctmgr-multihost", name)
+
+	// ---- list backups: the LOCAL view is hostname-keyed, never aliased ----
+	// The tarball was pulled into <backup.dir>/<uname -n>/web/ — the remote
+	// hostname captured at pull time. The config's ct-a alias never enters
+	// that path: it exists only in the config, and mapping it to a hostname
+	// would require SSH that a purely local listing refuses to do.
+	lout, lstderr, lcode := fx.runBinaryConfig(t, cfgPath, "list", "backups")
+	if lcode != 0 {
+		t.Fatalf("list backups exit = %d, want 0\nstdout:\n%s\nstderr:\n%s", lcode, lout, lstderr)
+	}
+	if !strings.Contains(lout, hostname+"/web:") || !strings.Contains(lout, name) {
+		t.Errorf("list backups does not show the remote-hostname group with its tarball (want %s/web: and %s):\n%s", hostname, name, lout)
+	}
+	if strings.Contains(lout, "ct-a/") {
+		t.Errorf("list backups shows a ct-a/ group; the config alias must never appear as a backup directory:\n%s", lout)
+	}
+	// And filtering by the alias names the miss (the alias is not a local
+	// directory name — the zero-groups message says so, exit 0).
+	mout, mstderr, mcode := fx.runBinaryConfig(t, cfgPath, "list", "backups", "--host", "ct-a")
+	if mcode != 0 {
+		t.Fatalf("list backups --host ct-a exit = %d, want 0\nstdout:\n%s\nstderr:\n%s", mcode, mout, mstderr)
+	}
+	if !strings.Contains(mout, "no backups for host 'ct-a'") {
+		t.Errorf("list backups --host ct-a does not name the empty miss:\n%s", mout)
+	}
+
+	// ---- host check --host ct-b: the second entry selects and is green ----
+	hout, _, hcode := fx.runBinaryConfig(t, cfgPath, "host", "check", "--host", "ct-b")
+	if hcode != 0 {
+		t.Fatalf("host check --host ct-b exit = %d, want 0\nstdout:\n%s", hcode, hout)
+	}
+	for _, want := range []string{"✓ whoami", "✓ docker CLI", "✓ docker compose", "✓ stacks dir", "✓ tar"} {
+		if !strings.Contains(hout, want) {
+			t.Errorf("host check --host ct-b output lacks %q:\n%s", want, hout)
+		}
+	}
+	if strings.Contains(hout, "✗") {
+		t.Errorf("host check --host ct-b reported a failed probe:\n%s", hout)
+	}
+}
+
 // ---- fixture-facing helpers ----
 
 // fxExec runs a shell script in the fixture host container (hostExec) with a
@@ -525,10 +661,17 @@ func tarballNamePattern(hostname, stack string) *regexp.Regexp {
 // newestLocalTarball returns the most recently modified local tarball under
 // <backup.dir>/<hostname>/<stack>/ whose name matches the production naming
 // pattern — the tarball the just-finished backup pulled (earlier tests may
-// have left older ones behind; the newest is this test's).
+// have left older ones behind; the newest is this test's). Tests with their
+// own backup dir (the multi-host e2e config) use newestTarballUnder.
 func newestLocalTarball(t *testing.T, fx *fixture, hostname, stack string) string {
 	t.Helper()
-	dir := filepath.Join(fx.backupsDir, hostname, stack)
+	return newestTarballUnder(t, filepath.Join(fx.backupsDir, hostname, stack), hostname, stack)
+}
+
+// newestTarballUnder is newestLocalTarball over an explicit backup tree
+// (<dir> is already the per-host, per-stack level).
+func newestTarballUnder(t *testing.T, dir, hostname, stack string) string {
+	t.Helper()
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		t.Fatalf("list local backup dir %s: %v", dir, err)

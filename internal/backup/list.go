@@ -41,25 +41,46 @@ type StackBackups struct {
 //
 // The traversal is two-level: <dir>/<hostname>/<stack>/*.tar.gz. Group
 // order is host-major (lexical hostname, then lexical stack — os.ReadDir
-// sorts). stack == "" lists every stack across every host; a stack filter
-// matches stack directories across hosts (the same stack name under two
-// hosts yields two groups). A missing backup dir, an unknown/nonexistent
-// stack filter, a host directory containing no stack directories, or a
-// stack without backups yields ZERO groups — an empty listing is not an
-// error (the caller renders an informative message). Only regular files
-// with the .tar.gz suffix are collected: this is a listing tool, not a
-// validator, so foreign files (.tar, stray READMEs, partial uploads) are
-// ignored rather than flagged. A real filesystem failure (e.g. an
-// unreadable directory) is a wrapped error naming the path.
-func LocalBackups(cfg config.Config, stack string) ([]StackBackups, error) {
+// sorts). host filters the HOSTNAME DIRECTORIES: the container host's own
+// hostname as reported at pull time (SanitizeHostname), which for the legacy
+// single-host default equals <dir>/default's remote hostname — NOT the
+// config's hosts: entry names (ADR-0012; the mapping runs over ssh, not
+// locally). host == "" lists every host; host != "" lists only that
+// hostname's directory, missing or not (a miss yields zero groups). stack
+// == "" lists every stack across every host; a stack filter matches stack
+// directories across hosts (the same stack name under two hosts yields two
+// groups). A missing backup dir, an unknown/nonexistent stack filter, a
+// host directory containing no stack directories, or a stack without
+// backups yields ZERO groups — an empty listing is not an error (the caller
+// renders an informative message). Only regular files with the .tar.gz
+// suffix are collected: this is a listing tool, not a validator, so foreign
+// files (.tar, stray READMEs, partial uploads) are ignored rather than
+// flagged. A real filesystem failure (e.g. an unreadable directory) is a
+// wrapped error naming the path.
+func LocalBackups(cfg config.Config, host, stack string) ([]StackBackups, error) {
 	dir := cfg.Backup.Dir
-	hosts, err := listSubDirs(dir)
-	if err != nil {
-		return nil, err
+	var hostDirs []string
+	if host != "" {
+		// The host filter prunes the traversal at the hostname level: only
+		// that one directory is visited, whether or not it exists (a miss
+		// stays a zero-group, not-an-error listing).
+		hostDirs = []string{host}
+	} else {
+		var err error
+		hostDirs, err = listSubDirs(dir)
+		if err != nil {
+			return nil, err
+		}
 	}
+	return collectGroups(dir, hostDirs, stack)
+}
 
+// collectGroups walks the given hostname directories under dir and collects
+// the (hostname, stack) groups with a non-empty tarball listing, filtered to
+// stack when stack != "". Shared by the filtered and unfiltered traversal.
+func collectGroups(dir string, hostDirs []string, stack string) ([]StackBackups, error) {
 	var groups []StackBackups
-	for _, h := range hosts {
+	for _, h := range hostDirs {
 		stacks, err := listSubDirs(filepath.Join(dir, h))
 		if err != nil {
 			return nil, err

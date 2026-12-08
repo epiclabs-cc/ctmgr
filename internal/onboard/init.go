@@ -19,6 +19,24 @@ import (
 // InitConfig scaffolds the config file at path and returns the written
 // (expanded) path. It never overwrites: an existing file is an error.
 //
+// ADR-0012: fresh configs are written in the NEW multi-host format — a
+// `hosts:` map with exactly one entry named hostName:
+//
+//	hosts:
+//	    <hostName>:
+//	        address: …
+//	        user: …
+//	        key: …
+//	        known_hosts: …
+//	stacks_dir: …          (only when it differs from the default)
+//
+// hostName is the hosts: map key. An empty hostName is prompted for when
+// interactive (label "host name", default "default"); non-interactively an
+// empty hostName becomes "default" (config.DefaultHostName). The name is
+// validated against the host-name charset (config.ValidateHostName): a
+// failure is re-prompted for (bounded, like the other fields) when
+// interactive, else returned.
+//
 // cfg carries caller-provided values (flags). For every empty field and when
 // prompt != nil, the field is prompted for with prompt(label, def); the
 // defaults are: user = current OS user, key = ~/.ssh/ctmgr_ed25519,
@@ -32,13 +50,13 @@ import (
 // re-prompted for (bounded) when interactive, else returned. key and
 // known_hosts are ~-expanded via config.ExpandPath before writing; the
 // config's parent directory is created (0700) and the file written with mode
-// 0600. Load reads the result back unchanged (config.Load expands ~ again,
-// a no-op on absolute paths).
+// 0600. Load reads the result back with Hosts[hostName] populated
+// (config.Load expands ~ again, a no-op on absolute paths).
 //
 // Prompted input is trimmed; flag-provided values are only trimmed for
 // user/key/known_hosts/stacks_dir. Address is never trimmed — any whitespace
 // in it is rejected, exactly like config.Load does.
-func InitConfig(path string, cfg config.Config, prompt func(label, def string) (string, error)) (written string, err error) {
+func InitConfig(path, hostName string, cfg config.Config, prompt func(label, def string) (string, error)) (written string, err error) {
 	resolved, err := config.ExpandPath(path)
 	if err != nil {
 		return "", fmt.Errorf("--config path: %w", err)
@@ -56,16 +74,25 @@ func InitConfig(path string, cfg config.Config, prompt func(label, def string) (
 	cfg.Host.KnownHosts = strings.TrimSpace(cfg.Host.KnownHosts)
 	cfg.StacksDir = strings.TrimSpace(cfg.StacksDir)
 
-	// maxPromptRounds bounds the re-prompt loop so a scripted (or stubborn)
+	// The hosts: map key (ADR-0012). Empty means prompt (interactive) or the
+	// default (non-interactive); the charset is validated with its own
+	// bounded re-ask loop, mirroring the field loop below.
+	hostName = strings.TrimSpace(hostName)
+	if prompt != nil && hostName == "" {
+		var err error
+		hostName, err = ask(prompt, "host name", config.DefaultHostName)
+		if err != nil {
+			return "", err
+		}
+	}
+	if hostName == "" {
+		hostName = config.DefaultHostName
+	}
+	// maxPromptRounds bounds the re-prompt loops so a scripted (or stubborn)
 	// prompt can never spin forever.
 	const maxPromptRounds = 3
 	for round := 0; ; round++ {
-		if prompt != nil {
-			if err := fillEmptyFields(&cfg, prompt); err != nil {
-				return "", err
-			}
-		}
-		err := config.ValidateShape(cfg)
+		err := config.ValidateHostName(hostName)
 		if err == nil {
 			break
 		}
@@ -75,7 +102,39 @@ func InitConfig(path string, cfg config.Config, prompt func(label, def string) (
 		if round+1 >= maxPromptRounds {
 			return "", fmt.Errorf("still invalid after %d rounds of prompting: %w", maxPromptRounds, err)
 		}
-		if err := repromptOffendingField(&cfg, err, prompt); err != nil {
+		hostName, err = ask(prompt, "host name — "+err.Error(), config.DefaultHostName)
+		if err != nil {
+			return "", err
+		}
+	}
+
+	// The per-field re-prompt loop (same bound).
+	for round := 0; ; round++ {
+		if prompt != nil {
+			if err := fillEmptyFields(&cfg, prompt); err != nil {
+				return "", err
+			}
+		}
+		// The scaffolded shape is the NEW hosts: form (ADR-0012): the one
+		// entry under its hosts.<name>.* paths, global stacks_dir. Validate
+		// that projection, and normalize the per-entry error paths back to
+		// the legacy host.* spellings so repromptOffendingField's matching
+		// ("host.address" &c.) keeps pointing at the same prompts.
+		scaffold := config.Config{
+			Hosts:     map[string]config.HostConfig{hostName: cfg.Host},
+			StacksDir: cfg.StacksDir,
+		}
+		err := config.ValidateShape(scaffold)
+		if err == nil {
+			break
+		}
+		if prompt == nil {
+			return "", fmt.Errorf("refusing to write an invalid config: %w", err)
+		}
+		if round+1 >= maxPromptRounds {
+			return "", fmt.Errorf("still invalid after %d rounds of prompting: %w", maxPromptRounds, err)
+		}
+		if err := repromptOffendingField(&cfg, legacyShapeError(err, hostName), prompt); err != nil {
 			return "", err
 		}
 	}
@@ -94,7 +153,17 @@ func InitConfig(path string, cfg config.Config, prompt func(label, def string) (
 	// stacks_dir is a remote path — a leading ~ means the remote user's home
 	// directory, so it must never be expanded locally here.
 
-	data, err := yaml.Marshal(cfg)
+	// The written document is the NEW format (ADR-0012): marshaling a
+	// config.Config directly would emit the legacy host: block, so the
+	// hosts: map plus the global stacks_dir are marshaled through a shadow.
+	// stacks_dir is written only when the user chose a non-default value —
+	// "containers" (or empty) stays implicit; config.Load applies the
+	// default on read.
+	doc := initYAML{Hosts: map[string]config.HostConfig{hostName: cfg.Host}}
+	if cfg.StacksDir != "" && cfg.StacksDir != config.DefaultStacksDir {
+		doc.StacksDir = cfg.StacksDir
+	}
+	data, err := yaml.Marshal(doc)
 	if err != nil {
 		return "", fmt.Errorf("marshal config: %w", err)
 	}
@@ -122,6 +191,25 @@ func InitConfig(path string, cfg config.Config, prompt func(label, def string) (
 		return "", fmt.Errorf("write %s: %w", resolved, err)
 	}
 	return resolved, nil
+}
+
+// legacyShapeError rewrites a ValidateShape error from the scaffold's
+// hosts.<name>.* paths back to the legacy host.* spellings the prompt fields
+// are named by, so repromptOffendingField's matching keeps pointing at the
+// same prompt. The hosts: map key itself is swapped for the field-free
+// "host" prefix; the rest of the message (and its actionable fix text) is
+// carried through untouched.
+func legacyShapeError(shapeErr error, hostName string) error {
+	return errors.New(strings.ReplaceAll(shapeErr.Error(), "hosts."+hostName+".", "host."))
+}
+
+// initYAML is the marshal shadow for the NEW init format (ADR-0012):
+// marshaling a config.Config directly would emit the legacy host: block, so
+// the scaffolded document goes through this shape instead — the hosts: map
+// with the one scaffolded entry, and the global stacks_dir only when set.
+type initYAML struct {
+	Hosts     map[string]config.HostConfig `yaml:"hosts"`
+	StacksDir string                       `yaml:"stacks_dir,omitempty"`
 }
 
 // field describes one promptable config field: its name as the config

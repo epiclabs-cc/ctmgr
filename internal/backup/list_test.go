@@ -47,7 +47,7 @@ func TestLocalBackupsGroupsAcrossStacks(t *testing.T) {
 	writeTarball(t, filepath.Join(dir, "host1", "web"), "stray_readme.txt", 50)
 	writeTarball(t, dir, "stray_top.tar.gz", 50)
 
-	groups, err := LocalBackups(cfg, "")
+	groups, err := LocalBackups(cfg, "", "")
 	if err != nil {
 		t.Fatalf("LocalBackups = %v, want nil", err)
 	}
@@ -86,7 +86,7 @@ func TestLocalBackupsHostMajorGrouping(t *testing.T) {
 	writeLocalTarball(t, dir, "he-ct02", "web", "he-ct02_web_20261207-0905_UTC.tar.gz", 10)
 	writeLocalTarball(t, dir, "he-ct02", "api", "he-ct02_api_20261207-0905_UTC.tar.gz", 10)
 
-	groups, err := LocalBackups(cfg, "")
+	groups, err := LocalBackups(cfg, "", "")
 	if err != nil {
 		t.Fatalf("LocalBackups = %v, want nil", err)
 	}
@@ -110,7 +110,7 @@ func TestLocalBackupsFilterMatchesAcrossHosts(t *testing.T) {
 	writeLocalTarball(t, dir, "he-ct01", "db", "he-ct01_db_20261207-0905_UTC.tar.gz", 10)
 	writeLocalTarball(t, dir, "he-ct02", "web", "he-ct02_web_20261207-0905_UTC.tar.gz", 10)
 
-	groups, err := LocalBackups(cfg, "web")
+	groups, err := LocalBackups(cfg, "", "web")
 	if err != nil {
 		t.Fatalf("LocalBackups(web) = %v, want nil", err)
 	}
@@ -123,7 +123,7 @@ func TestLocalBackupsFilterMatchesAcrossHosts(t *testing.T) {
 	}
 
 	// A filter matching no stack anywhere yields zero groups, no error.
-	groups, err = LocalBackups(cfg, "nope")
+	groups, err = LocalBackups(cfg, "", "nope")
 	if err != nil {
 		t.Fatalf("LocalBackups(nope) error = %v, want nil", err)
 	}
@@ -141,7 +141,7 @@ func TestLocalBackupsEmptyHostDirSkipped(t *testing.T) {
 	}
 	writeLocalTarball(t, dir, "he-ct01", "web", "he-ct01_web_20261207-0905_UTC.tar.gz", 10)
 
-	groups, err := LocalBackups(cfg, "")
+	groups, err := LocalBackups(cfg, "", "")
 	if err != nil {
 		t.Fatalf("LocalBackups = %v, want nil", err)
 	}
@@ -158,7 +158,7 @@ func TestLocalBackupsEntryMetadata(t *testing.T) {
 	}
 	writeTarball(t, stackDir, "host1_web_20261207-0905_UTC.tar.gz", 1234)
 
-	groups, err := LocalBackups(cfg, "")
+	groups, err := LocalBackups(cfg, "", "")
 	if err != nil || len(groups) != 1 {
 		t.Fatalf("LocalBackups = (%v, %v), want one group and no error", groups, err)
 	}
@@ -185,7 +185,7 @@ func TestLocalBackupsFilterMatchAndMiss(t *testing.T) {
 	}
 
 	// Filter match: exactly one group, the filtered stack.
-	groups, err := LocalBackups(cfg, "web")
+	groups, err := LocalBackups(cfg, "", "web")
 	if err != nil {
 		t.Fatalf("LocalBackups(web) = %v, want nil", err)
 	}
@@ -195,7 +195,7 @@ func TestLocalBackupsFilterMatchAndMiss(t *testing.T) {
 
 	// Filter miss: an unknown stack yields ZERO groups and NO error — the cmd
 	// layer renders the informative message.
-	groups, err = LocalBackups(cfg, "nope")
+	groups, err = LocalBackups(cfg, "", "nope")
 	if err != nil {
 		t.Fatalf("LocalBackups(nope) error = %v, want nil", err)
 	}
@@ -204,12 +204,62 @@ func TestLocalBackupsFilterMatchAndMiss(t *testing.T) {
 	}
 }
 
+func TestLocalBackupsHostFilterMatchesOneHostDir(t *testing.T) {
+	// The host filter prunes the traversal at the hostname level: only that
+	// hostname directory's groups come back — NOT the config's hosts: entry
+	// name (ADR-0012; the dir names are the container hosts' own hostnames
+	// as reported at pull time).
+	cfg := listCfg(t)
+	dir := cfg.Backup.Dir
+	writeLocalTarball(t, dir, "he-ct01", "web", "he-ct01_web_20261207-0905_UTC.tar.gz", 10)
+	writeLocalTarball(t, dir, "he-ct01", "db", "he-ct01_db_20261207-0905_UTC.tar.gz", 10)
+	writeLocalTarball(t, dir, "he-ct02", "web", "he-ct02_web_20261207-0905_UTC.tar.gz", 10)
+
+	groups, err := LocalBackups(cfg, "he-ct01", "")
+	if err != nil {
+		t.Fatalf("LocalBackups(he-ct01) = %v, want nil", err)
+	}
+	if len(groups) != 2 {
+		t.Fatalf("LocalBackups(he-ct01) = %+v, want exactly he-ct01's two groups", groups)
+	}
+	for _, g := range groups {
+		if g.Host != "he-ct01" {
+			t.Errorf("group %s/%s leaked in through the host filter", g.Host, g.Stack)
+		}
+	}
+
+	// Host filter + stack filter compose: one group.
+	groups, err = LocalBackups(cfg, "he-ct01", "db")
+	if err != nil {
+		t.Fatalf("LocalBackups(he-ct01, db) = %v, want nil", err)
+	}
+	if len(groups) != 1 || groups[0].Host != "he-ct01" || groups[0].Stack != "db" {
+		t.Errorf("LocalBackups(he-ct01, db) = %+v, want exactly he-ct01/db", groups)
+	}
+}
+
+func TestLocalBackupsHostFilterMissIsZeroGroupsNoError(t *testing.T) {
+	// An unknown hostname yields ZERO groups and NO error — the cmd layer
+	// renders the informative message. Nothing on disk is consulted for a
+	// host that was never pulled.
+	cfg := listCfg(t)
+	writeLocalTarball(t, cfg.Backup.Dir, "he-ct01", "web", "he-ct01_web_20261207-0905_UTC.tar.gz", 10)
+
+	groups, err := LocalBackups(cfg, "ghost-host", "")
+	if err != nil {
+		t.Fatalf("LocalBackups(ghost-host) error = %v, want nil", err)
+	}
+	if len(groups) != 0 {
+		t.Errorf("LocalBackups(ghost-host) = %+v, want zero groups", groups)
+	}
+}
+
 func TestLocalBackupsMissingBackupDirIsEmpty(t *testing.T) {
 	// backup.dir that does not exist (nothing pulled yet): zero groups, nil
 	// error — an empty listing is NOT an error.
 	cfg := config.Config{Backup: config.BackupConfig{Dir: filepath.Join(t.TempDir(), "does-not-exist")}}
 
-	groups, err := LocalBackups(cfg, "")
+	groups, err := LocalBackups(cfg, "", "")
 	if err != nil {
 		t.Fatalf("LocalBackups = %v, want nil for a missing backup dir", err)
 	}
@@ -220,7 +270,7 @@ func TestLocalBackupsMissingBackupDirIsEmpty(t *testing.T) {
 
 func TestLocalBackupsEmptyDir(t *testing.T) {
 	cfg := listCfg(t) // dir exists but is empty
-	groups, err := LocalBackups(cfg, "")
+	groups, err := LocalBackups(cfg, "", "")
 	if err != nil {
 		t.Fatalf("LocalBackups = %v, want nil", err)
 	}
@@ -241,7 +291,7 @@ func TestLocalBackupsIgnoresForeignFiles(t *testing.T) {
 	writeTarball(t, stackDir, "README.txt", 10)                         // no suffix
 	writeTarball(t, stackDir, "partial.tar.gz.partial", 10)             // suffix not at the end
 
-	groups, err := LocalBackups(cfg, "")
+	groups, err := LocalBackups(cfg, "", "")
 	if err != nil {
 		t.Fatalf("LocalBackups = %v, want nil", err)
 	}
@@ -266,7 +316,7 @@ func TestLocalBackupsStackWithoutBackupsIsNoGroup(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	groups, err := LocalBackups(cfg, "")
+	groups, err := LocalBackups(cfg, "", "")
 	if err != nil {
 		t.Fatalf("LocalBackups = %v, want nil", err)
 	}
@@ -292,7 +342,7 @@ func TestLocalBackupsUnreadableDirIsError(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = os.Chmod(stackDir, 0o700) })
 
-	_, err := LocalBackups(cfg, "web")
+	_, err := LocalBackups(cfg, "", "web")
 	if err == nil {
 		t.Fatal("LocalBackups = nil error, want an error for the unreadable stack dir")
 	}

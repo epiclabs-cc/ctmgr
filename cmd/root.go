@@ -66,10 +66,30 @@ func init() {
 	hostCmd.AddCommand(hostCheckCmd)
 	statusCmd.Flags().StringVar(&statusStack, "stack", "",
 		"limit the report to a single stack (by directory name)")
+	// list backups' own local --host: a REMOTE-HOSTNAME directory filter,
+	// not the global entry selector (see listHostFilter). It shadows the
+	// root's persistent --host (pflag ignores duplicate registration).
+	listBackupsCmd.Flags().StringVar(&listHostFilter, "host", "",
+		`limit the listing to one container host's backup directory (the remote hostname as reported at pull time, NOT the config's hosts: entry name)`)
 	backupCmd.Flags().BoolVar(&backupAll, "all", false,
 		"back up every stack discovered under stacks_dir")
 	backupCmd.Flags().StringVar(&backupMode, "mode", "",
 		`backup mode to force: "live" or "stop-start" (overrides backup.mode and every stacks.<name>.backup.mode in the config for this run)`)
+	// init's own field flags (ADR-0012 for --host-name: the hosts: map key
+	// init scaffolds, distinct from the global --host selector). All given →
+	// non-interactive init.
+	initCmd.Flags().StringVar(&initHostName, "host-name", "",
+		"host name for the scaffolded hosts: entry (default \"default\")")
+	initCmd.Flags().StringVar(&initAddress, "address", "",
+		`container host address ("host" or "host:port")`)
+	initCmd.Flags().StringVar(&initUser, "user", "",
+		"SSH user to connect as")
+	initCmd.Flags().StringVar(&initKey, "key", "",
+		"path to the private SSH key")
+	initCmd.Flags().StringVar(&initKnownHosts, "known-hosts", "",
+		"path to the known_hosts file")
+	initCmd.Flags().StringVar(&initStacksDir, "stacks-dir", "",
+		"remote stacks directory")
 }
 
 // selectHostView resolves the --host flag against a loaded config (ADR-0012

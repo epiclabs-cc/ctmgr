@@ -67,7 +67,7 @@ func TestInitConfigRefusesExistingFile(t *testing.T) {
 	const original = "host:\n  address: keep-me\n"
 	mustWrite(t, path, original, 0o600)
 
-	_, err := InitConfig(path, fullCfg(dir), nil)
+	_, err := InitConfig(path, "default", fullCfg(dir), nil)
 	if err == nil {
 		t.Fatal("InitConfig over an existing file succeeded, want error")
 	}
@@ -83,7 +83,7 @@ func TestInitConfigNonInteractiveWrite(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "sub", "config.yaml")
 
-	written, err := InitConfig(path, fullCfg(dir), nil)
+	written, err := InitConfig(path, "default", fullCfg(dir), nil)
 	if err != nil {
 		t.Fatalf("InitConfig: %v", err)
 	}
@@ -114,7 +114,7 @@ func TestInitConfigNonInteractiveMissingFields(t *testing.T) {
 		"empty key":     {Host: config.HostConfig{Address: "h", User: "u", KnownHosts: "kh"}},
 	} {
 		path := filepath.Join(dir, name+".yaml")
-		_, err := InitConfig(path, cfg, nil)
+		_, err := InitConfig(path, "default", cfg, nil)
 		if err == nil {
 			t.Errorf("%s: InitConfig succeeded non-interactively, want validation error", name)
 		}
@@ -127,19 +127,29 @@ func TestInitConfigNonInteractiveMissingFields(t *testing.T) {
 func TestInitConfigInteractiveDefaults(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config.yaml")
-	// Answer only the address; everything else takes its default.
-	prompt, calls := scriptedPrompt(promptRule{
-		match:  func(label string) bool { return strings.HasPrefix(label, "Container host address") },
-		answer: "host.example.com",
-	})
+	// Answer the host name and the address; everything else takes its
+	// default — except stacks_dir, which is answered non-default ("services")
+	// so the written file carries it (the default "containers" stays
+	// implicit in the new format).
+	prompt, calls := scriptedPrompt(
+		promptRule{
+			match:  func(label string) bool { return strings.HasPrefix(label, "Container host address") },
+			answer: "host.example.com",
+		},
+		promptRule{
+			match:  func(label string) bool { return label == "Remote stacks directory" },
+			answer: "services",
+		},
+	)
 
-	written, err := InitConfig(path, config.Config{}, prompt)
+	written, err := InitConfig(path, "", config.Config{}, prompt)
 	if err != nil {
 		t.Fatalf("InitConfig: %v", err)
 	}
 	wantKey, _ := config.ExpandPath("~/.ssh/ctmgr_ed25519")
 	wantKH, _ := config.ExpandPath("~/.ssh/known_hosts")
 	for _, want := range []promptCall{
+		{label: "host name", def: "default"},
 		{label: "Container host address (\"host\" or \"host:port\")"},
 		{label: "SSH user to connect as", def: currentUserForTest(t)},
 		{label: "Path to the private SSH key", def: "~/.ssh/ctmgr_ed25519"},
@@ -159,11 +169,12 @@ func TestInitConfigInteractiveDefaults(t *testing.T) {
 	}
 	body, _ := os.ReadFile(written)
 	for _, want := range []string{
+		"hosts:",
 		"address: host.example.com",
 		"user: " + currentUserForTest(t),
 		"key: " + wantKey,
 		"known_hosts: " + wantKH,
-		"stacks_dir: containers",
+		"stacks_dir: services",
 	} {
 		if !strings.Contains(string(body), want) {
 			t.Errorf("written config %q: missing %q", body, want)
@@ -187,7 +198,7 @@ func TestInitConfigRepromptsInvalidField(t *testing.T) {
 		},
 	)
 
-	written, err := InitConfig(path, config.Config{}, prompt)
+	written, err := InitConfig(path, "default", config.Config{}, prompt)
 	if err != nil {
 		t.Fatalf("InitConfig: %v", err)
 	}
@@ -200,14 +211,17 @@ func TestInitConfigRepromptsInvalidField(t *testing.T) {
 func TestInitConfigRepromptBounded(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config.yaml")
-	// Always answer an invalid address: the loop must give up, not spin.
+	// Always answer an invalid value: the loop must give up, not spin.
+	// With the hosts-form scaffold projection, stacks_dir is validated
+	// before the hosts entries (config.ValidateShape), so the first
+	// offending field is stacks_dir.
 	alwaysBad := func(label, def string) (string, error) { return "bad@host", nil }
 
-	_, err := InitConfig(path, config.Config{}, alwaysBad)
+	_, err := InitConfig(path, "default", config.Config{}, alwaysBad)
 	if err == nil {
 		t.Fatal("InitConfig with a permanently invalid answer succeeded, want error")
 	}
-	if !strings.Contains(err.Error(), "host.address") {
+	if !strings.Contains(err.Error(), "stacks_dir") {
 		t.Errorf("error %q does not name the offending field", err)
 	}
 	if _, serr := os.Stat(path); !errors.Is(serr, os.ErrNotExist) {
@@ -220,7 +234,7 @@ func TestInitConfigInvalidShapeNoFile(t *testing.T) {
 	cfg := fullCfg(dir)
 	cfg.Host.Address = "host example" // whitespace → invalid shape
 	path := filepath.Join(dir, "config.yaml")
-	_, err := InitConfig(path, cfg, nil)
+	_, err := InitConfig(path, "default", cfg, nil)
 	if err == nil {
 		t.Fatal("InitConfig with an invalid address succeeded, want error")
 	}
@@ -241,9 +255,8 @@ func TestInitConfigModesAndRoundTrip(t *testing.T) {
 	// config.Load applies CTMGR_SSH_KEY; keep the test hermetic.
 	t.Setenv("CTMGR_SSH_KEY", "")
 
-	cfg := fullCfg(dir)
 	path := filepath.Join(dir, "deep", "nested", "config.yaml")
-	written, err := InitConfig(path, cfg, nil)
+	written, err := InitConfig(path, "ct-a", fullCfg(dir), nil)
 	if err != nil {
 		t.Fatalf("InitConfig: %v", err)
 	}
@@ -267,34 +280,40 @@ func TestInitConfigModesAndRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("config.Load on the file init wrote: %v", err)
 	}
-	cfg.Host.Key = key // loaded form has ~ expanded; ours was already absolute
-	cfg.Host.KnownHosts = kh
-	// M3: config.Load applies the backup defaults (dir/remote_dir/mode/
-	// keep_remote/timezone); fullCfg writes no backup section, so mirror those
-	// defaults onto the want side. DefaultBackupDir is ~-prefixed and gets
-	// expanded locally by Load.
+	// The written shape is the NEW hosts: form (ADR-0012): after Load the
+	// entry named by init's host-name argument is populated, with the
+	// resolved stacks dir; the legacy mirrors stay empty. M3: config.Load
+	// applies the backup defaults (dir/remote_dir/mode/keep_remote/
+	// timezone); init writes no backup section, so mirror those defaults.
+	// DefaultBackupDir is ~-prefixed and gets expanded locally by Load.
 	home, err := os.UserHomeDir()
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg.Backup = config.BackupConfig{
-		Dir:        filepath.Join(home, "backups", "ctmgr"),
-		RemoteDir:  config.DefaultBackupRemoteDir,
-		Mode:       config.DefaultBackupMode,
-		Timezone:   config.DefaultBackupTimezone,
-		KeepRemote: config.DefaultBackupKeep,
+	want := config.Config{
+		StacksDir: "services", // the global stacks_dir init wrote
+		Backup: config.BackupConfig{
+			Dir:        filepath.Join(home, "backups", "ctmgr"),
+			RemoteDir:  config.DefaultBackupRemoteDir,
+			Mode:       config.DefaultBackupMode,
+			Timezone:   config.DefaultBackupTimezone,
+			KeepRemote: config.DefaultBackupKeep,
+		},
+		Hosts: map[string]config.HostConfig{
+			"ct-a": {
+				Address:    "host.example.com",
+				User:       "ctmgr",
+				Key:        key,
+				KnownHosts: kh,
+				StacksDir:  "services", // resolved: the global stacks_dir
+			},
+		},
+		StacksByHost: map[string]map[string]config.StackConfig{"ct-a": nil},
 	}
-	// ADR-0012: config.Load normalizes the legacy block into the multi-host
-	// model — one implicit host named "default" (with the resolved stacks
-	// dir) and the (empty) per-host stacks map under it.
-	legacy := cfg.Host
-	legacy.StacksDir = "services" // resolved: the global stacks_dir
-	cfg.Hosts = map[string]config.HostConfig{"default": legacy}
-	cfg.StacksByHost = map[string]map[string]config.StackConfig{"default": nil}
-	// reflect.DeepEqual (not ==): Config gained a map field (stacks, M3),
-	// making the struct non-comparable.
-	if !reflect.DeepEqual(loaded, cfg) {
-		t.Errorf("round trip mismatch:\n got %+v\nwant %+v", loaded, cfg)
+	// reflect.DeepEqual (not ==): Config carries map fields, making the
+	// struct non-comparable.
+	if !reflect.DeepEqual(loaded, want) {
+		t.Errorf("round trip mismatch:\n got %+v\nwant %+v", loaded, want)
 	}
 }
 
@@ -307,7 +326,7 @@ func TestInitConfigTildeExpansion(t *testing.T) {
 	cfg.Host.KnownHosts = "~/known_hosts"
 	path := filepath.Join(dir, "config.yaml")
 
-	written, err := InitConfig(path, cfg, nil)
+	written, err := InitConfig(path, "default", cfg, nil)
 	if err != nil {
 		t.Fatalf("InitConfig: %v", err)
 	}
@@ -318,6 +337,180 @@ func TestInitConfigTildeExpansion(t *testing.T) {
 	if !strings.Contains(string(body), "known_hosts: "+filepath.Join(home, "known_hosts")) {
 		t.Errorf("written config %q: known_hosts ~ was not expanded", body)
 	}
+}
+
+// TestInitConfigHostsShape asserts the written YAML shape in the NEW format
+// (ADR-0012): the hosts: map with the one scaffolded entry, the default
+// stacks_dir left implicit, and NO legacy host: key. The file round-trips
+// through config.Load with Hosts["default"] populated.
+func TestInitConfigHostsShape(t *testing.T) {
+	dir := t.TempDir()
+	key := filepath.Join(dir, "key")
+	kh := filepath.Join(dir, "known_hosts")
+	mustWrite(t, key, "PRIVATE", 0o600)
+	mustWrite(t, kh, "host ssh-ed25519 AAAA", 0o600)
+	t.Setenv("CTMGR_SSH_KEY", "")
+
+	path := filepath.Join(dir, "config.yaml")
+	written, err := InitConfig(path, "", config.Config{
+		Host: config.HostConfig{
+			Address:    "host.example.com",
+			User:       "ctmgr",
+			Key:        key,
+			KnownHosts: kh,
+		},
+		// stacks_dir left empty → the default "containers" must stay
+		// implicit (not written).
+	}, nil)
+	if err != nil {
+		t.Fatalf("InitConfig: %v", err)
+	}
+	body, err := os.ReadFile(written)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := string(body)
+	if !strings.HasPrefix(got, "hosts:\n") {
+		t.Errorf("written config %q does not start with the hosts: key", got)
+	}
+	if !strings.Contains(got, "    default:\n") {
+		t.Errorf("written config %q lacks the default host entry", got)
+	}
+	if strings.Contains(got, "\nhost:") || strings.HasPrefix(got, "host:") {
+		t.Errorf("written config %q carries the legacy host: key", got)
+	}
+	if strings.Contains(got, "stacks_dir") {
+		t.Errorf("written config %q writes the default stacks_dir (must stay implicit)", got)
+	}
+
+	loaded, err := config.Load(written)
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+	hc, ok := loaded.Hosts["default"]
+	if !ok {
+		t.Fatalf("loaded.Hosts = %+v, want a \"default\" entry", loaded.Hosts)
+	}
+	if hc.Address != "host.example.com" || hc.User != "ctmgr" || hc.Key != key || hc.KnownHosts != kh {
+		t.Errorf("loaded.Hosts[\"default\"] = %+v, want the scaffolded fields", hc)
+	}
+	if loaded.StacksDir != config.DefaultStacksDir {
+		t.Errorf("loaded.StacksDir = %q, want the default %q", loaded.StacksDir, config.DefaultStacksDir)
+	}
+}
+
+// TestInitConfigHostNameFlag proves a --host-name-style name flows into the
+// written hosts: map key and round-trips through config.Load.
+func TestInitConfigHostNameFlag(t *testing.T) {
+	dir := t.TempDir()
+	key := filepath.Join(dir, "key")
+	kh := filepath.Join(dir, "known_hosts")
+	mustWrite(t, key, "PRIVATE", 0o600)
+	mustWrite(t, kh, "host ssh-ed25519 AAAA", 0o600)
+	t.Setenv("CTMGR_SSH_KEY", "")
+
+	path := filepath.Join(dir, "config.yaml")
+	written, err := InitConfig(path, "ct-b", fullCfg(dir), nil)
+	if err != nil {
+		t.Fatalf("InitConfig: %v", err)
+	}
+	body, _ := os.ReadFile(written)
+	if !strings.Contains(string(body), "    ct-b:\n") {
+		t.Errorf("written config %q lacks the ct-b hosts entry", body)
+	}
+	loaded, err := config.Load(written)
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+	if _, ok := loaded.Hosts["ct-b"]; !ok {
+		t.Errorf("loaded.Hosts = %+v, want a \"ct-b\" entry", loaded.Hosts)
+	}
+}
+
+// TestInitConfigHostNameInvalidRefusal proves a non-interactive host name
+// outside the charset is refused (no file written), naming the rule.
+func TestInitConfigHostNameInvalidRefusal(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yaml")
+	_, err := InitConfig(path, "bad.name", fullCfg(dir), nil)
+	if err == nil {
+		t.Fatal("InitConfig with an invalid host name succeeded, want error")
+	}
+	if !strings.Contains(err.Error(), "invalid host name") {
+		t.Errorf("error %q does not carry the host-name rule", err)
+	}
+	if _, serr := os.Stat(path); !errors.Is(serr, os.ErrNotExist) {
+		t.Error("config file was written despite the invalid host name")
+	}
+}
+
+// TestInitConfigHostNameRepromptAndBounded proves the interactive host-name
+// charset check re-asks (bounded): an invalid first answer is corrected on
+// the re-ask, and a permanently invalid answer gives up with the rule named.
+func TestInitConfigHostNameRepromptAndBounded(t *testing.T) {
+	dir := t.TempDir()
+
+	t.Run("re-ask fixes an invalid name", func(t *testing.T) {
+		path := filepath.Join(dir, "fixed.yaml")
+		prompt, _ := scriptedPrompt(
+			promptRule{
+				match:  func(label string) bool { return strings.HasPrefix(label, "Container host address") },
+				answer: "host.example.com",
+			},
+			promptRule{
+				match:  func(label string) bool { return strings.HasPrefix(label, "SSH user") },
+				answer: "ctmgr",
+			},
+			promptRule{
+				match:  func(label string) bool { return strings.HasPrefix(label, "Path to the private SSH key") },
+				answer: filepath.Join(dir, "key"),
+			},
+			promptRule{
+				match:  func(label string) bool { return strings.HasPrefix(label, "Path to the known_hosts file") },
+				answer: filepath.Join(dir, "kh"),
+			},
+			promptRule{
+				match:  func(label string) bool { return strings.HasPrefix(label, "host name — ") },
+				answer: "ct-b",
+			},
+		)
+		// First answer ("bad name") hits the charset rule; the re-ask (whose
+		// label carries the error) answers "ct-b".
+		answerHost := []string{"bad name"}
+		prompt2 := func(label, def string) (string, error) {
+			if strings.HasPrefix(label, "host name") {
+				if len(answerHost) == 1 {
+					v := answerHost[0]
+					answerHost = nil
+					return v, nil
+				}
+			}
+			return prompt(label, def)
+		}
+		written, err := InitConfig(path, "", config.Config{}, prompt2)
+		if err != nil {
+			t.Fatalf("InitConfig: %v", err)
+		}
+		body, _ := os.ReadFile(written)
+		if !strings.Contains(string(body), "    ct-b:\n") {
+			t.Errorf("written config %q lacks the corrected ct-b entry", body)
+		}
+	})
+
+	t.Run("permanently invalid name gives up", func(t *testing.T) {
+		path := filepath.Join(dir, "stubborn.yaml")
+		alwaysBad := func(label, def string) (string, error) { return "bad name", nil }
+		_, err := InitConfig(path, "", config.Config{}, alwaysBad)
+		if err == nil {
+			t.Fatal("InitConfig with a permanently invalid host name succeeded, want error")
+		}
+		if !strings.Contains(err.Error(), "invalid host name") {
+			t.Errorf("error %q does not carry the host-name rule", err)
+		}
+		if _, serr := os.Stat(path); !errors.Is(serr, os.ErrNotExist) {
+			t.Error("config file was written despite the invalid host name")
+		}
+	})
 }
 
 // currentUserForTest returns the OS user name the same way the default
