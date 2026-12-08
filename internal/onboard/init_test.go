@@ -284,6 +284,13 @@ func TestInitConfigModesAndRoundTrip(t *testing.T) {
 		Timezone:   config.DefaultBackupTimezone,
 		KeepRemote: config.DefaultBackupKeep,
 	}
+	// ADR-0012: config.Load normalizes the legacy block into the multi-host
+	// model — one implicit host named "default" (with the resolved stacks
+	// dir) and the (empty) per-host stacks map under it.
+	legacy := cfg.Host
+	legacy.StacksDir = "services" // resolved: the global stacks_dir
+	cfg.Hosts = map[string]config.HostConfig{"default": legacy}
+	cfg.StacksByHost = map[string]map[string]config.StackConfig{"default": nil}
 	// reflect.DeepEqual (not ==): Config gained a map field (stacks, M3),
 	// making the struct non-comparable.
 	if !reflect.DeepEqual(loaded, cfg) {

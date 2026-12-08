@@ -4,13 +4,16 @@
 package config
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -76,7 +79,8 @@ type StackConfig struct {
 	Backup *BackupConfig `yaml:"backup,omitempty"`
 }
 
-// HostConfig describes the single remote host ctmgr talks to (v1).
+// HostConfig describes one remote host ctmgr talks to: the singular legacy
+// `host:` block (v1) or one entry of the `hosts:` map (ADR-0012).
 type HostConfig struct {
 	// Address is "host" or "host:port" (port 1-65535; default port 22).
 	Address string `yaml:"address"`
@@ -87,18 +91,47 @@ type HostConfig struct {
 	// KnownHosts is the path to the known_hosts file used for host-key
 	// verification. Required; ~ is expanded.
 	KnownHosts string `yaml:"known_hosts"`
+	// StacksDir optionally overrides the global stacks_dir for this host
+	// (ADR-0012); empty means "inherit the global stacks_dir". It is only
+	// meaningful in hosts: entries — the legacy host: block has no
+	// stacks_dir of its own (a top-level stacks_dir serves there), and
+	// setting host.stacks_dir is rejected at load. After Load, StacksDir on
+	// every normalized Hosts entry is RESOLVED: the override if set, else
+	// the global stacks_dir.
+	StacksDir string `yaml:"stacks_dir,omitempty"`
 }
 
-// Config is the full ctmgr configuration (v1: single host).
+// Config is the full ctmgr configuration. v0.2.0 (ADR-0012) adds multi-host:
+// a `hosts:` map of named hosts replaces the singular `host:` block, and
+// per-stack overrides become nested (stacks.<host>.<stack>); the legacy
+// singular forms keep working unchanged and are normalized into the same
+// model (the legacy block becomes one implicit host named "default").
+//
+// After Load, Hosts is ALWAYS populated (legacy configs get the
+// {"default": …} view) and every host has its StacksByHost key. Host and
+// Stacks are the LEGACY MIRRORS: still populated for legacy configs so the
+// not-yet-migrated consumers (backup/upgrade/core/cmd — pass 2 migrates
+// them) keep working unchanged; for hosts: configs they are left empty.
 type Config struct {
 	Host      HostConfig `yaml:"host"`
 	StacksDir string     `yaml:"stacks_dir"`
 	// Backup is the top-level backup policy (ADR-0004); defaults are applied
 	// at load time.
 	Backup BackupConfig `yaml:"backup,omitempty"`
-	// Stacks maps stack names (directory names under stacks_dir) to
-	// per-stack overrides. A nil map means no overrides.
-	Stacks map[string]StackConfig `yaml:"stacks,omitempty"`
+	// Hosts is the multi-host map (ADR-0012): host name → connection config.
+	// Mutually exclusive with the legacy host: block. Names must match
+	// ^[A-Za-z0-9_-]+$ (see validateHostName).
+	Hosts map[string]HostConfig `yaml:"hosts,omitempty"`
+	// Stacks is the LEGACY MIRROR of the flat stacks.<stack> overrides. It
+	// carries no decode role anymore — the polymorphic `stacks:` key is
+	// decoded through the form shadows (see configFlatStacks) and populated
+	// here for legacy configs; hosts: configs leave it nil. Tagged "-" so
+	// the mirror never shadows the user-facing key in either direction.
+	Stacks map[string]StackConfig `yaml:"-"`
+	// StacksByHost is the normalized per-host stacks map (ADR-0012):
+	// host name → stack name → per-stack overrides. Populated for BOTH
+	// forms after Load (legacy flat stacks land under "default").
+	StacksByHost map[string]map[string]StackConfig `yaml:"-"`
 }
 
 // warnOut is where warnings are written. A variable (not a direct
@@ -145,18 +178,54 @@ func Load(path string) (Config, error) {
 	return cfg, nil
 }
 
+// The `stacks:` key is shape-polymorphic (ADR-0012): flat —
+// `stacks.<stack>` — under the legacy host: block, or nested —
+// `stacks.<host>.<stack>` — under hosts:. Both shapes cannot live on Config
+// under one yaml key, so the document is decoded through the
+// form-appropriate shadow below and the result copied into Config's fields.
+// The legacy flat form is accepted ONLY with the legacy host: block (mapped
+// to "default"); under hosts: it is rejected as ambiguous (a stack named
+// like a host would silently change meaning). Keep the shared fields in
+// sync with Config — these shadows exist only to give the one yaml key a
+// concrete type per form.
+type configFlatStacks struct {
+	Host      HostConfig             `yaml:"host"`
+	StacksDir string                 `yaml:"stacks_dir"`
+	Backup    BackupConfig           `yaml:"backup,omitempty"`
+	Hosts     map[string]HostConfig  `yaml:"hosts,omitempty"`
+	Stacks    map[string]StackConfig `yaml:"stacks,omitempty"`
+}
+
+type configNestedStacks struct {
+	Host      HostConfig                        `yaml:"host"`
+	StacksDir string                            `yaml:"stacks_dir"`
+	Backup    BackupConfig                      `yaml:"backup,omitempty"`
+	Hosts     map[string]HostConfig             `yaml:"hosts,omitempty"`
+	Stacks    map[string]map[string]StackConfig `yaml:"stacks,omitempty"`
+}
+
 // DecodeStrict reads a YAML config from r with the same decoding rules Load
 // applies: strict field checking (unknown YAML fields are errors carrying
 // file+line context) and multi-document rejection. The CTMGR_SSH_KEY
-// environment variable, if set and non-empty, replaces host.key. It performs
+// environment variable, if set and non-empty, replaces the legacy host
+// block's key. It performs
 // NO validation and NO file-existence checks — that is the caller's job —
 // which is why it is exported: internal/onboard loads the config leniently
 // to source command defaults before the referenced files exist.
+//
+// The polymorphic stacks: key is resolved here (not at validate time)
+// because the legacy mirror contract is decode-level: after DecodeStrict,
+// legacy configs already carry the flat Stacks mirror.
 func DecodeStrict(path string, r io.Reader) (Config, error) {
-	var cfg Config
-	dec := yaml.NewDecoder(r)
-	dec.KnownFields(true)
-	if err := dec.Decode(&cfg); err != nil {
+	// The reader is not re-readable, but the stacks disambiguation may need
+	// a second strict pass over the same document — buffer it.
+	data, err := io.ReadAll(r)
+	if err != nil {
+		return Config{}, fmt.Errorf("%s: cannot read config: %w", path, err)
+	}
+
+	cfg, err := decodeStacksPolymorphic(data)
+	if err != nil {
 		if errors.Is(err, io.EOF) {
 			return Config{}, fmt.Errorf("%s: %w", path, ErrEmptyConfig)
 		}
@@ -167,16 +236,106 @@ func DecodeStrict(path string, r io.Reader) (Config, error) {
 	// and any rest silently ignored, so a second document is a config error.
 	// Per spec, ANY non-EOF outcome of the second decode — including a parse
 	// error inside the second document — surfaces as the multi-doc error.
+	// The first document is decoded into a sink to advance past it (it
+	// already decoded cleanly above, via the shadows).
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true)
+	var sink configFlatStacks
 	var extra Config
+	_ = dec.Decode(&sink)
 	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
 		return Config{}, fmt.Errorf("config contains multiple YAML documents (%s)", path)
 	}
 
-	if v := os.Getenv("CTMGR_SSH_KEY"); v != "" {
+	if v := os.Getenv("CTMGR_SSH_KEY"); v != "" && len(cfg.Hosts) == 0 {
+		// Legacy form only: one environment key cannot stand in for several
+		// hosts' keys, and hosts: configs keep their per-entry keys.
 		cfg.Host.Key = v
 	}
 	return cfg, nil
 }
+
+// decodeStacksPolymorphic decodes the first document into a Config,
+// resolving the polymorphic stacks: key by the config's host form
+// (configFlatStacks / configNestedStacks docs carry the details). The
+// returned errors are the yaml decode errors themselves (file+line context
+// intact) plus the structural-ambiguity errors: host:+hosts: mutual
+// exclusion and the flat-stacks-under-hosts: rejection. Field validation is
+// NOT done here. io.EOF propagates for an empty input (caller maps it to
+// ErrEmptyConfig).
+func decodeStacksPolymorphic(data []byte) (Config, error) {
+	// Pass 1 — the flat shadow. Doubles as the host-form sniff: Hosts fills
+	// even when the stacks subtree type-errors (yaml.v3 accumulates
+	// unmarshal errors and keeps decoding sibling fields).
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true)
+	var flat configFlatStacks
+	flatErr := dec.Decode(&flat)
+	if errors.Is(flatErr, io.EOF) {
+		return Config{}, flatErr
+	}
+	if flatErr == nil && len(flat.Hosts) == 0 {
+		// Legacy form (no hosts: map): flat stacks are THE interpretation.
+		return Config{
+			Host:      flat.Host,
+			StacksDir: flat.StacksDir,
+			Backup:    flat.Backup,
+			Stacks:    flat.Stacks,
+		}, nil
+	}
+
+	// Pass 2 — the nested shadow, over a fresh decoder (pass 1's stream
+	// moved past the first document).
+	var nested configNestedStacks
+	nestedErr := strictDecode(data, &nested)
+	if nestedErr == nil {
+		if len(nested.Hosts) == 0 {
+			// The stacks block only makes sense as nested, but there is no
+			// hosts map to give the host names meaning — whether the doc
+			// carries a legacy host: block or no host form at all.
+			return Config{}, errors.New("stacks: this stacks block is keyed per host (stacks.<host>.<stack>), which requires the hosts: form; either add hosts: or — for a single host — key stacks directly: stacks.<stack>")
+		}
+		if nested.Host != (HostConfig{}) {
+			return Config{}, errHostAndHosts
+		}
+		return Config{
+			Host:         nested.Host,
+			StacksDir:    nested.StacksDir,
+			Backup:       nested.Backup,
+			Hosts:        nested.Hosts,
+			StacksByHost: nested.Stacks,
+		}, nil
+	}
+
+	// Both interpretations failed — or the ambiguous flat+hosts case.
+	if flatErr == nil {
+		// The flat decode "succeeded" only because every stacks entry
+		// happened to also fit StackConfig (e.g. empty overrides); with
+		// hosts: present, flat stacks are ambiguous — rejected.
+		if flat.Host != (HostConfig{}) {
+			return Config{}, errHostAndHosts
+		}
+		return Config{}, errors.New("stacks: with multiple hosts, stacks are keyed per host: stacks.<host>.<stack> (the flat stacks.<stack> form is only valid with the legacy host: block)")
+	}
+	// Pick the error that matches the host form (the other pass failed on
+	// the shape mismatch, not on what the user wrote).
+	if len(flat.Hosts) > 0 {
+		return Config{}, nestedErr
+	}
+	return Config{}, flatErr
+}
+
+// strictDecode decodes the first YAML document from data into target with
+// strict field checking.
+func strictDecode(data []byte, target any) error {
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true)
+	return dec.Decode(target)
+}
+
+// errHostAndHosts is the mutual-exclusion error for a config carrying both
+// the legacy host: block and the hosts: map (ADR-0012).
+var errHostAndHosts = errors.New("host: and hosts: are mutually exclusive: the config defines both; a legacy host: block keeps working unchanged on its own (one implicit host named \"default\") — to define multiple hosts, move its fields under hosts: and drop host")
 
 // ValidateShape checks the config's format rules only: the address form
 // ("host" or "host:port", no "@", no whitespace), that user / key /
@@ -187,18 +346,30 @@ func DecodeStrict(path string, r io.Reader) (Config, error) {
 // fields are valid here because Load defaults them — this is what lets
 // internal/onboard validate an assembled-but-not-yet-written config. It
 // performs NO file-existence checks and mutates nothing.
+//
+// ADR-0012: the same rules are applied to every hosts: entry (name charset,
+// address/user/key/known_hosts required, per-host stacks_dir allowlist) and
+// to the nested stacks map (stacks.<host>.<stack>) — including that every
+// stacks.<host> names a host defined in hosts:.
 func ValidateShape(cfg Config) error {
-	if err := validateAddress(cfg.Host.Address); err != nil {
-		return err
-	}
-	if strings.TrimSpace(cfg.Host.User) == "" {
-		return errors.New("host.user is required: the SSH user to connect as (e.g. \"ctmgr\")")
-	}
-	if strings.TrimSpace(cfg.Host.Key) == "" {
-		return errors.New("host.key is required: path to your private SSH key (e.g. \"~/.ssh/id_ed25519\"), or set CTMGR_SSH_KEY")
-	}
-	if strings.TrimSpace(cfg.Host.KnownHosts) == "" {
-		return errors.New("host.known_hosts is required: path to your known_hosts file (e.g. \"~/.ssh/known_hosts\"); fix: create it with ssh-keyscan <host> >> ~/.ssh/known_hosts")
+	// The legacy block's field rules apply to the legacy form only — and to
+	// a config with no host form at all, where they produce the familiar
+	// "host.address is required". A hosts: config carries the same rules per
+	// entry under its hosts.<name>.* paths (below). The host:+hosts: mutual
+	// exclusion is enforced at decode time (decodeStacksPolymorphic).
+	if len(cfg.Hosts) == 0 {
+		if err := validateAddress(cfg.Host.Address); err != nil {
+			return err
+		}
+		if strings.TrimSpace(cfg.Host.User) == "" {
+			return errors.New("host.user is required: the SSH user to connect as (e.g. \"ctmgr\")")
+		}
+		if strings.TrimSpace(cfg.Host.Key) == "" {
+			return errors.New("host.key is required: path to your private SSH key (e.g. \"~/.ssh/id_ed25519\"), or set CTMGR_SSH_KEY")
+		}
+		if strings.TrimSpace(cfg.Host.KnownHosts) == "" {
+			return errors.New("host.known_hosts is required: path to your known_hosts file (e.g. \"~/.ssh/known_hosts\"); fix: create it with ssh-keyscan <host> >> ~/.ssh/known_hosts")
+		}
 	}
 	if cfg.StacksDir != "" {
 		if err := validateStacksDir(cfg.StacksDir); err != nil {
@@ -217,6 +388,57 @@ func ValidateShape(cfg Config) error {
 		}
 		if err := validateBackupFields("stacks."+name+".backup", *sc.Backup); err != nil {
 			return err
+		}
+	}
+	// Multi-host (ADR-0012): every hosts: entry follows the same field rules
+	// as the legacy block, under its hosts.<name>.* path. Sorted for
+	// deterministic errors (map iteration order is randomized).
+	for _, name := range sortedHostNames(cfg.Hosts) {
+		hc := cfg.Hosts[name]
+		if err := validateHostName(name); err != nil {
+			return err
+		}
+		if err := validateAddressField("hosts."+name+".address", "hosts."+name+".user", hc.Address); err != nil {
+			return err
+		}
+		if strings.TrimSpace(hc.User) == "" {
+			return fmt.Errorf("hosts.%s.user is required: the SSH user to connect as (e.g. \"ctmgr\")", name)
+		}
+		if strings.TrimSpace(hc.Key) == "" {
+			return fmt.Errorf("hosts.%s.key is required: path to your private SSH key (e.g. \"~/.ssh/id_ed25519\")", name)
+		}
+		if strings.TrimSpace(hc.KnownHosts) == "" {
+			return fmt.Errorf("hosts.%s.known_hosts is required: path to your known_hosts file (e.g. \"~/.ssh/known_hosts\"); fix: create it with ssh-keyscan <host> >> ~/.ssh/known_hosts", name)
+		}
+		if hc.StacksDir != "" {
+			if err := validateStacksDir(hc.StacksDir); err != nil {
+				return fmt.Errorf("hosts.%s.stacks_dir: %w", name, err)
+			}
+		}
+	}
+	// Nested stacks (ADR-0012): stacks.<host>.<stack> — the host level must
+	// name a host defined in hosts:, the stack level follows the same rules
+	// as the legacy flat form. StacksByHost is populated by DecodeStrict for
+	// hosts: configs (and by Load's normalization for legacy ones); a
+	// hand-built config fills it directly.
+	for _, host := range slices.Sorted(maps.Keys(cfg.StacksByHost)) {
+		stacks := cfg.StacksByHost[host]
+		if len(cfg.Hosts) > 0 {
+			if _, ok := cfg.Hosts[host]; !ok {
+				return fmt.Errorf("stacks.%s: unknown host; hosts: defines: %s", host, strings.Join(sortedHostNames(cfg.Hosts), ", "))
+			}
+		}
+		for _, stack := range slices.Sorted(maps.Keys(stacks)) {
+			sc := stacks[stack]
+			if err := validateStackKey(stack); err != nil {
+				return fmt.Errorf("stacks.%s: %w", host, err)
+			}
+			if sc.Backup == nil {
+				continue
+			}
+			if err := validateBackupFields("stacks."+host+"."+stack+".backup", *sc.Backup); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -247,7 +469,10 @@ func validateBackupFields(prefix string, b BackupConfig) error {
 }
 
 // normalizeAndValidate applies defaults and validates every field,
-// expanding ~ in paths and checking that key material exists.
+// expanding ~ in paths and checking that key material exists. It also builds
+// the normalized multi-host model (ADR-0012): Hosts is always populated
+// afterwards (legacy configs become one implicit host named "default") and
+// every host's StacksDir is resolved (override or global).
 func (c *Config) normalizeAndValidate(path string) error {
 	// Trim before validation: an accidentally quoted " host.example.com " or
 	// a stray trailing space must not turn into a phantom file path or user
@@ -256,35 +481,110 @@ func (c *Config) normalizeAndValidate(path string) error {
 	c.Host.User = strings.TrimSpace(c.Host.User)
 	c.Host.Key = strings.TrimSpace(c.Host.Key)
 	c.Host.KnownHosts = strings.TrimSpace(c.Host.KnownHosts)
+	// hosts: entries get the same treatment (sorted: deterministic errors).
+	for _, name := range sortedHostNames(c.Hosts) {
+		h := c.Hosts[name]
+		h.User = strings.TrimSpace(h.User)
+		h.Key = strings.TrimSpace(h.Key)
+		h.KnownHosts = strings.TrimSpace(h.KnownHosts)
+		c.Hosts[name] = h
+	}
 	if err := ValidateShape(*c); err != nil {
 		return err
 	}
-	key, err := ExpandPath(c.Host.Key)
-	if err != nil {
-		return fmt.Errorf("host.key: %w", err)
-	}
-	c.Host.Key = key
-	if err := requireFile("host.key", key, "point host.key (or CTMGR_SSH_KEY) at your private SSH key"); err != nil {
-		return err
-	}
-	warnIfWorldReadable(key)
-
-	if c.Host.KnownHosts == "" {
-		return errors.New("host.known_hosts is required: path to your known_hosts file (e.g. \"~/.ssh/known_hosts\"); fix: create it with ssh-keyscan <host> >> ~/.ssh/known_hosts")
-	}
-	kh, err := ExpandPath(c.Host.KnownHosts)
-	if err != nil {
-		return fmt.Errorf("host.known_hosts: %w", err)
-	}
-	c.Host.KnownHosts = kh
-	if err := requireFile("host.known_hosts", kh,
-		fmt.Sprintf("create it with: ssh-keyscan %s >> %s", c.Host.Address, kh)); err != nil {
-		return err
-	}
-	warnIfGroupWorldWritable(kh)
 
 	if c.StacksDir == "" {
 		c.StacksDir = DefaultStacksDir
+	}
+
+	if len(c.Hosts) == 0 {
+		// Legacy single-host block (the only form v0.1 knew). The mutual
+		// exclusion and the host.stacks_dir rejection live in the decode
+		// step; here the block is expanded, existence-checked, and then
+		// mirrored into the normalized multi-host model as "default".
+		key, err := ExpandPath(c.Host.Key)
+		if err != nil {
+			return fmt.Errorf("host.key: %w", err)
+		}
+		c.Host.Key = key
+		if err := requireFile("host.key", key, "point host.key (or CTMGR_SSH_KEY) at your private SSH key"); err != nil {
+			return err
+		}
+		warnIfWorldReadable(key)
+
+		if c.Host.KnownHosts == "" {
+			return errors.New("host.known_hosts is required: path to your known_hosts file (e.g. \"~/.ssh/known_hosts\"); fix: create it with ssh-keyscan <host> >> ~/.ssh/known_hosts")
+		}
+		kh, err := ExpandPath(c.Host.KnownHosts)
+		if err != nil {
+			return fmt.Errorf("host.known_hosts: %w", err)
+		}
+		c.Host.KnownHosts = kh
+		if err := requireFile("host.known_hosts", kh,
+			fmt.Sprintf("create it with: ssh-keyscan %s >> %s", c.Host.Address, kh)); err != nil {
+			return err
+		}
+		warnIfGroupWorldWritable(kh)
+
+		// Normalized multi-host view (ADR-0012): the legacy block IS one host
+		// named "default". It cannot set its own stacks_dir (that field
+		// belongs to hosts: entries), so it resolves to the global one. The
+		// legacy mirrors (c.Host, c.Stacks) stay populated — pass 2 migrates
+		// their consumers.
+		legacy := c.Host
+		legacy.StacksDir = c.StacksDir
+		c.Hosts = map[string]HostConfig{"default": legacy}
+		if c.StacksByHost == nil {
+			c.StacksByHost = map[string]map[string]StackConfig{}
+		}
+		if _, ok := c.StacksByHost["default"]; !ok {
+			c.StacksByHost["default"] = c.Stacks
+		}
+	} else {
+		// Multi-host (ADR-0012): every entry is expanded and
+		// existence-checked under its hosts.<name>.* path, and its stacks
+		// dir resolved (per-host override, else the global stacks_dir).
+		for _, name := range sortedHostNames(c.Hosts) {
+			h := c.Hosts[name]
+			key, err := ExpandPath(h.Key)
+			if err != nil {
+				return fmt.Errorf("hosts.%s.key: %w", name, err)
+			}
+			h.Key = key
+			if err := requireFile("hosts."+name+".key", key, "point it at this host's private SSH key"); err != nil {
+				return err
+			}
+			warnIfWorldReadable(key)
+
+			kh, err := ExpandPath(h.KnownHosts)
+			if err != nil {
+				return fmt.Errorf("hosts.%s.known_hosts: %w", name, err)
+			}
+			h.KnownHosts = kh
+			if err := requireFile("hosts."+name+".known_hosts", kh,
+				fmt.Sprintf("create it with: ssh-keyscan %s >> %s", h.Address, kh)); err != nil {
+				return err
+			}
+			warnIfGroupWorldWritable(kh)
+
+			if h.StacksDir == "" {
+				h.StacksDir = c.StacksDir
+			}
+			c.Hosts[name] = h
+		}
+		// The legacy mirrors stay EMPTY for multi-host configs: they are
+		// new, no legacy consumer reads them, and pass 2 migrates consumers
+		// to Hosts/StacksByHost.
+	}
+	// Every host gets its StacksByHost key (nil inner map when there are no
+	// overrides for it — "hosts not present in nested stacks are fine").
+	if c.StacksByHost == nil {
+		c.StacksByHost = map[string]map[string]StackConfig{}
+	}
+	for name := range c.Hosts {
+		if _, ok := c.StacksByHost[name]; !ok {
+			c.StacksByHost[name] = nil
+		}
 	}
 
 	// Backup defaults (ADR-0004/M3). Zero values mean unset; note that an
@@ -323,14 +623,23 @@ func (c *Config) normalizeAndValidate(path string) error {
 // host.user) and any whitespace, which would otherwise silently truncate or
 // misroute the SSH target.
 func validateAddress(addr string) error {
+	return validateAddressField("host.address", "host.user", addr)
+}
+
+// validateAddressField is validateAddress parameterized over the YAML paths:
+// field is the address field's path ("host.address" for the legacy block,
+// "hosts.<name>.address" for a hosts: entry) and userField the sibling user
+// field the @-form fix points at, so hosts: entries get actionable errors
+// under their own path.
+func validateAddressField(field, userField, addr string) error {
 	if strings.TrimSpace(addr) == "" {
-		return errors.New("host.address is required: the container host to connect to (e.g. \"host.example.com\" or \"host.example.com:2222\")")
+		return fmt.Errorf("%s is required: the container host to connect to (e.g. \"host.example.com\" or \"host.example.com:2222\")", field)
 	}
 	if strings.Contains(addr, "@") {
-		return fmt.Errorf("host.address %q contains \"@\"; put the user in host.user, not in the address", addr)
+		return fmt.Errorf("%s %q contains \"@\"; put the user in %s, not in the address", field, addr, userField)
 	}
 	if strings.ContainsAny(addr, " \t\r\n\f\v") {
-		return fmt.Errorf("host.address %q contains whitespace; use a bare host name or \"host:port\" without spaces", addr)
+		return fmt.Errorf("%s %q contains whitespace; use a bare host name or \"host:port\" without spaces", field, addr)
 	}
 	host, portStr, err := net.SplitHostPort(addr)
 	if err != nil {
@@ -338,16 +647,38 @@ func validateAddress(addr string) error {
 		if !strings.Contains(addr, ":") {
 			return nil
 		}
-		return fmt.Errorf("host.address %q is malformed; use \"host\" or \"host:port\" (bracket IPv6 literals: \"[::1]:22\")", addr)
+		return fmt.Errorf("%s %q is malformed; use \"host\" or \"host:port\" (bracket IPv6 literals: \"[::1]:22\")", field, addr)
 	}
 	if host == "" {
-		return fmt.Errorf("host.address %q is missing the host name; use \"host\" or \"host:port\"", addr)
+		return fmt.Errorf("%s %q is missing the host name; use \"host\" or \"host:port\"", field, addr)
 	}
 	port, err := strconv.Atoi(portStr)
 	if err != nil || port < 1 || port > 65535 {
-		return fmt.Errorf("host.address %q has invalid port %q; port must be a number between 1 and 65535", addr, portStr)
+		return fmt.Errorf("%s %q has invalid port %q; port must be a number between 1 and 65535", field, addr, portStr)
 	}
 	return nil
+}
+
+// hostNameRe is the allowlist for hosts map keys (ADR-0012): host names must
+// be file-name-safe (they appear in keys, error messages, and local backup
+// paths) and addressable as stacks.<host>. The charset deliberately excludes
+// "." and "/", so path-shaped values — including "." and ".." — cannot form
+// at all; there is no need to special-case them.
+var hostNameRe = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+
+// validateHostName checks a hosts map key against the host-name allowlist.
+func validateHostName(name string) error {
+	if !hostNameRe.MatchString(name) {
+		return fmt.Errorf("hosts: invalid host name %q; host names may contain only letters, digits, underscore, dash (they must be file-name-safe and are used in stacks.<host> keys)", name)
+	}
+	return nil
+}
+
+// sortedHostNames returns the hosts map's keys in sorted order — map
+// iteration order is randomized, and both error messages and validation
+// order must be deterministic.
+func sortedHostNames(m map[string]HostConfig) []string {
+	return slices.Sorted(maps.Keys(m))
 }
 
 // stacksDirPolicy is the actionable fix text appended to every stacks_dir
@@ -492,44 +823,134 @@ func ResolveTimezone(tz string) (*time.Location, error) {
 // mutating it never touches the config. The receiver is a value, so this is
 // safe to call on a decoded config (call it on one that went through Load to
 // also inherit the applied defaults).
+//
+// This is the LEGACY flat form: it reads the legacy Stacks mirror and keeps
+// working for legacy (host:) configs unchanged. Multi-host callers use
+// EffectiveBackupFor (ADR-0012).
 func (c Config) EffectiveBackup(stack string) BackupConfig {
 	merged := c.Backup
 	if sc, ok := c.Stacks[stack]; ok && sc.Backup != nil {
-		o := sc.Backup
-		if o.Dir != "" {
-			merged.Dir = o.Dir
-		}
-		if o.RemoteDir != "" {
-			merged.RemoteDir = o.RemoteDir
-		}
-		if o.Mode != "" {
-			merged.Mode = o.Mode
-		}
-		if o.Timezone != "" {
-			merged.Timezone = o.Timezone
-		}
-		if o.KeepRemote != 0 {
-			merged.KeepRemote = o.KeepRemote
+		mergeBackupOverride(&merged, *sc.Backup)
+	}
+	return merged
+}
+
+// EffectiveBackupFor returns the backup policy for one stack on one host
+// (ADR-0012): the global top-level policy with the per-stack override from
+// the nested stacks.<host>.<stack> map merged over it. Unset override fields
+// ("" / 0) inherit, exactly like the legacy form; unknown host or stack (or
+// no override) yields the global policy unchanged; the result is a merged
+// copy — mutating it never touches the config.
+//
+// Merge chain v0.2.0 pass 1: global backup defaults ←
+// stacks[host][stack].backup. Per-host backup.* blocks are not in this
+// pass's schema (follow-up); when they arrive they slot in between.
+func (c Config) EffectiveBackupFor(hostName, stack string) BackupConfig {
+	merged := c.Backup
+	if stacks, ok := c.StacksByHost[hostName]; ok {
+		if sc, ok := stacks[stack]; ok && sc.Backup != nil {
+			mergeBackupOverride(&merged, *sc.Backup)
 		}
 	}
 	return merged
 }
 
+// mergeBackupOverride copies o's non-zero fields over merged (unset fields
+// inherit — see BackupConfig for the explicit-zero caveat).
+func mergeBackupOverride(merged *BackupConfig, o BackupConfig) {
+	if o.Dir != "" {
+		merged.Dir = o.Dir
+	}
+	if o.RemoteDir != "" {
+		merged.RemoteDir = o.RemoteDir
+	}
+	if o.Mode != "" {
+		merged.Mode = o.Mode
+	}
+	if o.Timezone != "" {
+		merged.Timezone = o.Timezone
+	}
+	if o.KeepRemote != 0 {
+		merged.KeepRemote = o.KeepRemote
+	}
+}
+
+// ErrAmbiguousHost is returned by SelectHost when no host name is given and
+// the config defines two or more hosts: implicit selection is impossible
+// because "the one host" is undefined. Callers detect it with errors.Is and
+// surface the actionable --host hint (the CLI flag arrives in pass 2 of the
+// ADR-0012 work).
+var ErrAmbiguousHost = errors.New("config defines multiple hosts")
+
+// SelectHost resolves the host to operate on (ADR-0012). name == "" means
+// implicit selection: the only host in the map, or the legacy default host.
+// Two or more hosts with an empty name is an actionable error (wrapped
+// ErrAmbiguousHost — distinguishable with errors.Is); an unknown name names
+// the hosts the config actually defines.
+//
+// The returned stacksDir is the host's RESOLVED stacks directory: the
+// per-host stacks_dir override if set, else the global stacks_dir. On a
+// config that went through Load, Hosts is always populated and every entry's
+// StacksDir already resolved; hand-built (un-normalized) configs fall back
+// to treating a populated legacy Host block as the implicit "default".
+func (c Config) SelectHost(name string) (hostName string, hc HostConfig, stacksDir string, err error) {
+	hosts := c.Hosts
+	if len(hosts) == 0 && c.Host != (HostConfig{}) {
+		// Not normalized through Load (hand-built): treat the legacy block
+		// as the implicit default host.
+		hosts = map[string]HostConfig{"default": c.Host}
+	}
+	if name == "" {
+		switch len(hosts) {
+		case 0:
+			return "", HostConfig{}, "", errors.New("no host configured: add a host: block (single host) or a hosts: map (multiple hosts) to the config")
+		case 1:
+			for only, h := range hosts {
+				return only, h, c.resolveStacksDir(h), nil
+			}
+		default:
+			return "", HostConfig{}, "", fmt.Errorf("%w (%s): select a host explicitly with --host", ErrAmbiguousHost, strings.Join(sortedHostNames(hosts), ", "))
+		}
+	}
+	hc, ok := hosts[name]
+	if !ok {
+		return "", HostConfig{}, "", fmt.Errorf("unknown host %q; this config defines: %s", name, strings.Join(sortedHostNames(hosts), ", "))
+	}
+	return name, hc, c.resolveStacksDir(hc), nil
+}
+
+// resolveStacksDir resolves one host's stacks directory: the per-host
+// override if set, else the global stacks_dir.
+func (c Config) resolveStacksDir(hc HostConfig) string {
+	if hc.StacksDir != "" {
+		return hc.StacksDir
+	}
+	return c.StacksDir
+}
+
 // OverrideBackupMode forces mode as the effective backup mode for EVERY
 // stack in the config: the top-level backup.mode is set and every
-// stacks.<name>.backup.mode override is cleared. A CLI --mode flag wins over
+// stacks.<name>.backup.mode override is cleared (both the legacy flat mirror
+// and the nested per-host map, ADR-0012). A CLI --mode flag wins over
 // any config choice, including a per-stack one. Exported so cmd applies the
 // flag through the same rule the config layer owns (one home for it).
 func (c *Config) OverrideBackupMode(mode string) {
 	c.Backup.Mode = mode
-	for name, sc := range c.Stacks {
-		if sc.Backup == nil {
-			continue
+	clearStackModes := func(stacks map[string]StackConfig) {
+		for name, sc := range stacks {
+			if sc.Backup == nil {
+				continue
+			}
+			o := *sc.Backup
+			o.Mode = ""
+			sc.Backup = &o
+			stacks[name] = sc
 		}
-		o := *sc.Backup
-		o.Mode = ""
-		sc.Backup = &o
-		c.Stacks[name] = sc
+	}
+	clearStackModes(c.Stacks)
+	for host, stacks := range c.StacksByHost {
+		clearStackModes(stacks)
+		c.StacksByHost[host] = stacks
 	}
 }
 
