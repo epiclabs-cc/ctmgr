@@ -48,6 +48,25 @@ func Open(path string) (*Store, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("store: migrate %s: %w", path, err)
 	}
+	// The database file holds password hashes, session tokens, and the
+	// backup/upgrade history: pin it to owner-only (0600) regardless of the
+	// process umask — including a PRE-EXISTING file created earlier under a
+	// lax umask (e.g. inside an operator-made 0755 directory). Failing
+	// loudly beats silently serving world-readable credentials (review M2).
+	if err := os.Chmod(path, 0o600); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("store: chmod %s 0600: %w", path, err)
+	}
+	// The -wal and -shm sidecars are best-effort: SQLite recreates them
+	// whenever a WAL database is opened, so one that is missing right now
+	// (a freshly created DB, or one whose previous handle closed cleanly)
+	// will be created — under this process's umask — by the next handle,
+	// and the next Open's chmod tightens it again. A sidecar that cannot
+	// be chmod'ed (deleted by a checkpoint between the pragma and here)
+	// must not fail the open.
+	for _, side := range []string{path + "-wal", path + "-shm"} {
+		_ = os.Chmod(side, 0o600)
+	}
 	return s, nil
 }
 
