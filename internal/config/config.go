@@ -10,6 +10,7 @@ import (
 	"io"
 	"maps"
 	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -39,6 +40,168 @@ const (
 	DefaultBackupKeep      = 7
 	DefaultBackupTimezone  = "local"
 )
+
+// Serve defaults (ADR-0013): where the daemon's SQLite database lives (a
+// LOCAL path, ~ expanded at load) and what address it listens on (loopback:
+// exposing the dashboard beyond localhost is a reverse-proxy decision,
+// documented loudly in the deployment guide).
+const (
+	DefaultServeDB     = "~/.local/share/ctmgr/ctmgr.db"
+	DefaultServeListen = "127.0.0.1:8080"
+)
+
+// RelWatchConfig is the optional RelWatch read-integration (ADR-0013):
+// when URL is set, the dashboard/API gain an AVAILABLE column fed by
+// RelWatch's JSON API (ctmgr consumes, never duplicates). Token is the
+// optional bearer token for the RelWatch endpoint. An unreachable or
+// unconfigured RelWatch degrades the AVAILABLE field to ABSENT — never an
+// error, never a blocker.
+type RelWatchConfig struct {
+	URL   string `yaml:"url,omitempty"`
+	Token string `yaml:"token,omitempty"`
+}
+
+// ServeConfig is the optional daemon configuration (ADR-0013). Zero values
+// mean "unset" — DB and Listen defaults are applied by Load's
+// normalizeAndValidate (and by LoadServe, the lenient loader). DB is a
+// LOCAL path with a leading ~ expanded locally; Listen is "host:port" with
+// port 1–65535 and a non-empty host.
+type ServeConfig struct {
+	// DB is the SQLite database file the daemon (and the user-management
+	// CLI commands) open. Defaults to DefaultServeDB.
+	DB string `yaml:"db,omitempty"`
+	// Listen is the address the daemon binds. Defaults to DefaultServeListen
+	// (loopback — TLS is the reverse proxy's job, ADR-0013).
+	Listen string `yaml:"listen,omitempty"`
+	// RelWatch is the optional RelWatch read-integration (ADR-0013); nil
+	// means "no RelWatch integration".
+	RelWatch *RelWatchConfig `yaml:"relwatch,omitempty"`
+}
+
+// normalizeServe applies the serve defaults and normalizes the section on
+// the receiving config: empty DB/Listen get their defaults and the DB path
+// is ~ expanded LOCALLY (it is a control-host file). Validation of the
+// non-empty values runs through validateServeFields, so both this and
+// ValidateShape enforce the same rules (one home for them).
+func (c *Config) normalizeServe() error {
+	if c.Serve.DB == "" {
+		c.Serve.DB = DefaultServeDB
+	}
+	if c.Serve.Listen == "" {
+		c.Serve.Listen = DefaultServeListen
+	}
+	db, err := ExpandPath(c.Serve.DB)
+	if err != nil {
+		return &FieldError{Field: "serve.db", Err: fmt.Errorf("serve.db: %w", err)}
+	}
+	c.Serve.DB = db
+	return validateServeFields(c.Serve)
+}
+
+// validateServeFields checks the serve section's format rules: the listen
+// form ("host:port", port 1–65535, non-empty host) and the RelWatch URL
+// (an http(s) URL with a host, when non-empty). Empty DB/Listen are valid
+// here because the defaults are applied at normalize time — same rule as
+// the backup fields (unset fields are defaulted, not validated).
+func validateServeFields(s ServeConfig) error {
+	if s.Listen != "" {
+		if err := validateListen(s.Listen); err != nil {
+			return &FieldError{Field: "serve.listen", Err: fmt.Errorf("serve.listen: %w", err)}
+		}
+	}
+	if s.RelWatch != nil && s.RelWatch.URL != "" {
+		if err := validateRelWatchURL(s.RelWatch.URL); err != nil {
+			return &FieldError{Field: "serve.relwatch.url", Err: fmt.Errorf("serve.relwatch.url: %w", err)}
+		}
+	}
+	return nil
+}
+
+// validateListen checks a listen address: "host:port" with a non-empty host
+// and a port 1–65535. Whitespace and user@host forms are rejected (same
+// reasoning as the SSH address validator). Binding every interface is an
+// explicit choice: write "0.0.0.0:8080" (or an IPv6 "[::]:8080") rather
+// than an empty host, so nothing is exposed by a typo or an omission.
+func validateListen(listen string) error {
+	if strings.Contains(listen, "@") {
+		return fmt.Errorf("%q contains \"@\"; a listen address is host:port, e.g. %q or %q", listen, DefaultServeListen, "0.0.0.0:8080")
+	}
+	if strings.ContainsAny(listen, " \t\r\n\f\v") {
+		return fmt.Errorf("%q contains whitespace; use \"host:port\" without spaces (e.g. %q)", listen, DefaultServeListen)
+	}
+	host, portStr, err := net.SplitHostPort(listen)
+	if err != nil {
+		return fmt.Errorf("%q is malformed; use \"host:port\" (e.g. %q; bracket IPv6 literals: \"[::1]:8080\")", listen, DefaultServeListen)
+	}
+	if host == "" {
+		return fmt.Errorf("%q has an empty host; name the interface to bind (e.g. %q for loopback, %q for every interface)", listen, DefaultServeListen, "0.0.0.0:8080")
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 {
+		return fmt.Errorf("%q has invalid port %q; port must be a number between 1 and 65535", listen, portStr)
+	}
+	return nil
+}
+
+// validateRelWatchURL checks a RelWatch endpoint URL (ADR-0013): it must be
+// an absolute http(s) URL with a host — anything else would silently
+// produce a fetch that can never succeed.
+func validateRelWatchURL(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("%q is not a valid URL: %w", raw, err)
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return fmt.Errorf("%q must be an http:// or https:// URL", raw)
+	}
+	if u.Host == "" {
+		return fmt.Errorf("%q is missing the host; use a full URL like %q", raw, "http://relwatch.example.com")
+	}
+	return nil
+}
+
+// LoadServe resolves the daemon configuration from the config file at
+// path, LENIENTLY (ADR-0013): a missing or empty file yields pure
+// defaults, and none of the host/SSH file-existence validation runs — the
+// user-management CLI (`ctmgr user add`) and `serve` need the DB path
+// before the hosts are fully configured, and `serve` itself must be able
+// to bootstrap against a freshly scaffolded config. Decoding is still
+// strict (unknown fields are errors), the serve defaults are applied, the
+// DB path is ~ expanded locally, and the non-empty serve values are
+// validated through the same validateServeFields ValidateShape uses.
+func LoadServe(path string) (ServeConfig, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return defaultServeConfig()
+		}
+		return ServeConfig{}, fmt.Errorf("cannot open config file: %w", err)
+	}
+	defer func() { _ = f.Close() }()
+
+	cfg, err := DecodeStrict(path, f)
+	if err != nil {
+		if errors.Is(err, ErrEmptyConfig) {
+			return defaultServeConfig()
+		}
+		return ServeConfig{}, err
+	}
+	if err := cfg.normalizeServe(); err != nil {
+		return ServeConfig{}, fmt.Errorf("%s: %w", path, err)
+	}
+	return cfg.Serve, nil
+}
+
+// defaultServeConfig returns the serve section with its defaults applied
+// and the DB path ~ expanded (the shape LoadServe returns for a missing or
+// empty config file).
+func defaultServeConfig() (ServeConfig, error) {
+	cfg := Config{Serve: ServeConfig{DB: DefaultServeDB, Listen: DefaultServeListen}}
+	if err := cfg.normalizeServe(); err != nil {
+		return ServeConfig{}, err
+	}
+	return cfg.Serve, nil
+}
 
 // Backup modes. ModeLive tars the stack while it keeps running; ModeStopStart
 // stops the stack (docker compose stop), tars it, and brings it back up with
@@ -134,6 +297,9 @@ type Config struct {
 	// Backup is the top-level backup policy (ADR-0004); defaults are applied
 	// at load time.
 	Backup BackupConfig `yaml:"backup,omitempty"`
+	// Serve is the optional daemon configuration (ADR-0013); defaults are
+	// applied at load time (and by config.LoadServe for lenient readers).
+	Serve ServeConfig `yaml:"serve,omitempty"`
 	// Hosts is the multi-host map (ADR-0012): host name → connection config.
 	// Mutually exclusive with the legacy host: block. Names must match
 	// ^[A-Za-z0-9_-]+$ (see ValidateHostName).
@@ -208,6 +374,7 @@ type configFlatStacks struct {
 	Host      HostConfig             `yaml:"host"`
 	StacksDir string                 `yaml:"stacks_dir"`
 	Backup    BackupConfig           `yaml:"backup,omitempty"`
+	Serve     ServeConfig            `yaml:"serve,omitempty"`
 	Hosts     map[string]HostConfig  `yaml:"hosts,omitempty"`
 	Stacks    map[string]StackConfig `yaml:"stacks,omitempty"`
 }
@@ -216,6 +383,7 @@ type configNestedStacks struct {
 	Host      HostConfig                        `yaml:"host"`
 	StacksDir string                            `yaml:"stacks_dir"`
 	Backup    BackupConfig                      `yaml:"backup,omitempty"`
+	Serve     ServeConfig                       `yaml:"serve,omitempty"`
 	Hosts     map[string]HostConfig             `yaml:"hosts,omitempty"`
 	Stacks    map[string]map[string]StackConfig `yaml:"stacks,omitempty"`
 }
@@ -296,6 +464,7 @@ func decodeStacksPolymorphic(data []byte) (Config, error) {
 			Host:      flat.Host,
 			StacksDir: flat.StacksDir,
 			Backup:    flat.Backup,
+			Serve:     flat.Serve,
 			Stacks:    flat.Stacks,
 		}, nil
 	}
@@ -318,6 +487,7 @@ func decodeStacksPolymorphic(data []byte) (Config, error) {
 			Host:         nested.Host,
 			StacksDir:    nested.StacksDir,
 			Backup:       nested.Backup,
+			Serve:        nested.Serve,
 			Hosts:        nested.Hosts,
 			StacksByHost: nested.Stacks,
 		}, nil
@@ -409,6 +579,9 @@ func ValidateShape(cfg Config) error {
 		}
 	}
 	if err := validateBackupFields("backup", cfg.Backup); err != nil {
+		return err
+	}
+	if err := validateServeFields(cfg.Serve); err != nil {
 		return err
 	}
 	for name, sc := range cfg.Stacks {
@@ -650,7 +823,10 @@ func (c *Config) normalizeAndValidate(path string) error {
 		return fmt.Errorf("backup.dir: %w", err)
 	}
 	c.Backup.Dir = dir
-	return nil
+
+	// Serve defaults (ADR-0013): DB/Listen defaults, ~ expansion of the DB
+	// path, and validation of the non-empty values.
+	return c.normalizeServe()
 }
 
 // validateAddress checks that Address is "host" or "host:port" with a valid

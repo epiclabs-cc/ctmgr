@@ -234,6 +234,59 @@ warning: known_hosts /home/you/.ssh/known_hosts is group/world-writable (mode 06
 Fix both with `chmod 600` — anything with write access to `known_hosts` can
 replace your host keys.
 
+### The database
+
+Starting with Phase 2 ([ADR-0013](adr/0013-phase-2-serve.md)), ctmgr keeps
+persistent state in an embedded **SQLite** database:
+
+**Where it lives.** By default `~/.local/share/ctmgr/ctmgr.db` (created on
+first use, along with its `0700` parent directory — the database holds
+password hashes). Override the location with the `serve.db` config key:
+
+```yaml
+serve:
+  db: /var/lib/ctmgr/ctmgr.db
+```
+
+**What it stores.** Dashboard users, daemon sessions, backup and upgrade
+history, rollback generations, and backup schedules — the tables the
+stateless `.env`-sidecar design of Phase 1 deliberately deferred to the
+database era (see [ADR-0013](adr/0013-phase-2-serve.md) for why SQLite and
+why now).
+
+**Pure Go.** The driver is `modernc.org/sqlite`, the CGO-free SQLite
+implementation. That keeps the CGO_ENABLED=0 static builds intact and the
+musl/Alpine container image working unchanged — the choice that ruled out
+`mattn/go-sqlite3`.
+
+**Users.** The dashboard's accounts are managed only from the CLI — user
+management never goes through the browser:
+
+```console
+$ ctmgr user add alice --admin        # bootstrap the first admin (hidden password prompt, asked twice)
+$ printf '%s\n' "$PASSWORD" | ctmgr user add bob --password-stdin
+$ ctmgr user list
+USERNAME  ADMIN  CREATED
+alice     yes    2026-12-08 10:15
+bob       no     2026-12-08 10:16
+$ ctmgr user remove bob
+```
+
+Rules worth knowing:
+
+- Usernames are 1–32 characters, lowercase-first (letters, digits,
+  underscore, dash), and case is normalized to lowercase — `Alice` is
+  stored as `alice`.
+- Passwords are at least 8 characters, hashed with **argon2id** (64 MiB,
+  per-user salt) — the plaintext is never stored, and
+  `--password-stdin` strips exactly one trailing newline, so
+  `printf '%s\n' "$PW"` is the canonical pipe.
+- The **last admin can never be removed**; the error tells you to create
+  another admin first (`ctmgr user add <username> --admin`).
+- `ctmgr user add` works even before the hosts are fully configured — it
+  reads the config's `serve` section leniently, so an empty or missing
+  config file just means the database defaults.
+
 ## 6. First run
 
 With a stack in place (step 4) and the config written (step 5):

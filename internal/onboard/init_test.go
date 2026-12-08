@@ -286,6 +286,9 @@ func TestInitConfigModesAndRoundTrip(t *testing.T) {
 	// applies the backup defaults (dir/remote_dir/mode/keep_remote/
 	// timezone); init writes no backup section, so mirror those defaults.
 	// DefaultBackupDir is ~-prefixed and gets expanded locally by Load.
+	// Phase 2 (ADR-0013): config.Load applies the serve defaults the same
+	// way — init writes no serve section, so mirror those too (DB path
+	// expanded locally, loopback listen).
 	home, err := os.UserHomeDir()
 	if err != nil {
 		t.Fatal(err)
@@ -298,6 +301,10 @@ func TestInitConfigModesAndRoundTrip(t *testing.T) {
 			Mode:       config.DefaultBackupMode,
 			Timezone:   config.DefaultBackupTimezone,
 			KeepRemote: config.DefaultBackupKeep,
+		},
+		Serve: config.ServeConfig{
+			DB:     filepath.Join(home, ".local", "share", "ctmgr", "ctmgr.db"),
+			Listen: config.DefaultServeListen,
 		},
 		Hosts: map[string]config.HostConfig{
 			"ct-a": {
