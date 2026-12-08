@@ -64,3 +64,52 @@ latter is not a mismatch — there is nothing running to mismatch.
 
 Everything else in this ADR (directory conventions, `IMG_TAG`, the
 never-auto-correct rule) is unchanged.
+
+## Amendment — 2026-12-08: drift is per tracked variable
+
+The v0.2.0 multi-var upgrades (`ctmgr upgrade <stack> VAR=TAG …`) made the
+single-`IMG_TAG` drift rule stale: a stack whose compose file interpolates
+`IMG_TAG` *and* `DB_TAG` (plus more) declares several image versions, but
+status compared only `IMG_TAG` against the running set — a stale `DB_TAG`
+was invisible to `ctmgr status`, the exact blind spot upgrades had just
+learned to edit.
+
+- **Tracked variables** = the `${VAR}` references the stack's compose file
+  interpolates **and** its `.env` defines (the intersection;
+  `core.UsedVars` supplies the referenced set via one `grep -oE` over the
+  compose file, no compose invocation). Compose references a variable
+  `.env` does not define → an informational Note, not a state change.
+- **Configured** now means **at least one tracked variable** — not merely
+  an `IMG_TAG` assignment. A db-only stack driven by `DB_TAG` is
+  CONFIGURED without any `IMG_TAG`; a stack whose compose file references
+  no variables at all stays UNCONFIGURED exactly as before.
+- **Per-var drift rule** (the heuristic, running-mismatch-only per the
+  previous amendment): a tracked variable is *satisfied* iff some RUNNING
+  image reference ends in `:` + its value (last-colon semantics, so a
+  registry port never masquerades as a tag). Any tracked variable
+  unsatisfied → DRIFT (the detail names the stale variables); all
+  satisfied → OK.
+- **Pinned services never drift** — the rule is over *tracked variables*,
+  so a service pinned to a literal image (`image: nginx:1.27.4`, no
+  `${VAR}` interpolation at all) is never flagged: nothing is tracked
+  about it. The same holds for a tracked variable whose `.env` value is
+  empty: it cannot participate in the comparison and is noted
+  (`VAR=: no value in .env`), never failed by itself.
+- **Digest-pinned *references* still always DRIFT**: a running
+  `image@sha256:…` can never end in `:<tag>` — an intentional, documented
+  consequence of the suffix rule, unchanged from v0.1.x.
+- **STOPPED rows claim no per-var drift**: the per-var computation runs
+  over the RUNNING set only, and a stopped stack has none — "not running"
+  remains its own state.
+- **The single-variable case stays byte-identical to v0.1.x**: when the
+  only tracked variable is `IMG_TAG`, the row keeps the legacy detail
+  wording and gets no per-variable lines (the CONFIGURED column already
+  shows the `IMG_TAG` value). Multi-var rows additionally render one
+  `↳ VAR=value: satisfied/…` line per tracked variable other than
+  `IMG_TAG`.
+
+A failed compose-variable scan is the one soft failure: the row falls back
+to the IMG_TAG-only check (the v0.1.x semantic) and carries a Note saying
+so — an old compose file that references no variables must not blind
+status. Everything else in this ADR, including the never-auto-correct
+rule and the running-mismatch-only drift definition, is unchanged.

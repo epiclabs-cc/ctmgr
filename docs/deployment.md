@@ -272,23 +272,66 @@ nginx     1.27.4      1.27.4     OK
 
 Each stack row is one of:
 
-- **OK** — some running image reference ends in `:<IMG_TAG>`.
-- **DRIFT** — something is running, but no image carries the configured tag.
-  This covers both a stale running tag and images running by digest
-  (digest-pinned references never match a plain tag). Drift is informational:
-  **the command still exits 0**.
+- **OK** — every tracked variable is satisfied (see below; in the
+  single-`IMG_TAG` case: some running image reference ends in
+  `:<IMG_TAG>`).
+- **DRIFT** — something is running, but at least one tracked variable is
+  unsatisfied: no running image reference ends in `:<value>` for it. The
+  detail names the stale variables. This covers both a stale running tag
+  and digest-pinned images (a digest reference never matches a plain
+  tag). Drift is informational: **the command still exits 0**.
 - **STOPPED** — nothing is running: the project's containers are all exited
   (a deliberate `docker compose stop`, a crash) or it has none at all. A
   stopped stack is its own state, **never drift**
   ([ADR-0003](adr/0003-stack-discovery-conventions.md), amended 2026-12-08),
   and is informational like drift: exit 0. The RUNNING column shows the
   **last-run image** (`ps -a` sees exited containers too).
-- **UNCONFIGURED** — the stack has no `.env` or no `IMG_TAG`; exit 1.
+- **UNCONFIGURED** — the stack has no tracked variable (see below); exit 1.
 - **ERROR** — a probe failed (transport, truncation, malformed output);
   exit 1. One broken stack does not hide the state of the others.
 
 ctmgr never changes anything to resolve drift — status only reports
 ([ADR-0003](adr/0003-stack-discovery-conventions.md)).
+
+### Per-variable status (multi-var stacks)
+
+A compose file may interpolate more than one image variable — `web` on
+`image:${IMG_TAG}` and `db` on `image:${DB_TAG}`, for example (that is
+exactly what `ctmgr upgrade <stack> VAR=TAG …` edits). Status tracks each
+variable the compose file references **and** `.env` defines, and compares
+it against the running set independently:
+
+```console
+$ ctmgr status webapp
+STACK   CONFIGURED  RUNNING     STATE
+webapp  2.1.0       2.1.0,16.4  DRIFT
+  ↳ IMG_TAG=2.1.0: satisfied
+  ↳ DB_TAG=16.5: no running image ends in :16.5
+```
+
+(CONFIGURED keeps the v0.1.x form — the bare `IMG_TAG` value — even when
+other variables are tracked; `IMG_TAG` itself gets no detail line, its
+value IS the CONFIGURED cell. Every other tracked variable gets one `↳`
+detail line.)
+
+The rules, all per [ADR-0003](adr/0003-stack-discovery-conventions.md) as
+amended 2026-12-08:
+
+- **Tracked = referenced ∩ defined.** Status scans the compose file for
+  `${VAR}` references (a plain `grep` over the file — no compose
+  invocation) and reads their values from `.env` in one pass. A variable
+  compose references but `.env` does not define is an informational note,
+  not a state change.
+- **Satisfied = some RUNNING image ends in `:<value>`.** Suffix match,
+  last-colon semantics — `registry:5000/app:16.4` satisfies `DB_TAG=16.4`
+  without its registry port being mistaken for the tag.
+- **Any unsatisfied tracked variable → DRIFT**, naming the stale ones.
+  Variables compose does not reference are invisible to status by design:
+  a service pinned to a literal image (no `${VAR}`) never drifts.
+- **A variable with no value in `.env` cannot participate** and is noted
+  (`VAR=: no value in .env`), never a drift cause by itself.
+- **Stopped stacks claim no per-var state** — the comparison runs over
+  running containers only.
 
 Useful options: `ctmgr status --stack nginx` limits the report to one stack
 (exact directory-name match; a filter that matches nothing is an error, not

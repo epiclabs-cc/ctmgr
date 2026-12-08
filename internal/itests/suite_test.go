@@ -209,15 +209,21 @@ backup:
 	// Seed the registry from within the host container (its docker CLI
 	// operates the dind daemon). Pulling the alpine base from Docker Hub is
 	// an accepted CI dependency; the tag is pinned. :2.0 is pushed too so
-	// the next pass (upgrade/rollback) does not have to.
-	step("seed the registry (itests/web:1.0 and :2.0)")
+	// the next pass (upgrade/rollback) does not have to. The itests/db
+	// tags (:16.4, :16.5) back the two-var status/upgrade e2e: a stack
+	// with web on ${IMG_TAG} and db on ${DB_TAG}.
+	step("seed the registry (itests/web:1.0, :2.0; itests/db:16.4, :16.5)")
 	ctxSeed, cancelSeed := context.WithTimeout(context.Background(), 4*time.Minute)
 	defer cancelSeed()
 	seed := "docker pull alpine:3.20 && " +
 		"docker tag alpine:3.20 registry:5000/itests/web:1.0 && " +
 		"docker tag alpine:3.20 registry:5000/itests/web:2.0 && " +
+		"docker tag alpine:3.20 registry:5000/itests/db:16.4 && " +
+		"docker tag alpine:3.20 registry:5000/itests/db:16.5 && " +
 		"docker push registry:5000/itests/web:1.0 && " +
-		"docker push registry:5000/itests/web:2.0"
+		"docker push registry:5000/itests/web:2.0 && " +
+		"docker push registry:5000/itests/db:16.4 && " +
+		"docker push registry:5000/itests/db:16.5"
 	if out, err := f.hostExec(ctxSeed, seed); err != nil {
 		fxErr = fmt.Errorf("seed registry: %w\n%s", err, out)
 		return

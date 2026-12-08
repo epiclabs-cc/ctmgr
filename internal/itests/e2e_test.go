@@ -326,6 +326,147 @@ func TestUpgradeRollbackE2E(t *testing.T) {
 	}
 }
 
+// deployTwoVarStack (re)deploys the webdb stack — TWO tracked variables,
+// web on registry:5000/itests/web:${IMG_TAG} and db on
+// registry:5000/itests/db:${DB_TAG} — at the given tags, through the same
+// deploy path deployWebStack uses (the stack directory written on the shared
+// stacks mount, then the exact command core.ComposeCommand builds run over
+// the SSH layer). Both registry tags are seeded by the suite fixture.
+// Idempotent: compose recreates only when an image tag changed.
+func deployTwoVarStack(t *testing.T, fx *fixture, imgTag, dbTag string) {
+	t.Helper()
+	dir := filepath.Join(fx.stacksDir, "webdb")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Same remove-first discipline as writeStackFile: remote-side rewrites
+	// (upgrade's sed -i) leave root-owned files on the bind mount, and a
+	// plain overwrite from the non-root test process would fail with EACCES.
+	for _, w := range []struct{ name, content string }{
+		{"compose.yml",
+			"services:\n" +
+				"  web:\n" +
+				"    image: registry:5000/itests/web:${IMG_TAG}\n" +
+				"    command: [\"sleep\", \"100000000\"]\n" +
+				"  db:\n" +
+				"    image: registry:5000/itests/db:${DB_TAG}\n" +
+				"    command: [\"sleep\", \"100000000\"]\n"},
+		{".env", "IMG_TAG=" + imgTag + "\nDB_TAG=" + dbTag + "\n"},
+	} {
+		path := filepath.Join(dir, w.name)
+		_ = os.Remove(path)
+		if err := os.WriteFile(path, []byte(w.content), 0o644); err != nil {
+			t.Fatalf("write %s: %v", path, err)
+		}
+	}
+
+	cfg, err := config.Load(fx.cfgPath)
+	if err != nil {
+		t.Fatalf("load fixture config: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	client, err := ssh.Connect(ctx, cfg.Host)
+	if err != nil {
+		t.Fatalf("ssh connect: %v", err)
+	}
+	defer func() { _ = client.Close() }()
+
+	res, err := client.Run(ctx, core.ComposeCommand(cfg.StacksDir+"/webdb", "compose.yml", "up -d"))
+	if err != nil {
+		t.Fatalf("deploy: %v (stderr: %s)", err, strings.TrimSpace(res.Stderr))
+	}
+	if res.ExitCode != 0 {
+		t.Fatalf("deploy exit = %d, want 0 (stderr: %s)", res.ExitCode, strings.TrimSpace(res.Stderr))
+	}
+}
+
+// TestTwoVarStatusE2E proves the per-var status rule (ADR-0003, amended
+// 2026-12-08) end to end against the real binary, host, engine, and
+// registry, on a stack with TWO tracked variables (web ${IMG_TAG}, db
+// ${DB_TAG}):
+//
+//  1. upgraded to IMG_TAG=2.0 + DB_TAG=16.5 → both vars satisfied, status
+//     OK with the `↳ DB_TAG=16.5: satisfied` line (IMG_TAG gets none — its
+//     value IS the CONFIGURED cell);
+//  2. DB_TAG bumped back to 16.4 in .env WITHOUT redeploying → DRIFT
+//     (informational, exit 0) naming the stale variable: the summary
+//     `:16.4 (DB_TAG)` and the per-var line
+//     `↳ DB_TAG=16.4: no running image ends in :16.4`, while IMG_TAG's line
+//     still reads satisfied — per-var drift, not stack-wide.
+//
+// Cleanup brings the webdb project down and redeploys the fixture's web
+// stack at 1.0, leaving the shared fixture in the state the other tests
+// assume; every test redeploys its own state first anyway.
+func TestTwoVarStatusE2E(t *testing.T) {
+	fx := suite(t)
+	deployTwoVarStack(t, fx, "1.0", "16.4")
+
+	// ---- upgrade both vars in one shot (the VAR=TAG pairs form) ----
+	out, stderr, code := fx.runBinary(t, "upgrade", "webdb", "IMG_TAG=2.0", "DB_TAG=16.5")
+	if code != 0 {
+		t.Fatalf("ctmgr upgrade webdb IMG_TAG=2.0 DB_TAG=16.5 exit = %d, want 0\nstdout:\n%s\nstderr:\n%s", code, out, stderr)
+	}
+	if env := remoteStackEnv(t, fx, "webdb"); !strings.Contains(env, "IMG_TAG=2.0") || !strings.Contains(env, "DB_TAG=16.5") {
+		t.Errorf(".env after the two-var upgrade lacks IMG_TAG=2.0/DB_TAG=16.5; content:\n%s", env)
+	}
+
+	// ---- status: both satisfied → OK, with DB_TAG's per-var line ----
+	sout, code := fx.statusRetry(t, 5)
+	if code != 0 {
+		t.Fatalf("ctmgr status after the two-var upgrade exit = %d, want 0\nstdout:\n%s", code, sout)
+	}
+	assertRow(t, sout, "webdb", "2.0", "OK")
+	if strings.Contains(sout, "DRIFT") {
+		t.Errorf("status reported DRIFT with every tracked var satisfied:\n%s", sout)
+	}
+	if !strings.Contains(sout, "↳ DB_TAG=16.5: satisfied") {
+		t.Errorf("status lacks the DB_TAG satisfied line:\n%s", sout)
+	}
+	if strings.Contains(sout, "IMG_TAG=2.0: satisfied") {
+		t.Errorf("IMG_TAG got a per-var line; its value IS the CONFIGURED cell:\n%s", sout)
+	}
+	// The RUNNING column shows both fresh tags (web 2.0, db 16.5); the
+	// column joins compose's container order, so accept either order.
+	if !strings.Contains(sout, "2.0,16.5") && !strings.Contains(sout, "16.5,2.0") {
+		t.Errorf("status RUNNING column lacks both running tags (2.0 and 16.5):\n%s", sout)
+	}
+
+	// ---- bump DB_TAG in .env without redeploying: per-var drift ----
+	// The .env is root-owned on the mount (upgrade's sed -i rewrote it), so
+	// the bump runs remotely, as root, the way a user's tooling would.
+	revert := "sed -i 's/^DB_TAG=.*/DB_TAG=16.4/' " + ssh.QuotePOSIX("containers/webdb/.env")
+	if o, c := runSSH(t, fx, revert); c != 0 {
+		t.Fatalf("sed DB_TAG revert exit = %d\n%s", c, o)
+	}
+
+	// status: DRIFT (informational — exit 0) naming the stale var only.
+	out, stderr, code = fx.runBinary(t, "status")
+	if code != 0 {
+		t.Fatalf("ctmgr status after the DB_TAG bump exit = %d, want 0 (drift is informational)\nstdout:\n%s\nstderr:\n%s", code, out, stderr)
+	}
+	assertRow(t, out, "webdb", "2.0", "DRIFT")
+	if !strings.Contains(out, "no running image ends in :16.4 (DB_TAG)") {
+		t.Errorf("drift summary does not name the stale variable DB_TAG:\n%s", out)
+	}
+	if !strings.Contains(out, "↳ DB_TAG=16.4: no running image ends in :16.4") {
+		t.Errorf("status lacks the DB_TAG unsatisfied line:\n%s", out)
+	}
+	// Per-var, not stack-wide: IMG_TAG=2.0 is still satisfied and therefore
+	// never named — neither in the drift summary nor as a per-var line
+	// (IMG_TAG gets no line at all; its value IS the CONFIGURED cell).
+	if strings.Contains(out, "IMG_TAG=2.0") && strings.Contains(out, "no running image ends in :2.0") {
+		t.Errorf("drift names IMG_TAG, which is still satisfied (drift must be per-var):\n%s", out)
+	}
+
+	// ---- cleanup: webdb down, the fixture web stack back at 1.0 ----
+	out2, code := runSSH(t, fx, core.ComposeCommand("containers/webdb", "compose.yml", "down"))
+	if code != 0 {
+		t.Fatalf("webdb compose down exit = %d, want 0\n%s", code, out2)
+	}
+	deployWebStack(t, fx, "1.0")
+}
+
 // TestStatusStoppedE2E proves the ADR-0003 amendment (2026-12-08) end to
 // end: a deliberately stopped stack is its own state, NOT drift. The web
 // stack is deployed, verified OK, stopped through the exact compose
@@ -567,6 +708,18 @@ func remoteEnv(t *testing.T, fx *fixture) string {
 	out, code := runSSH(t, fx, "cat "+ssh.QuotePOSIX("containers/web/.env"))
 	if code != 0 {
 		t.Fatalf("cat containers/web/.env exit = %d\n%s", code, out)
+	}
+	return out
+}
+
+// remoteStackEnv reads any stack's remote .env through the SSH layer (the
+// same relative stacks_dir path production commands use) — the
+// stack-parameterized generalization of remoteEnv.
+func remoteStackEnv(t *testing.T, fx *fixture, stack string) string {
+	t.Helper()
+	out, code := runSSH(t, fx, "cat "+ssh.QuotePOSIX("containers/"+stack+"/.env"))
+	if code != 0 {
+		t.Fatalf("cat containers/%s/.env exit = %d\n%s", stack, code, out)
 	}
 	return out
 }
