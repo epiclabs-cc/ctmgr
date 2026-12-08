@@ -5,20 +5,24 @@
 // a fork).
 //
 // Auth model (ADR-0013): ONE session token authenticates BOTH transports.
-// A session is created by POST /api/v1/login and its raw token is returned
-// once; only the token's SHA-256 is stored (sessions.token_hash). The
-// dashboard presents the token as the ctmgr_session cookie (HttpOnly,
-// SameSite=Lax, Path=/, expiry from the session row); the API presents it
-// as an Authorization: Bearer header. Everything except /api/v1/login
-// requires a valid session; sessions expire per their expires_at row
-// (default 30 days at creation).
+// A session is created by POST /api/v1/login (JSON) or POST /login (the
+// dashboard's form) and its raw token is returned once; only the token's
+// SHA-256 is stored (sessions.token_hash). The dashboard presents the token
+// as the ctmgr_session cookie (HttpOnly, SameSite=Lax, Path=/, expiry from
+// the session row); the API presents it as an Authorization: Bearer header.
+// Everything except the login surfaces and the static stylesheet requires a
+// valid session; sessions expire per their expires_at row (default 30 days
+// at creation).
 //
-// In pass 2 the API is read-only plus auth (the v0.3.0 write surface stays
-// limited per ADR-0013's trust boundary: no browser-triggered
-// upgrades/rollbacks); dashboard routes answer 501 until the templates land
-// in pass 3. There is no login rate limiting in v0.3.0 — the default
-// posture binds to 127.0.0.1 (loopback), and exposure beyond localhost is a
-// reverse-proxy decision the deployment guide documents loudly.
+// In pass 3 the server-rendered dashboard landed (dashboard.go + embedded
+// templates): the known dashboard surfaces render real pages over the same
+// internal/ library the API and CLI use, anonymous browsers are redirected
+// to the login form, and the write surface stays read-only per ADR-0013's
+// trust boundary (no browser-triggered upgrades/rollbacks — visibility
+// only). Unknown paths are 404, never a dashboard page. There is no login
+// rate limiting in v0.3.0 — the default posture binds to 127.0.0.1
+// (loopback), and exposure beyond localhost is a reverse-proxy decision the
+// deployment guide documents loudly.
 package server
 
 import (
@@ -27,10 +31,14 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"path"
 	"strings"
 	"time"
 
+	htmltemplate "html/template"
+
 	"github.com/epiclabs-cc/ctmgr/internal/config"
+	"github.com/epiclabs-cc/ctmgr/internal/ssh"
 	"github.com/epiclabs-cc/ctmgr/internal/store"
 )
 
@@ -42,6 +50,19 @@ type Server struct {
 	store *store.Store
 	cfg   config.Config
 	mux   *http.ServeMux
+
+	// tmpl holds the dashboard's parsed templates (one set per page, each
+	// including the shared base layout). Parsed once at New from the
+	// embedded templates; a parse failure is a build-time bug and refuses
+	// to start the daemon.
+	tmpl map[string]*htmltemplate.Template
+
+	// connect is the SSH-connection seam (ADR-0008): the dashboard's live
+	// views dial hosts through it — ssh.Connect in production, a canned
+	// runner in tests (the same seam core's unit tests fake). It is
+	// deliberately NOT part of New's signature: New always wires the real
+	// thing, tests overwrite the field.
+	connect func(ctx context.Context, hc config.HostConfig) (runnerCloser, error)
 
 	// Version is the ctmgr version reported by GET /api/v1/status. New
 	// defaults it to "dev"; the cmd layer stamps the ldflags version before
@@ -64,10 +85,16 @@ func New(st *store.Store, cfg config.Config) (*Server, error) {
 	if n == 0 {
 		return nil, errors.New("server: no dashboard users exist; the daemon refuses to start with an unauthenticated open API — create the first admin with: ctmgr user add <username> --admin")
 	}
+	tmpl, err := parseTemplates()
+	if err != nil {
+		return nil, err
+	}
 	s := &Server{
 		store:     st,
 		cfg:       cfg,
 		mux:       http.NewServeMux(),
+		tmpl:      tmpl,
+		connect:   func(ctx context.Context, hc config.HostConfig) (runnerCloser, error) { return ssh.Connect(ctx, hc) },
 		Version:   "dev",
 		startedAt: time.Now(),
 	}
@@ -76,9 +103,11 @@ func New(st *store.Store, cfg config.Config) (*Server, error) {
 }
 
 // routes wires the v0.3.0 endpoint set (read-only + auth) plus the
-// dashboard catch-all. Method-qualified ServeMux patterns (Go 1.22+) keep
-// the routing table flat and self-documenting.
+// dashboard's pass-3 pages and the unknown-path catch-all. Method-qualified
+// ServeMux patterns (Go 1.22+) keep the routing table flat and
+// self-documenting.
 func (s *Server) routes() {
+	// API (unchanged by pass 3).
 	s.mux.HandleFunc("POST /api/v1/login", s.handleLogin)
 	s.mux.HandleFunc("POST /api/v1/logout", s.handleLogout)
 	s.mux.HandleFunc("GET /api/v1/status", s.handleStatus)
@@ -88,24 +117,59 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/v1/history/backups", s.handleHistoryBackups)
 	s.mux.HandleFunc("GET /api/v1/history/upgrades", s.handleHistoryUpgrades)
 	s.mux.HandleFunc("GET /api/v1/schedules", s.handleSchedules)
-	// Catch-all: the dashboard's future home (501 in pass 2); paths under
-	// /api/ that match no pattern are 404 JSON, not dashboard.
-	s.mux.HandleFunc("/", s.handleDashboard)
+	// Dashboard (pass 3): the server-rendered pages over the same library,
+	// all behind the session (the middleware redirects anonymous browsers
+	// to /login). The stylesheet and the login form are the only public
+	// surfaces — the login page must style itself before a cookie exists.
+	s.mux.HandleFunc("GET /static/style.css", s.handleStaticCSS)
+	s.mux.HandleFunc("GET /login", s.handleLoginPage)
+	s.mux.HandleFunc("POST /login", s.handleLoginSubmit)
+	s.mux.HandleFunc("POST /logout", s.handleLogoutPage)
+	s.mux.HandleFunc("GET /{$}", s.handleHome)
+	s.mux.HandleFunc("GET /dashboard/hosts/{host}", s.handleHostPage)
+	s.mux.HandleFunc("GET /dashboard/history/backups", s.handleHistoryBackupsPage)
+	s.mux.HandleFunc("GET /dashboard/history/upgrades", s.handleHistoryUpgradesPage)
+	s.mux.HandleFunc("GET /dashboard/schedules", s.handleSchedulesPage)
+	// Catch-all: paths that match no pattern. Dashboard surfaces all have
+	// their own routes now (pass 3 removed the 501 placeholder), so only a
+	// genuinely unknown path reaches here — 404 JSON, so a typo never
+	// masquerades as the dashboard, and unknown /api/ routes are 404 too
+	// (never dashboard).
+	s.mux.HandleFunc("/", s.handleUnknownPath)
 }
 
 // Handler returns the fully-authenticated HTTP handler: every request
-// except POST /api/v1/login must carry a valid session (cookie or bearer);
-// anonymous requests get 401 JSON regardless of the path they aimed at.
+// except the public surfaces (the JSON login, the dashboard's login form,
+// and the static stylesheet) must carry a valid session — cookie or bearer.
+// A raw path that needs mux cleaning is 404 before anything else runs; a
+// cleaned path that no route matches is 404 JSON.
+// Anonymous requests to a dashboard surface are redirected to the login
+// form (a 303, the pass-3 rule — pass 2 answered 401 JSON because the login
+// page did not exist yet); anonymous requests anywhere else get 401 JSON
+// regardless of the path they aimed at.
 func (s *Server) Handler() http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodPost && r.URL.Path == "/api/v1/login" {
+	return withSecurityHeaders(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Raw paths that need mux cleaning (e.g. /static/../server.go) are
+		// rejected with 404 BEFORE any routing, public-surface exemption,
+		// or auth: ServeMux would silently redirect them to the cleaned
+		// target (a 307 that maps /static/../server.go onto /server.go),
+		// which would hand out source files under the /static/ exemption.
+		// The cleaned paths the mux serves are the only supported ones.
+		if p := r.URL.Path; p != path.Clean(p) {
+			writeError(w, http.StatusNotFound, "not found")
+			return
+		}
+		p := r.URL.Path
+		if isPublicPath(r.Method, p) {
 			s.mux.ServeHTTP(w, r)
 			return
 		}
 		sess, ok := s.authenticate(r)
 		if !ok {
-			// No redirect in pass 2 (the login page arrives with the pass-3
-			// dashboard); a bare 401 JSON is what both transports get.
+			if isDashboardSurface(p) {
+				http.Redirect(w, r, "/login", http.StatusSeeOther)
+				return
+			}
 			w.Header().Set("Cache-Control", "no-store")
 			writeError(w, http.StatusUnauthorized,
 				"authentication required: POST /api/v1/login with {\"username\",\"password\"}, then present the returned token as the ctmgr_session cookie or an Authorization: Bearer header")
@@ -113,25 +177,55 @@ func (s *Server) Handler() http.Handler {
 		}
 		r = r.WithContext(context.WithValue(r.Context(), sessionKey{}, sess))
 		s.mux.ServeHTTP(w, r)
+	}))
+}
+
+// isPublicPath reports whether a request is served without a session: the
+// JSON login, the dashboard's login form (GET renders it, POST submits the
+// credentials), and the stylesheet the login page links (it must style the
+// page that issues the first cookie, so it is deliberately public — it
+// carries no data, only CSS rules).
+func isPublicPath(method, path string) bool {
+	if method == http.MethodPost && path == "/api/v1/login" {
+		return true
+	}
+	if path == "/login" {
+		return true
+	}
+	return strings.HasPrefix(path, "/static/")
+}
+
+// isDashboardSurface reports whether a path belongs to the browser
+// dashboard (anonymous access → redirect to /login instead of 401 JSON):
+// the hosts home, the nav's logout POST, and everything under /dashboard/.
+// Unknown paths are deliberately NOT dashboard surfaces: anonymous they
+// still get the 401 JSON, authenticated the 404 — a typo never becomes a
+// page.
+func isDashboardSurface(path string) bool {
+	return path == "/" || path == "/logout" || path == "/dashboard" || strings.HasPrefix(path, "/dashboard/")
+}
+
+// withSecurityHeaders sets the headers every daemon response carries
+// (ADR-0013 pass 3): CSP default-src 'self' — the stylesheet is a static
+// file served from the same origin, there are no inline styles and no
+// scripts at all — plus the cheap hardening trio. JSON API responses carry
+// them too: harmless there, and one middleware keeps the posture uniform.
+func withSecurityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("Content-Security-Policy", "default-src 'self'")
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("Referrer-Policy", "same-origin")
+		h.Set("X-Frame-Options", "DENY")
+		next.ServeHTTP(w, r)
 	})
 }
 
-// handleDashboard is the pass-2 dashboard placeholder: the dashboard's
-// known future surfaces ("/" and "/dashboard/...") answer 501 — a deliberate
-// "not implemented yet", the mux wiring is already in place — while any
-// other unknown path is 404 JSON, so a typo never masquerades as the
-// dashboard, and unknown /api/ routes are 404 too (never dashboard).
-func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
-	p := r.URL.Path
-	if len(p) >= 5 && p[:5] == "/api/" {
-		writeError(w, http.StatusNotFound, "not found")
-		return
-	}
-	if p == "/" || p == "/dashboard" || strings.HasPrefix(p, "/dashboard/") {
-		writeError(w, http.StatusNotImplemented,
-			"the dashboard arrives in Phase 2 pass 3; the JSON API is available under /api/v1")
-		return
-	}
+// handleUnknownPath answers every request that matched no route: 404 JSON.
+// This is the pass-2 catch-all with the 501 placeholder removed — the
+// dashboard's known surfaces are real routes since pass 3, so what reaches
+// here is a typo or an undocumented path, and it is NEVER served as a page.
+func (s *Server) handleUnknownPath(w http.ResponseWriter, r *http.Request) {
 	writeError(w, http.StatusNotFound, "not found")
 }
 

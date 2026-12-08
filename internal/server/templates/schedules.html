@@ -1,0 +1,22 @@
+{{define "content"}}
+<h1>Backup schedules</h1>
+{{if .Schedules}}
+<table class="history">
+  <thead><tr><th>#</th><th>Host</th><th>Stack</th><th>Cron</th><th>Run on next start</th><th>Enabled</th><th>Created</th></tr></thead>
+  <tbody>
+  {{range .Schedules}}
+    <tr>
+      <td>{{.ID}}</td><td>{{.Host}}</td>
+      <td>{{if .Stack}}{{.Stack}}{{else}}<span class="meta">host-wide</span>{{end}}</td>
+      <td><code>{{.Cron}}</code></td>
+      <td>{{if .RunOnNextStart}}yes{{else}}no{{end}}</td>
+      <td>{{if .Enabled}}yes{{else}}no{{end}}</td>
+      <td>{{.Created}}</td>
+    </tr>
+  {{end}}
+  </tbody>
+</table>
+{{else}}
+<p class="empty">No schedules configured yet. Schedule CRUD arrives with the scheduler; this page is read-only.</p>
+{{end}}
+{{end}}

@@ -191,32 +191,13 @@ func TestUnknownPathJSON404(t *testing.T) {
 	}
 }
 
-func TestDashboardPass2Placeholder(t *testing.T) {
-	ts := newTestServer(t, testConfig(t))
-	_, token, cookie := ts.login(t, "admin", "password123")
-
-	// Anonymous: 401 — the login-page redirect arrives with pass 3.
-	w := ts.do(t, http.MethodGet, "/", nil, "")
-	if w.Code != http.StatusUnauthorized {
-		t.Errorf("anonymous GET / = %d, want 401", w.Code)
-	}
-
-	// Authenticated (either transport): 501 with the pass-3 note.
-	for name, headers := range map[string]map[string]string{
-		"cookie": cookieHeader(cookie),
-		"bearer": bearerHeader(token),
-	} {
-		w := ts.do(t, http.MethodGet, "/dashboard/hosts", headers, "")
-		if w.Code != http.StatusNotImplemented {
-			t.Errorf("authed (%s) GET /dashboard/hosts = %d, want 501", name, w.Code)
-		}
-		var resp errResponse
-		decodeInto(t, w, &resp)
-		if !strings.Contains(resp.Error, "pass 3") {
-			t.Errorf("authed (%s) 501 body %q does not name pass 3", name, resp.Error)
-		}
-	}
-}
+// TestDashboardPass2Placeholder was REMOVED in pass 3: the dashboard's
+// known surfaces no longer answer 501 — they render real pages (200) over
+// the same library — and anonymous browsers are redirected to the login
+// form (303) instead of getting 401 JSON. The replacement tests live in
+// dashboard_test.go (TestDashboardSurfacesRender, TestLoginFormLoginFlow,
+// TestAnonymousDashboardRedirects) and document the rule change there; the
+// unknown-paths-are-404 rule is unchanged (TestUnknownPathsStill404).
 
 func TestVersionDefaultsToDev(t *testing.T) {
 	ts := newTestServer(t, testConfig(t))

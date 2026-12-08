@@ -1,0 +1,35 @@
+{{define "content"}}
+<h1>Host {{.Host}}</h1>
+<p class="meta">{{.Address}} · stacks in {{.StacksDir}}</p>
+{{with .Err}}
+<div class="panel error" role="alert">
+  <p>Status unavailable: {{.}}</p>
+  <p class="meta">The host may be down or SSH connectivity is broken. Diagnose with <code>ctmgr host check</code>.</p>
+</div>
+{{end}}
+{{if .Statuses}}
+<table class="status">
+  <thead><tr><td>Stack</td><td>Configured</td><td>Running</td><td>State</td></tr></thead>
+  <tbody>
+  {{range .Statuses}}
+    <tr class="state-{{.Class}}">
+      <td class="stack">{{.Stack}}</td>
+      <td>{{.Configured}}</td>
+      <td>{{.Running}}</td>
+      <td><span class="badge {{.Class}}">{{.State}}</span></td>
+    </tr>
+    {{if .Details}}
+    <tr class="detail-row">
+      <td></td>
+      <td colspan="3">
+        {{range .Details}}<div class="detail">↳ {{.}}</div>{{end}}
+      </td>
+    </tr>
+    {{end}}
+  {{end}}
+  </tbody>
+</table>
+{{else if not .Err}}
+<p class="empty">No stacks found in {{$.StacksDir}} on this host.</p>
+{{end}}
+{{end}}

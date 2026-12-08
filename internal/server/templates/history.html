@@ -1,0 +1,46 @@
+{{define "content"}}
+<h1>History</h1>
+<nav class="tabs">
+  <a href="/dashboard/history/backups"{{if eq .Kind "backups"}} class="active"{{end}}>Backups</a>
+  <a href="/dashboard/history/upgrades"{{if eq .Kind "upgrades"}} class="active"{{end}}>Upgrades</a>
+</nav>
+{{if eq .Kind "backups"}}
+  {{if .Backups}}
+  <table class="history">
+    <thead><tr><th>#</th><th>Host</th><th>Stack</th><th>Outcome</th><th>Started</th><th>Finished</th></tr></thead>
+    <tbody>
+    {{range .Backups}}
+      <tr class="outcome-{{.Outcome}}">
+        <td>{{.ID}}</td><td>{{.Host}}</td><td>{{.Stack}}</td><td>{{.Outcome}}</td>
+        <td>{{.Started}}</td><td>{{.Finished}}</td>
+      </tr>
+      {{if .Detail}}
+      <tr class="detail-row"><td></td><td colspan="5"><div class="detail">↳ {{.Detail}}</div></td></tr>
+      {{end}}
+    {{end}}
+    </tbody>
+  </table>
+  {{else}}
+  <p class="empty">No backup runs recorded yet. Scheduled backups record their history here once the scheduler's write wiring lands.</p>
+  {{end}}
+{{else}}
+  {{if .Upgrades}}
+  <table class="history">
+    <thead><tr><th>#</th><th>Host</th><th>Stack</th><th>Outcome</th><th>Started</th><th>Finished</th></tr></thead>
+    <tbody>
+    {{range .Upgrades}}
+      <tr class="outcome-{{.Outcome}}">
+        <td>{{.ID}}</td><td>{{.Host}}</td><td>{{.Stack}}</td><td>{{.Outcome}}</td>
+        <td>{{.Started}}</td><td>{{.Finished}}</td>
+      </tr>
+      {{if .Detail}}
+      <tr class="detail-row"><td></td><td colspan="5"><div class="detail">↳ {{.Detail}}</div></td></tr>
+      {{end}}
+    {{end}}
+    </tbody>
+  </table>
+  {{else}}
+  <p class="empty">No upgrade runs recorded yet. Upgrade history appears here once the scheduler's write wiring lands.</p>
+  {{end}}
+{{end}}
+{{end}}

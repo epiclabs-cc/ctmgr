@@ -1,0 +1,28 @@
+{{define "base"}}<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{.Title}} · ctmgr</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header class="top">
+  <nav>
+    <a class="brand" href="/">ctmgr</a>
+    {{if .Authed}}
+    <a href="/">Hosts</a>
+    <a href="/dashboard/history/backups">History</a>
+    <a href="/dashboard/schedules">Schedules</a>
+    <form class="logout" method="post" action="/logout">
+      <button type="submit">Log out</button>
+    </form>
+    {{end}}
+  </nav>
+</header>
+{{with .Flash}}<div class="flash" role="alert">{{.}}</div>{{end}}
+<main>
+{{template "content" .}}
+</main>
+</body>
+</html>{{end}}

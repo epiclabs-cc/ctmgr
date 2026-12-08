@@ -1,0 +1,17 @@
+{{define "content"}}
+<h1>Hosts</h1>
+<p class="meta">ctmgr {{.Version}} · RelWatch: {{if .RelWatch}}configured{{else}}not configured{{end}}</p>
+<div class="cards">
+{{range .Hosts}}
+  <a class="card" href="/dashboard/hosts/{{.Name}}">
+    <h2>{{.Name}}</h2>
+    <p class="addr">{{.Address}}</p>
+    {{if .Reachable}}<p class="count">{{.Stacks}} stack{{if ne .Stacks 1}}s{{end}}</p>
+    {{else}}<p class="count error">unreachable</p>{{end}}
+    <p class="meta">stacks in {{.StacksDir}}</p>
+  </a>
+{{else}}
+  <p class="empty">No hosts configured. Add a host block to the ctmgr config.</p>
+{{end}}
+</div>
+{{end}}
