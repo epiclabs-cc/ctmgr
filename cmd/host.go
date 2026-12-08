@@ -26,14 +26,15 @@ var hostCheckCmd = &cobra.Command{
 	Use:   "check",
 	Short: "Check SSH connectivity, user, and docker/compose availability",
 	RunE: func(c *cobra.Command, _ []string) error {
-		return runHostCheck(c.Context(), cfgFile)
+		return runHostCheck(c.Context(), cfgFile, hostFlag)
 	},
 }
 
-// runHostCheck resolves the config, connects, runs the checks, prints one
-// line per check, and returns the mapped exit code as an ExitError (main
-// turns it into os.Exit — the cmd layer never exits the process itself).
-func runHostCheck(ctx context.Context, flagPath string) error {
+// runHostCheck resolves the config (and the --host selection, ADR-0012),
+// connects, runs the checks, prints one line per check, and returns the
+// mapped exit code as an ExitError (main turns it into os.Exit — the cmd
+// layer never exits the process itself).
+func runHostCheck(ctx context.Context, flagPath, hostName string) error {
 	path, err := resolveConfigPath(flagPath)
 	if err != nil {
 		return err
@@ -42,8 +43,12 @@ func runHostCheck(ctx context.Context, flagPath string) error {
 	if err != nil {
 		return fmt.Errorf("load config: %w", err)
 	}
+	view, err := selectHostView(cfg, hostName)
+	if err != nil {
+		return err
+	}
 
-	client, err := ssh.Connect(ctx, cfg.Host)
+	client, err := ssh.Connect(ctx, view.Host)
 	if err != nil {
 		return err
 	}
@@ -55,7 +60,7 @@ func runHostCheck(ctx context.Context, flagPath string) error {
 		}
 	}()
 
-	return runChecks(ctx, cfg, client, os.Stdout)
+	return runChecks(ctx, view, client, os.Stdout)
 }
 
 // runChecks prints one ✓/✗ line per probe and returns an ExitError when any

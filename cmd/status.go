@@ -22,14 +22,15 @@ var statusCmd = &cobra.Command{
 	Use:   "status",
 	Short: "Show configured vs. running image tags for every stack",
 	RunE: func(c *cobra.Command, _ []string) error {
-		return runStatus(c.Context(), cfgFile, statusStack)
+		return runStatus(c.Context(), cfgFile, statusStack, hostFlag)
 	},
 }
 
-// runStatus resolves the config, connects, and prints the status table.
+// runStatus resolves the config (and the --host selection, ADR-0012),
+// connects, and prints the status table.
 // Thin by design (ADR-0001): all probing and state classification lives in
 // internal/core; this is presentation and exit mapping only.
-func runStatus(ctx context.Context, flagPath, filter string) error {
+func runStatus(ctx context.Context, flagPath, filter, hostName string) error {
 	path, err := resolveConfigPath(flagPath)
 	if err != nil {
 		return err
@@ -38,8 +39,12 @@ func runStatus(ctx context.Context, flagPath, filter string) error {
 	if err != nil {
 		return fmt.Errorf("load config: %w", err)
 	}
+	view, err := selectHostView(cfg, hostName)
+	if err != nil {
+		return err
+	}
 
-	client, err := ssh.Connect(ctx, cfg.Host)
+	client, err := ssh.Connect(ctx, view.Host)
 	if err != nil {
 		return err
 	}
@@ -51,7 +56,7 @@ func runStatus(ctx context.Context, flagPath, filter string) error {
 		}
 	}()
 
-	return runStatusTable(ctx, cfg, client, filter, os.Stdout)
+	return runStatusTable(ctx, view, client, filter, os.Stdout)
 }
 
 // runStatusTable prints the STACK / CONFIGURED / RUNNING / STATE table and

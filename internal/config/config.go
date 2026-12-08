@@ -919,6 +919,51 @@ func (c Config) SelectHost(name string) (hostName string, hc HostConfig, stacksD
 	return name, hc, c.resolveStacksDir(hc), nil
 }
 
+// HostView projects cfg down to ONE host (ADR-0012 pass 2): the
+// single-host-shaped Config the pre-multi-host consumers — ssh.Connect,
+// core.*, backup.Run, upgrade.Upgrade/Rollback — read. It resolves the host
+// by name via SelectHost (same checks, same error texts), then builds:
+//
+//   - Host = Hosts[name], with its stacks_dir resolved (per-host override,
+//     else the global stacks_dir) — the mirror semantics are exactly the
+//     projected host's;
+//   - Stacks = StacksByHost[name] flattened into the legacy flat mirror, so
+//     EffectiveBackup(stack) works unchanged on the view;
+//   - StacksDir = the resolved per-host stacks dir;
+//   - Backup = the global policy (per-host backup blocks are not in the
+//     v0.2.0 schema);
+//   - Hosts / StacksByHost = empty — the projection IS a single-host
+//     config; carrying the map along would re-introduce the ambiguity it
+//     exists to remove.
+//
+// hostName == "" means implicit selection: fine on a one-host (or legacy
+// "default") config, an error wrapping ErrAmbiguousHost on a multi-host
+// one. Unknown names error naming the hosts the config defines. On a legacy
+// config, HostView("") and HostView("default") both yield the legacy
+// projection (Host/Stacks as normalized).
+func (c Config) HostView(hostName string) (Config, error) {
+	name, hc, stacksDir, err := c.SelectHost(hostName)
+	if err != nil {
+		return Config{}, err
+	}
+	hc.StacksDir = stacksDir
+	stacks := c.StacksByHost[name]
+	if stacks == nil {
+		// A hand-built (never Load-normalized) legacy config may carry only
+		// the flat mirror; prefer it over a silently-empty view. On a
+		// normalized config the host always has its StacksByHost key, and
+		// the legacy mirror is empty for hosts: configs, so this fallback
+		// never fires there.
+		stacks = c.Stacks
+	}
+	return Config{
+		Host:      hc,
+		StacksDir: stacksDir,
+		Backup:    c.Backup,
+		Stacks:    stacks,
+	}, nil
+}
+
 // resolveStacksDir resolves one host's stacks directory: the per-host
 // override if set, else the global stacks_dir.
 func (c Config) resolveStacksDir(hc HostConfig) string {

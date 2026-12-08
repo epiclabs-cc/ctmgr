@@ -28,7 +28,7 @@ under stacks_dir. The mode comes from the config (default: live); --mode
 forces a mode for this run only.`,
 	Args: cobra.MaximumNArgs(1),
 	RunE: func(c *cobra.Command, args []string) error {
-		return runBackup(c.Context(), cfgFile, args, backupAll, backupMode, os.Stdout)
+		return runBackup(c.Context(), cfgFile, args, backupAll, backupMode, hostFlag, os.Stdout)
 	},
 }
 
@@ -58,10 +58,11 @@ func validateBackupMode(mode string) error {
 	return nil
 }
 
-// runBackup resolves the config, connects, and dispatches to the target
-// loop. Thin by design (ADR-0001): all backup logic lives in internal/backup;
-// this is wiring, printing, and exit mapping only.
-func runBackup(ctx context.Context, flagPath string, args []string, all bool, mode string, out io.Writer) error {
+// runBackup resolves the config (and the --host selection, ADR-0012),
+// connects, and dispatches to the target loop. Thin by design (ADR-0001):
+// all backup logic lives in internal/backup; this is wiring, printing, and
+// exit mapping only.
+func runBackup(ctx context.Context, flagPath string, args []string, all bool, mode, hostName string, out io.Writer) error {
 	stack, useAll, err := validateBackupTarget(argsOrEmpty(args), all)
 	if err != nil {
 		return err
@@ -77,8 +78,12 @@ func runBackup(ctx context.Context, flagPath string, args []string, all bool, mo
 	if err != nil {
 		return fmt.Errorf("load config: %w", err)
 	}
+	view, err := selectHostView(cfg, hostName)
+	if err != nil {
+		return err
+	}
 
-	client, err := ssh.Connect(ctx, cfg.Host)
+	client, err := ssh.Connect(ctx, view.Host)
 	if err != nil {
 		return err
 	}
@@ -90,7 +95,7 @@ func runBackup(ctx context.Context, flagPath string, args []string, all bool, mo
 		}
 	}()
 
-	return runBackupTargets(ctx, cfg, client, stack, useAll, mode, out)
+	return runBackupTargets(ctx, view, client, stack, useAll, mode, out)
 }
 
 // runBackupTargets backs up the target stack(s) sequentially and prints one
