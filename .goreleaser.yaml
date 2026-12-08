@@ -45,5 +45,8 @@ changelog:
       - ^chore
       - ^docs
 
-# GitHub release with the archives + checksums; defaults are fine.
-release: {}
+# GitHub release with the archives + checksums; extra_files adds install.sh so
+# it is downloadable per-release (e.g. releases/latest/download/install.sh).
+release:
+  extra_files:
+    - glob: install.sh

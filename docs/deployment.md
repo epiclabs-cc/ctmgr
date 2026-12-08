@@ -36,7 +36,86 @@ SSH key access — there is no application-level auth yet, see
 
 ## 2. Get the binary
 
-Three routes; the first two need no Go toolchain on the control host.
+Four routes; the first two need no Go toolchain on the control host.
+
+**The install script (recommended).** Every release ships an `install.sh` —
+the same file at the repository root — published as a release asset (wired in
+[.goreleaser.yaml](../.goreleaser.yaml) via `extra_files`), so it is always
+available at:
+
+```console
+$ curl -fsSL -o install.sh https://github.com/epiclabs-cc/ctmgr/releases/latest/download/install.sh
+$ chmod +x install.sh
+$ sudo ./install.sh
+```
+
+Review the script before running it (it is plain `bash` with
+`set -euo pipefail`; read it in the repo: [install.sh](../install.sh)). What
+it does:
+
+1. Detects the architecture (`uname -m`: `x86_64` → amd64, `aarch64` →
+   arm64) and the init system — systemd (`systemctl` present **and**
+   `/run/systemd/system` exists) or OpenRC (`rc-status`/`/sbin/openrc`).
+2. Resolves the release: the `--version <tag>` flag, or the GitHub API's
+   latest release (curl; `GITHUB_TOKEN` is honored for the API rate limit,
+   sent only to the API).
+3. Downloads `ctmgr_<version>_linux_<arch>.tar.gz` **and** the release's
+   `checksums.txt` to a temp directory and verifies the archive's sha256
+   against it **before extracting** — a mismatch fails loudly and nothing is
+   installed (the same checksum-first contract as `ctmgr self-update`).
+   Nothing downloaded is ever passed to `eval`; the unit files are generated
+   locally, not fetched.
+4. Installs the binary with `install -Dm755` to `<prefix>/bin/ctmgr`
+   (`--prefix`, default `/usr/local`).
+5. Unless `--no-service`, writes the init unit for the detected system and
+   enables + starts it:
+
+   - **systemd** — `/etc/systemd/system/ctmgr.service`: `Type=simple`,
+     `User=<operator>`, `Environment=HOME=<operator home>`,
+     `ExecStart=<prefix>/bin/ctmgr serve`, `Restart=on-failure`,
+     `RestartSec=3`, `NoNewPrivileges=true`, `WantedBy=multi-user.target`,
+     `After`/`Wants=network-online.target`. `ProtectHome` is intentionally
+     omitted: the daemon reads the operator's SSH keys and writes backups
+     into their home directory. Then `systemctl daemon-reload && systemctl
+     enable --now ctmgr`.
+   - **OpenRC** — `/etc/init.d/ctmgr`: the openrc-run skeleton
+     (`command=<prefix>/bin/ctmgr`, `command_args="serve"`,
+     `command_background="yes"`, `pidfile="/run/ctmgr-<user>.pid"`,
+     `command_user="<user>"`, logs under `/var/log/ctmgr/`,
+     `depend() { need net; }`), `chmod +x`, then `rc-update add ctmgr
+     default && rc-service ctmgr start`.
+
+   On an unknown init system the script installs the binary only and prints
+   manual instructions.
+
+**The operator user** (`--user <name>`): the service runs AS the operator —
+ctmgr creates no dedicated service user. The resolution order is `--user`,
+then `$SUDO_USER` (when run via sudo), then a prompt (falling back to the
+current user when there is no tty). The user must exist on this machine;
+their `$HOME` is passed to the daemon because the config, SSH key,
+`known_hosts`, and backups all live there (§5, §3, §8).
+
+**Bootstrap.** After installing, create the operator's dashboard account
+(the daemon listens on `127.0.0.1:8080` by default — the script prints this
+and points at §5/§6 below):
+
+```console
+$ sudo -u <operator> /usr/local/bin/ctmgr user add <operator> --admin
+```
+
+**Flags.** `--version <v>` (pin a release), `--user <name>` (operator user),
+`--prefix <path>` (default `/usr/local`), `--no-service` (binary only),
+`--uninstall` (disable + remove the service, remove the binary; the
+operator's data under `$HOME` is left untouched).
+
+**Testing without root.** A non-default `--prefix` routes the unit paths too
+(`<prefix>/etc/systemd/system`, `<prefix>/etc/init.d`) and the activation
+commands are printed instead of run — so you can inspect the generated files
+without root:
+
+```console
+$ ./install.sh --prefix /tmp/ctmgr-test
+```
 
 **From CI artifacts (no Go toolchain needed).** Every push to `main`
 cross-compiles ctmgr and uploads a `ctmgr-binaries` artifact containing
