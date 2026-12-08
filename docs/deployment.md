@@ -4,7 +4,7 @@ A step-by-step guide to getting ctmgr running against one container host.
 
 **Current scope:** ctmgr is pre-alpha (v0.1 is the tagged-release target, see
 [TODO.md](../TODO.md)). Today the CLI ships three operational commands:
-`ctmgr host check`, `ctmgr status`, and `ctmgr backup` (section 7 below).
+`ctmgr host check`, `ctmgr status`, and `ctmgr backup` (section 8 below).
 Upgrades/rollback (M4) do not exist yet, and there are no tagged releases yet
 (GoReleaser is M5); CI-built binaries exist today — see step 2. Everything
 below is about what works now.
@@ -65,7 +65,7 @@ ctmgr version 0.0.0-dev.a1a6157
 
 Tagged, GoReleaser-produced releases land on `vX.Y.Z` tags; download them
 from [the releases page](https://github.com/epiclabs-cc/ctmgr/releases) —
-or let `ctmgr self-update` fetch and install them (section 11 below).
+or let `ctmgr self-update` fetch and install them (section 12 below).
 
 **Iterating on the build machine.** With Go installed, build straight into a
 `PATH` directory — `~/.local/bin` is typically on `PATH`, and every rebuild
@@ -299,7 +299,108 @@ so and points at `host check`:
 ctmgr: stacks dir "containers" not found on the remote host — run 'ctmgr host check' to diagnose
 ```
 
-## 7. Backups
+## 7. Multiple container hosts
+
+Everything above manages **one** container host. ctmgr also manages
+several: define a `hosts:` map instead of the single `host:` block
+([ADR-0012](adr/0012-multi-host.md)), and select which host a command
+talks to with the global `--host` flag:
+
+```yaml
+hosts:
+  ct-a:
+    address: 10.0.0.11             # same fields as the host: block,
+    user: ctmgr                    # per entry
+    key: ~/.ssh/ctmgr_ed25519
+    known_hosts: ~/.ssh/known_hosts
+  ct-b:
+    address: 10.0.0.12:2222
+    user: ctmgr
+    key: ~/.ssh/ct-b_ed25519
+    known_hosts: ~/.ssh/known_hosts
+stacks_dir: containers              # global default; a hosts entry may
+                                    # override it with its own stacks_dir
+```
+
+Host names (`ct-a`, `ct-b`) are yours to choose — letters, digits,
+underscore, dash (they must be file-name-safe: they appear in
+`stacks.<host>` keys and in error messages).
+
+**Selecting a host.** With two or more hosts defined, every
+host-touching command needs `--host`:
+
+```console
+$ ctmgr status --host ct-a
+$ ctmgr backup web --host ct-b
+$ ctmgr upgrade web 1.27.4 --host ct-a
+```
+
+Without the flag, a multi-host config is an error that names your
+options — copy one:
+
+```
+$ ctmgr status
+ctmgr: config defines multiple hosts (ct-a, ct-b): select a host explicitly with --host; specify one with --host, e.g. --host ct-a|ct-b
+```
+
+A config with exactly one `hosts:` entry (or the legacy `host:` block)
+never needs `--host` — the single host is implicit. An unknown name is
+an error naming the hosts the config actually defines.
+
+**Legacy configs keep working unchanged.** Your existing single-host
+`host:` config is not deprecated and needs no migration: it keeps
+working with no `--host` flag, and internally it is one implicit host
+named `default`. `host:` and `hosts:` cannot be mixed — a config
+defining both is rejected with the move instructions in the error.
+
+**Per-stack overrides move to `stacks.<host>.<stack>`.** With several
+hosts, the same stack name usually exists on each, so the flat
+`stacks.<stack>` keying is ambiguous and the nested form is required:
+
+```yaml
+stacks:
+  ct-a:
+    web:                           # stacks.<host>.<stack>
+      backup:
+        mode: stop-start
+  ct-b:
+    web:
+      backup:
+        mode: live
+```
+
+(The flat `stacks.<stack>` form remains valid under the legacy `host:`
+block, and a nested `stacks:` block under a hosts-form config is
+rejected — a stack named like a host would silently change meaning.)
+
+**Config alias vs. remote hostname.** These are two different names and
+ctmgr never conflates them ([ADR-0012](adr/0012-multi-host.md)):
+
+- The **config host name** (`ct-a`) is an addressing alias — the
+  `--host` selector and the `stacks.<host>` key. It exists only in the
+  config.
+- The **remote hostname** (what `uname -n` reports on the container
+  host) is what tarball names carry and what the local backup tree is
+  keyed by (§8): `backup.dir/<hostname>/<stack>/`. A tarball pulled via
+  `--host ct-a` lands under the container host's own hostname, not under
+  `ct-a`. Consequently `ctmgr list backups --host <name>` filters by the
+  **remote hostname** directory — a purely local listing (it needs no
+  SSH, so it cannot map the alias to a hostname).
+
+**Scaffolding a multi-host config.** `ctmgr init` always writes the
+`hosts:` format: it prompts for a **host name** (default `default`, so a
+freshly scaffolded single-host setup behaves like the legacy one) before
+the connection fields. Non-interactively, `--host-name` sets the map key:
+
+```console
+$ ctmgr init --host-name ct-a --address 10.0.0.11 --user ctmgr \
+    --key ~/.ssh/ctmgr_ed25519 --known-hosts ~/.ssh/known_hosts
+```
+
+To add a second host later, append it under `hosts:` by hand — `init`
+never overwrites an existing config.
+
+## 8. Backups
 
 `ctmgr backup <stack>` backs up one stack; `ctmgr backup --all` backs up
 every stack discovered under `stacks_dir` (one at a time, sequential, one
@@ -431,7 +532,7 @@ has it. The listing is purely local — it needs no SSH connection and works
 when the container host is unreachable. An empty result (no backups yet) is
 informational, not an error.
 
-## 8. Troubleshooting quick reference
+## 9. Troubleshooting quick reference
 
 | Symptom (message you see) | Likely cause | Fix |
 | --- | --- | --- |
@@ -451,7 +552,7 @@ informational, not an error.
 | `docker CLI not found on the remote host; install Docker` | Docker not installed / not on PATH for that user | Install Docker on the container host |
 | `docker compose plugin not found; install the compose plugin` | Compose plugin missing | Install the compose plugin |
 
-## 9. Upgrading & rolling back a stack
+## 10. Upgrading & rolling back a stack
 
 ctmgr automates the upgrade/rollback flow
 ([ADR-0005](adr/0005-upgrade-and-rollback.md), amended 2026-12-07), built
@@ -579,7 +680,7 @@ running, status reports **DRIFT** (`no running image ends in
 you. To roll back manually, set `IMG_TAG` back to the previous version and
 repeat.
 
-## 10. Running ctmgr from a container
+## 11. Running ctmgr from a container
 
 For hosts where you'd rather not install a binary at all, an Alpine-based
 image is published to `ghcr.io/epiclabs-cc/ctmgr` on every version tag
@@ -600,7 +701,7 @@ bare-metal layout keeps under `$HOME` must be mounted:
 | -------------------------- | --------------------------------------- |
 | `/root/.config/ctmgr`      | `config.yaml` (see §5)                  |
 | `/root/.ssh`               | the SSH key, `known_hosts` (see §3)     |
-| `/root/backups/ctmgr`      | local backup copies (see §7)            |
+| `/root/backups/ctmgr`      | local backup copies (see §8)            |
 
 `deploy/compose.yml` in the repository wires exactly those mounts. Copy it
 somewhere persistent, then:
@@ -620,9 +721,9 @@ $ docker compose run --rm -it ctmgr init
 **Upgrading ctmgr in a container.** The image tag is the upgrade path:
 bump the version in `deploy/compose.yml` and `docker compose pull`. If you
 run `ctmgr self-update` inside a container anyway, it warns and proceeds —
-replacing only the container-local binary (see §11).
+replacing only the container-local binary (see §12).
 
-## 11. Updating ctmgr itself
+## 12. Updating ctmgr itself
 
 `ctmgr self-update` checks GitHub for a newer published release and, by
 default, installs it in place. Use `--check` for a dry-run:
@@ -654,7 +755,7 @@ failed update leaves the old binary exactly as it was. Setting
 **Inside a container?** Self-update replaces only the container-local
 binary, which is why it prints a warning first — the upgrade path for
 container users is the image: bump the version in `deploy/compose.yml`
-and `docker compose pull` (see §10).
+and `docker compose pull` (see §11).
 
 **Manual path.** If self-update cannot run (broken binary, no network
 from the control host), re-download the archive for your platform from
