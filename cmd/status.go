@@ -82,20 +82,23 @@ func runStatusTable(ctx context.Context, cfg config.Config, r ssh.Runner, filter
 }
 
 // printStatusTable renders the status rows: a fixed-width 4-column table
-// with, under any non-OK row, an indented detail line. The RUNNING column
-// joins the running image tags (comma-separated; digest forms as-is).
+// with, under any row, its detail lines indented (↳): the state Detail for
+// non-OK rows, an informational Note on any state (the IMG_TAG-only
+// fallback, referenced-but-undefined variables), and the per-variable
+// status lines of a multi-var stack.
+//
+// The CONFIGURED column: the IMG_TAG value when IMG_TAG is tracked (the
+// v0.1.x single-var form), otherwise the tracked variables rendered as
+// VAR=value pairs; "-" for an unconfigured stack. A pure-IMG_TAG stack
+// renders byte-identically to v0.1.x: no Note, no per-variable lines.
 func printStatusTable(out io.Writer, statuses []core.StackStatus) error {
 	const sep = "  "
 	header := []string{"STACK", "CONFIGURED", "RUNNING", "STATE"}
 	rows := make([][]string, 0, len(statuses))
 	for _, s := range statuses {
-		configured := s.ConfiguredTag
-		if !s.Configured {
-			configured = "-"
-		}
 		rows = append(rows, []string{
 			s.Stack,
-			configured,
+			configuredCell(s),
 			strings.Join(s.RunningTags(), ","),
 			s.State.String(),
 		})
@@ -131,12 +134,44 @@ func printStatusTable(out io.Writer, statuses []core.StackStatus) error {
 		if err := write(row); err != nil {
 			return err
 		}
-		// A non-OK row's explanation goes right beneath it, indented.
-		if d := statuses[i].Detail; d != "" {
+		// Detail lines go right beneath the row, indented: the state
+		// explanation (non-OK rows), then the informational Note, then the
+		// per-variable status lines of a multi-var stack.
+		s := statuses[i]
+		if d := s.Detail; d != "" {
 			if _, err := fmt.Fprintf(out, "  ↳ %s\n", d); err != nil {
+				return err
+			}
+		}
+		if n := s.Note; n != "" {
+			if _, err := fmt.Fprintf(out, "  ↳ %s\n", n); err != nil {
+				return err
+			}
+		}
+		for _, line := range s.VarDetails {
+			if _, err := fmt.Fprintf(out, "  ↳ %s\n", line); err != nil {
 				return err
 			}
 		}
 	}
 	return nil
+}
+
+// configuredCell renders the CONFIGURED column: the IMG_TAG value when
+// IMG_TAG is tracked (the v0.1.x form), otherwise every tracked variable as
+// VAR=value (comma-separated, sorted order); "-" when unconfigured.
+func configuredCell(s core.StackStatus) string {
+	if !s.Configured {
+		return "-"
+	}
+	for _, name := range s.TrackedVars {
+		if name == "IMG_TAG" {
+			return s.ConfiguredTag
+		}
+	}
+	parts := make([]string, 0, len(s.TrackedVars))
+	for _, name := range s.TrackedVars {
+		parts = append(parts, name+"="+s.VarValues[name])
+	}
+	return strings.Join(parts, ", ")
 }

@@ -318,6 +318,9 @@ func TestRunStatusTableOnSelectedHostsView(t *testing.T) {
 	f.results["cd "+ssh.QuotePOSIX("srv/ct01stacks/web")+
 		" && docker compose -f 'compose.yml' ps -a --format json"] =
 		ssh.Result{Stdout: `[{"Service":"app","Image":"app:1.0","State":"running"}]`, ExitCode: 0}
+	f.results["grep -oE "+ssh.QuotePOSIX(`\$\{[A-Za-z_][A-Za-z0-9_]*\`)+" "+
+		ssh.QuotePOSIX("srv/ct01stacks/web/compose.yml")] =
+		ssh.Result{Stdout: "${IMG_TAG}\n", ExitCode: 0}
 
 	var out strings.Builder
 	if err := runStatusTable(context.Background(), view, f, "", &out); err != nil {

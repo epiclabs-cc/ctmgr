@@ -25,6 +25,9 @@ func statusFixture() *fakeRunner {
 		f.results["cat "+ssh.QuotePOSIX("containers/"+name+"/.env")] = ssh.Result{Stdout: "IMG_TAG=1.0\n", ExitCode: 0}
 		f.results[psStackKey(name)] =
 			ssh.Result{Stdout: `[{"Service":"app","Image":"app:1.0","State":"running"}]`, ExitCode: 0}
+		// The compose-variable scan: both stacks' compose files interpolate
+		// ${IMG_TAG} only (the pure-IMG_TAG, v0.1.x-shaped stack).
+		f.results[usedVarsStackKey(name, "compose.yml")] = ssh.Result{Stdout: "${IMG_TAG}\n", ExitCode: 0}
 	}
 	return f
 }
@@ -34,6 +37,14 @@ func statusFixture() *fakeRunner {
 func psStackKey(name string) string {
 	return "cd " + ssh.QuotePOSIX("containers/"+name) +
 		" && docker compose -f 'compose.yml' ps -a --format json"
+}
+
+// usedVarsStackKey is the exact compose-variable scan command for one stack
+// (the fixture key and the real command must match byte for byte): the
+// ${NAME} grep over the quoted compose-file path, no cd.
+func usedVarsStackKey(name, composeFile string) string {
+	return "grep -oE " + ssh.QuotePOSIX(`\$\{[A-Za-z_][A-Za-z0-9_]*\}`) + " " +
+		ssh.QuotePOSIX("containers/"+name+"/"+composeFile)
 }
 
 func TestRunStatusTableHappyPath(t *testing.T) {
@@ -220,5 +231,105 @@ func TestRunStatusTableStoppedRow(t *testing.T) {
 	}
 	if !strings.Contains(got, "no running containers (stack stopped)") {
 		t.Errorf("output %q: missing the stopped detail", got)
+	}
+}
+
+// multiVarFixture turns the web stack of statusFixture into a two-var stack:
+// the compose file interpolates ${IMG_TAG} and ${DB_TAG}, .env defines both,
+// and the ps -a probe carries the caller's canned containers.
+func multiVarFixture(psOut string) *fakeRunner {
+	f := statusFixture()
+	f.results[usedVarsStackKey("web", "compose.yml")] = ssh.Result{
+		Stdout: "${DB_TAG}\n${IMG_TAG}\n", ExitCode: 0}
+	f.results["cat "+ssh.QuotePOSIX("containers/web/.env")] = ssh.Result{
+		Stdout: "DB_TAG=16.4\nIMG_TAG=1.3\n", ExitCode: 0}
+	f.results[psStackKey("web")] = ssh.Result{Stdout: psOut, ExitCode: 0}
+	return f
+}
+
+func TestRunStatusTableMultiVarRowOK(t *testing.T) {
+	// A two-var stack with both tags running: the CONFIGURED cell renders
+	// both VAR=value pairs (sorted order), the state is OK, and the per-var
+	// detail lines appear — one per non-IMG_TAG tracked variable (IMG_TAG's
+	// value is already the CONFIGURED cell; a line would repeat it).
+	f := multiVarFixture(`[{"Service":"app","Image":"app:1.3","State":"running"},` +
+		`{"Service":"db","Image":"db:16.4","State":"running"}]`)
+
+	var out strings.Builder
+	if err := runStatusTable(context.Background(), fakeCfg(), f, "web", &out); err != nil {
+		t.Fatalf("runStatusTable = %v, want nil (all satisfied)", err)
+	}
+	got := out.String()
+	if !strings.Contains(got, "web    1.3") {
+		// CONFIGURED keeps the v0.1.x form (the bare IMG_TAG value) even when
+		// other vars are tracked; the per-var line carries DB_TAG's value.
+		t.Errorf("output %q: want the bare IMG_TAG value in CONFIGURED", got)
+	}
+	if !strings.Contains(got, "1.3,16.4") {
+		t.Errorf("output %q: want both running tags in RUNNING", got)
+	}
+	if !strings.Contains(got, "↳ DB_TAG=16.4: satisfied") {
+		t.Errorf("output %q: want the per-var satisfied line", got)
+	}
+	if strings.Contains(got, "IMG_TAG=1.3: satisfied") {
+		t.Errorf("output %q: IMG_TAG must not get a per-var line (it IS the CONFIGURED cell)", got)
+	}
+	if !strings.Contains(got, "OK") || strings.Contains(got, "DRIFT") {
+		t.Errorf("output %q: want OK, not DRIFT", got)
+	}
+}
+
+func TestRunStatusTableMultiVarRowDrift(t *testing.T) {
+	// One stale var: DB_TAG 16.4 is configured but db:16.3 is running. The
+	// row is DRIFT (informational, exit 0) naming the stale variable, and
+	// the per-var line says which var is unsatisfied while IMG_TAG's value
+	// still shows in CONFIGURED.
+	f := multiVarFixture(`[{"Service":"app","Image":"app:1.3","State":"running"},` +
+		`{"Service":"db","Image":"db:16.3","State":"running"}]`)
+
+	var out strings.Builder
+	if err := runStatusTable(context.Background(), fakeCfg(), f, "web", &out); err != nil {
+		t.Fatalf("runStatusTable = %v, want nil (drift is informational)", err)
+	}
+	got := out.String()
+	if !strings.Contains(got, "DRIFT") {
+		t.Errorf("output %q: want DRIFT", got)
+	}
+	if !strings.Contains(got, "no running image ends in :16.4 (DB_TAG)") {
+		t.Errorf("output %q: want the drift detail naming the stale var", got)
+	}
+	if !strings.Contains(got, "↳ DB_TAG=16.4: no running image ends in :16.4") {
+		t.Errorf("output %q: want the per-var unsatisfied line", got)
+	}
+}
+
+func TestRunStatusTableSingleVarCompatByteIdentical(t *testing.T) {
+	// The compat contract: a pure-IMG_TAG stack renders BYTE-IDENTICALLY to
+	// the v0.1.x table — same CONFIGURED cell (the bare tag), no Note, no
+	// per-var lines, legacy drift wording. Both the OK and the DRIFT row are
+	// compared against the exact expected output, byte for byte.
+	f := statusFixture()
+	var out strings.Builder
+	if err := runStatusTable(context.Background(), fakeCfg(), f, "web", &out); err != nil {
+		t.Fatalf("runStatusTable = %v, want nil", err)
+	}
+	wantOK := "STACK  CONFIGURED  RUNNING  STATE\n" +
+		"web    1.0         1.0      OK\n"
+	if out.String() != wantOK {
+		t.Errorf("OK row render:\n got %q\nwant %q", out.String(), wantOK)
+	}
+
+	f = statusFixture()
+	f.results[psStackKey("web")] = ssh.Result{
+		Stdout: `[{"Service":"app","Image":"app:0.9","State":"running"}]`, ExitCode: 0}
+	out.Reset()
+	if err := runStatusTable(context.Background(), fakeCfg(), f, "web", &out); err != nil {
+		t.Fatalf("runStatusTable (drift) = %v, want nil", err)
+	}
+	wantDrift := "STACK  CONFIGURED  RUNNING  STATE\n" +
+		"web    1.0         0.9      DRIFT\n" +
+		"  ↳ no running image ends in :1.0\n"
+	if out.String() != wantDrift {
+		t.Errorf("DRIFT row render:\n got %q\nwant %q", out.String(), wantDrift)
 	}
 }

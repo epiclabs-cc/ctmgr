@@ -34,7 +34,8 @@ func multiVarRunner() *fakeRunner {
 		expect(probeCmd, result(0, "compose.yml\n", "")).
 		expect(lsCmd, result(0, "web\n", "")).
 		expect(catCmd, result(0, "DB_TAG=16.4\nIMG_TAG=1.2.3\n", "")).
-		expectOnce(statusPsCmd, result(0, psJSONRunning("nginx:1.2.3", "postgres:16", "redis:7"), "")).
+		expectOnce(statusPsCmd, result(0, psJSONRunning("nginx:1.2.3", "postgres:16.4", "redis:7"), "")).
+		expect(usedVarsCmd, result(0, "${DB_TAG}\n${IMG_TAG}\n", "")).               // status: compose ${VAR} scan
 		expectOnce(imagesCmd, result(0, "nginx:1.2.3\npostgres:16\nredis:7\n", "")). // pre-rewrite set
 		expect(snapCmd, result(0, "", "")).
 		expect(dbGrepCmd, result(0, "", "")).
@@ -60,8 +61,9 @@ var multiVarHappyOrder = []string{
 	catCmd,      // core.ReadConfiguredVars (ONE cat for every variable)
 	lsCmd,       // core.StackStatuses discovery
 	probeCmd,    // discovery compose-file probe
-	catCmd,      // status: read .env
 	statusPsCmd, // status: all containers (drift advisory)
+	usedVarsCmd, // status: compose ${VAR} scan
+	catCmd,      // status: read .env (referenced ∪ IMG_TAG)
 	imagesCmd,   // pre-rewrite expected images
 	snapCmd,     // rollback sidecar snapshot (ONE, before the FIRST edit)
 	dbGrepCmd,   // DB_TAG presence check (sorted-var edit order)
@@ -141,7 +143,8 @@ func TestUpgradeVarsThenRollbackRestoresEveryVar(t *testing.T) {
 		expectOnce(catCmd, result(0, upgradedEnv, "")). // rollback From
 		expectOnce(catCmd, result(0, oldEnv, "")).      // rollback To (restored: BOTH vars old)
 		expect(lsCmd, result(0, "web\n", "")).
-		expectOnce(statusPsCmd, result(0, psJSONRunning("nginx:1.2.3", "postgres:16", "redis:7"), "")).
+		expectOnce(statusPsCmd, result(0, psJSONRunning("nginx:1.2.3", "postgres:16.4", "redis:7"), "")).
+		expect(usedVarsCmd, result(0, "${DB_TAG}\n${IMG_TAG}\n", "")).
 		expectOnce(imagesCmd, result(0, "nginx:1.2.3\npostgres:16\nredis:7\n", "")).   // upgrade pre-rewrite
 		expectOnce(imagesCmd, result(0, "nginx:1.3.0\npostgres:16.5\nredis:7\n", "")). // upgrade post-rewrite
 		expect(imagesCmd, result(0, "nginx:1.2.3\npostgres:16\nredis:7\n", "")).       // rollback post-deploy

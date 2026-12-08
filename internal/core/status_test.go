@@ -10,7 +10,8 @@ import (
 )
 
 // statusFixture wires a fake runner for a two-stack scenario (web + api)
-// with overridable per-stack probe answers.
+// with overridable per-stack probe answers. Both stacks are single-var
+// (compose references ${IMG_TAG} only) so the legacy rows stay the default.
 type statusFixture struct {
 	f *fakeRunner
 }
@@ -21,6 +22,7 @@ func newStatusFixture() *statusFixture {
 	for _, name := range []string{"web", "api"} {
 		fx.f.expect(probeComposeCmd(name), result(0, "compose.yml\n", ""))
 		fx.f.expect(catEnvCmd(name), result(0, "IMG_TAG=1.0\n", ""))
+		fx.f.expect(usedVarsCommand("containers/"+name, "compose.yml"), result(0, "${IMG_TAG}\n", ""))
 		fx.f.expect(psStackCmd(name), result(0, `[{"Service":"app","Image":"app:1.0","State":"running"}]`, ""))
 	}
 	return fx
@@ -392,5 +394,287 @@ func TestStatusExitCodeMatrix(t *testing.T) {
 				t.Errorf("StatusExitCode = %d, want %d", got, tt.want)
 			}
 		})
+	}
+}
+
+// multiVarEnv is .env content for the multi-var fixture stacks.
+const multiVarEnv = "DB_TAG=16.4\nIMG_TAG=1.2.3\nREDIS_TAG=7\n"
+
+// multiVarVars is the compose-variable scan output for it (three
+// references, one duplicated — the exact lines grep -oE prints).
+const multiVarVars = "${IMG_TAG}\n${DB_TAG}\n${REDIS_TAG}\n${IMG_TAG}\n"
+
+// expectMultiVarStack re-cans the web fixture as a three-variable stack.
+func expectMultiVarStack(fx *statusFixture, env, vars, psOut string) {
+	fx.f.results[catEnvCmd("web")] = result(0, env, "")
+	fx.f.results[usedVarsCommand("containers/web", "compose.yml")] = result(0, vars, "")
+	fx.f.results[psStackCmd("web")] = result(0, psOut, "")
+}
+
+func TestStackStatusesPerVarSatisfactionMatrix(t *testing.T) {
+	// Mixed: IMG_TAG and DB_TAG satisfied, REDIS_TAG stale → DRIFT with the
+	// summary naming the unsatisfied variable; per-var lines beyond IMG_TAG.
+	fx := newStatusFixture()
+	expectMultiVarStack(fx, multiVarEnv, multiVarVars,
+		`[{"Service":"app","Image":"app:1.2.3","State":"running"},{"Service":"db","Image":"db:16.4","State":"running"}]`)
+
+	web := findStatus(t, runStackStatuses(t, fx, ""), "web")
+	if web.State != StateDrift {
+		t.Fatalf("web State = %v, want DRIFT (REDIS_TAG=7 unsatisfied)", web.State)
+	}
+	if web.Detail != "no running image ends in :7 (REDIS_TAG)" {
+		t.Errorf("web Detail = %q, want the unsatisfied-variable summary", web.Detail)
+	}
+	wantSatisfied := map[string]bool{"IMG_TAG": true, "DB_TAG": true, "REDIS_TAG": false}
+	for name, want := range wantSatisfied {
+		if got, ok := web.VarSatisfied[name]; !ok || got != want {
+			t.Errorf("web VarSatisfied[%s] = %v, %v; want %v", name, got, ok, want)
+		}
+	}
+	wantLines := []string{
+		"DB_TAG=16.4: satisfied",
+		"REDIS_TAG=7: no running image ends in :7",
+	}
+	if len(web.VarDetails) != len(wantLines) {
+		t.Fatalf("web VarDetails = %v, want %v", web.VarDetails, wantLines)
+	}
+	for i, line := range wantLines {
+		if web.VarDetails[i] != line {
+			t.Errorf("web VarDetails[%d] = %q, want %q", i, web.VarDetails[i], line)
+		}
+	}
+	// IMG_TAG is tracked, so the CONFIGURED semantic is the IMG_TAG value.
+	if web.ConfiguredTag != "1.2.3" || !web.Configured {
+		t.Errorf("web ConfiguredTag/Configured = %q/%v, want 1.2.3/true", web.ConfiguredTag, web.Configured)
+	}
+	if got := StatusExitCode([]StackStatus{web}, nil); got != 0 {
+		t.Errorf("StatusExitCode = %d, want 0 (drift is informational)", got)
+	}
+
+	// All satisfied → OK with an empty Detail and the per-var lines kept.
+	fx = newStatusFixture()
+	expectMultiVarStack(fx, multiVarEnv, multiVarVars,
+		`[{"Service":"app","Image":"app:1.2.3","State":"running"},{"Service":"db","Image":"db:16.4","State":"running"},{"Service":"redis","Image":"redis:7","State":"running"}]`)
+	web = findStatus(t, runStackStatuses(t, fx, ""), "web")
+	if web.State != StateOK {
+		t.Fatalf("web State = %v, want OK (every tracked var satisfied)", web.State)
+	}
+	if web.Detail != "" {
+		t.Errorf("web Detail = %q, want empty on OK", web.Detail)
+	}
+	for name, want := range map[string]bool{"IMG_TAG": true, "DB_TAG": true, "REDIS_TAG": true} {
+		if got := web.VarSatisfied[name]; got != want {
+			t.Errorf("web VarSatisfied[%s] = %v, want %v", name, got, want)
+		}
+	}
+	if len(web.VarDetails) != 2 || web.VarDetails[0] != "DB_TAG=16.4: satisfied" || web.VarDetails[1] != "REDIS_TAG=7: satisfied" {
+		t.Errorf("web VarDetails = %v, want the two satisfied lines beyond IMG_TAG", web.VarDetails)
+	}
+}
+
+func TestStackStatusesReferencedButUndefinedIsANote(t *testing.T) {
+	// compose references ${DB_TAG} but .env does not define it: the stack is
+	// still tracked via IMG_TAG (the pure single-var row), and the missing
+	// variable is an informational Note, not unconfigured.
+	fx := newStatusFixture()
+	expectMultiVarStack(fx, "IMG_TAG=1.0\n", "${IMG_TAG}\n${DB_TAG}\n",
+		`[{"Service":"app","Image":"app:1.0","State":"running"}]`)
+
+	web := findStatus(t, runStackStatuses(t, fx, ""), "web")
+	if web.State != StateOK || !web.Configured {
+		t.Fatalf("web = %+v, want OK (tracked via IMG_TAG)", web)
+	}
+	if web.Note != "compose references ${DB_TAG} but .env does not define it" {
+		t.Errorf("web Note = %q, want the referenced-but-undefined note", web.Note)
+	}
+	if len(web.TrackedVars) != 1 || web.TrackedVars[0] != "IMG_TAG" {
+		t.Errorf("web TrackedVars = %v, want [IMG_TAG]", web.TrackedVars)
+	}
+	if len(web.VarDetails) != 0 {
+		t.Errorf("web VarDetails = %v, want none (pure-IMG_TAG compat)", web.VarDetails)
+	}
+
+	// Several referenced-but-undefined variables: the plural wording.
+	fx = newStatusFixture()
+	expectMultiVarStack(fx, "IMG_TAG=1.0\n", "${IMG_TAG}\n${DB_TAG}\n${REDIS_TAG}\n",
+		`[{"Service":"app","Image":"app:1.0","State":"running"}]`)
+	web = findStatus(t, runStackStatuses(t, fx, ""), "web")
+	want := "compose references ${DB_TAG}, ${REDIS_TAG} but .env does not define them"
+	if web.Note != want {
+		t.Errorf("web Note = %q, want %q", web.Note, want)
+	}
+}
+
+func TestStackStatusesUsedVarsFailureFallsBackToIMGTagOnly(t *testing.T) {
+	// A failed compose-variable scan (transport or grep error) is the ONE
+	// soft failure: the row is computed IMG_TAG-only (the v0.1.x semantic)
+	// and the Note says so. An old compose file that references no variables
+	// keeps working.
+	for name, setup := range map[string]func(fx *statusFixture){
+		"transport error": func(fx *statusFixture) {
+			fx.f.expectErr(usedVarsCommand("containers/web", "compose.yml"), errors.New("connection reset"))
+		},
+		"grep error": func(fx *statusFixture) {
+			fx.f.expect(usedVarsCommand("containers/web", "compose.yml"), result(2, "", "grep: can't open"))
+		},
+		"truncated": func(fx *statusFixture) {
+			fx.f.expect(usedVarsCommand("containers/web", "compose.yml"),
+				ssh.Result{ExitCode: 0, Stdout: "${IMG", Truncated: true})
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fx := newStatusFixture()
+			setup(fx)
+			web := findStatus(t, runStackStatuses(t, fx, ""), "web")
+			if web.State != StateOK {
+				t.Fatalf("web State = %v, want OK via the IMG_TAG-only fallback", web.State)
+			}
+			if !web.Configured || web.ConfiguredTag != "1.0" {
+				t.Errorf("web Configured/ConfiguredTag = %v/%q, want true/1.0", web.Configured, web.ConfiguredTag)
+			}
+			if web.Note == "" || !strings.Contains(web.Note, "compose variable probe failed") {
+				t.Errorf("web Note = %q, want the fallback note", web.Note)
+			}
+			if len(web.VarDetails) != 0 {
+				t.Errorf("web VarDetails = %v, want none on the fallback", web.VarDetails)
+			}
+		})
+	}
+}
+
+func TestStackStatusesNoTrackedVarsIsUnconfigured(t *testing.T) {
+	// Case 1: IMG_TAG is set in .env but the compose file references no
+	// ${VAR} at all — nothing to compare against (the multi-var era's
+	// UNCONFIGURED, exit 1).
+	fx := newStatusFixture()
+	expectMultiVarStack(fx, "IMG_TAG=1.0\n", "", `[{"Service":"app","Image":"app:1.0","State":"running"}]`)
+	web := findStatus(t, runStackStatuses(t, fx, ""), "web")
+	if web.State != StateUnconfigured {
+		t.Fatalf("web State = %v, want UNCONFIGURED (zero tracked vars)", web.State)
+	}
+	want := "no tracked variables: containers/web/compose.yml references no ${VAR} that .env defines (IMG_TAG is set but unused by the compose file) — nothing to compare the running images against"
+	if web.Detail != want {
+		t.Errorf("web Detail = %q, want %q", web.Detail, want)
+	}
+	if web.Configured || len(web.TrackedVars) != 0 {
+		t.Errorf("web Configured/TrackedVars = %v/%v, want false/empty", web.Configured, web.TrackedVars)
+	}
+	if got := StatusExitCode([]StackStatus{web}, nil); got != 1 {
+		t.Errorf("StatusExitCode = %d, want 1 (unconfigured)", got)
+	}
+
+	// Case 2: the classic form — compose references ${IMG_TAG} but .env has
+	// no IMG_TAG assignment. Legacy detail + the referenced-but-undefined
+	// note.
+	fx = newStatusFixture()
+	expectMultiVarStack(fx, "PORT=8080\n", "${IMG_TAG}\n", `[{"Service":"app","Image":"app:1.0","State":"running"}]`)
+	web = findStatus(t, runStackStatuses(t, fx, ""), "web")
+	if web.State != StateUnconfigured {
+		t.Fatalf("web State = %v, want UNCONFIGURED (IMG_TAG referenced, undefined)", web.State)
+	}
+	if web.Detail != "no IMG_TAG in containers/web/.env — nothing to compare the running images against" {
+		t.Errorf("web Detail = %q, want the legacy no-IMG_TAG wording", web.Detail)
+	}
+	if web.Note != "compose references ${IMG_TAG} but .env does not define it" {
+		t.Errorf("web Note = %q, want the referenced-but-undefined note", web.Note)
+	}
+}
+
+func TestStackStatusesDBOnlyStackIsConfiguredViaDBTag(t *testing.T) {
+	// The multi-var semantic (ADR-0003 amendment): a stack driven by DB_TAG
+	// alone — no IMG_TAG anywhere — is CONFIGURED, and its drift is computed
+	// against DB_TAG.
+	fx := newStatusFixture()
+	expectMultiVarStack(fx, "DB_TAG=16.4\n", "${DB_TAG}\n",
+		`[{"Service":"db","Image":"registry:5000/db:16.4","State":"running"}]`)
+
+	web := findStatus(t, runStackStatuses(t, fx, ""), "web")
+	if web.State != StateOK {
+		t.Fatalf("web State = %v, want OK (DB_TAG satisfied)", web.State)
+	}
+	if !web.Configured {
+		t.Errorf("web Configured = false, want true (one tracked var, no IMG_TAG)")
+	}
+	if web.ConfiguredTag != "" {
+		t.Errorf("web ConfiguredTag = %q, want empty (no IMG_TAG)", web.ConfiguredTag)
+	}
+	if len(web.TrackedVars) != 1 || web.TrackedVars[0] != "DB_TAG" || web.VarValues["DB_TAG"] != "16.4" {
+		t.Errorf("web TrackedVars/VarValues = %v/%v, want [DB_TAG]/16.4", web.TrackedVars, web.VarValues)
+	}
+	if len(web.VarDetails) != 1 || web.VarDetails[0] != "DB_TAG=16.4: satisfied" {
+		t.Errorf("web VarDetails = %v, want [DB_TAG=16.4: satisfied] (all tracked vars when IMG_TAG absent)", web.VarDetails)
+	}
+
+	// The DB_TAG value stale → DRIFT with the per-var detail naming it.
+	fx = newStatusFixture()
+	expectMultiVarStack(fx, "DB_TAG=16.5\n", "${DB_TAG}\n",
+		`[{"Service":"db","Image":"registry:5000/db:16.4","State":"running"}]`)
+	web = findStatus(t, runStackStatuses(t, fx, ""), "web")
+	if web.State != StateDrift {
+		t.Fatalf("web State = %v, want DRIFT", web.State)
+	}
+	if web.Detail != "no running image ends in :16.5 (DB_TAG)" {
+		t.Errorf("web Detail = %q, want the DB_TAG summary", web.Detail)
+	}
+	if len(web.VarDetails) != 1 || web.VarDetails[0] != "DB_TAG=16.5: no running image ends in :16.5" {
+		t.Errorf("web VarDetails = %v, want the unsatisfied DB_TAG line", web.VarDetails)
+	}
+}
+
+func TestStackStatusesEmptyValuedTrackedVarIsNotedNotDrift(t *testing.T) {
+	// A tracked var with an empty .env value cannot participate: noted in
+	// the per-var line, and never a drift cause by itself (the multi-var
+	// path).
+	fx := newStatusFixture()
+	expectMultiVarStack(fx, "IMG_TAG=1.0\nDB_TAG=\n", "${IMG_TAG}\n${DB_TAG}\n",
+		`[{"Service":"app","Image":"app:1.0","State":"running"}]`)
+
+	web := findStatus(t, runStackStatuses(t, fx, ""), "web")
+	if web.State != StateOK {
+		t.Fatalf("web State = %v, want OK (the empty value is noted, not failed)", web.State)
+	}
+	if got, ok := web.VarSatisfied["DB_TAG"]; ok && got {
+		t.Errorf("web VarSatisfied[DB_TAG] = %v, want false (empty value)", got)
+	}
+	if len(web.VarDetails) != 1 || web.VarDetails[0] != "DB_TAG=: no value in .env (cannot check drift)" {
+		t.Errorf("web VarDetails = %v, want the cannot-check line", web.VarDetails)
+	}
+}
+
+func TestStackStatusesPureIMGTagEmptyValueKeepsLegacyDrift(t *testing.T) {
+	// Single-var compat: an empty IMG_TAG value drifts exactly as v0.1.x did
+	// (no running image ends in ":") — the legacy path is byte-identical,
+	// including this degenerate case.
+	fx := newStatusFixture()
+	expectMultiVarStack(fx, "IMG_TAG=\n", "${IMG_TAG}\n", `[{"Service":"app","Image":"app:1.0","State":"running"}]`)
+
+	web := findStatus(t, runStackStatuses(t, fx, ""), "web")
+	if web.State != StateDrift {
+		t.Fatalf("web State = %v, want DRIFT (legacy empty-tag behavior)", web.State)
+	}
+	if web.Detail != "no running image ends in :" {
+		t.Errorf("web Detail = %q, want the legacy wording", web.Detail)
+	}
+	if len(web.VarDetails) != 0 {
+		t.Errorf("web VarDetails = %v, want none (pure-IMG_TAG compat)", web.VarDetails)
+	}
+}
+
+func TestStackStatusesMultiVarStoppedRowHasNoPerVarClaim(t *testing.T) {
+	// STOPPED takes precedence for a multi-var stack too: no per-var drift
+	// is claimed, the last-image detail is the v0.1.x amendment's wording.
+	fx := newStatusFixture()
+	expectMultiVarStack(fx, multiVarEnv, multiVarVars,
+		`[{"Service":"app","Image":"app:0.9","State":"exited"}]`)
+
+	web := findStatus(t, runStackStatuses(t, fx, ""), "web")
+	if web.State != StateStopped {
+		t.Fatalf("web State = %v, want STOPPED (takes precedence)", web.State)
+	}
+	if web.Detail != "no running containers (stack stopped); last image: 0.9" {
+		t.Errorf("web Detail = %q, want the last-image wording", web.Detail)
+	}
+	if len(web.VarDetails) != 0 {
+		t.Errorf("web VarDetails = %v, want none (no per-var claim on a stopped stack)", web.VarDetails)
 	}
 }

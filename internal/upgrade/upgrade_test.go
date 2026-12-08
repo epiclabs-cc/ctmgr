@@ -145,7 +145,16 @@ const (
 	// (ADR-0003 amendment): a stopped stack is STOPPED, not drift. The
 	// verification ps stays running-only (a stopped stack must not verify).
 	statusPsCmd = "cd 'containers/web' && docker compose -f 'compose.yml' ps -a --format json"
+	// The compose-variable scan of the per-var status (ADR-0003 amendment):
+	// exactly the command core.UsedVars issues for web's compose.yml; web's
+	// compose file interpolates ${IMG_TAG}.
+	usedVarsCmd = `grep -oE '\$\{[A-Za-z_][A-Za-z0-9_]*\}' 'containers/web/compose.yml'` // status: compose ${VAR} scan for web
 )
+
+// usedVarsResult is what the compose-variable scan returns for web's
+// compose.yml (which interpolates ${IMG_TAG}); it is a value, not a const,
+// because result() is a function call.
+var usedVarsResult = result(0, "${IMG_TAG}\n", "")
 
 // happyRunner wires the full successful upgrade of web 1.2.3 → 1.3.0:
 // old running set (nginx:1.2.3 + postgres:16), new running set
@@ -169,6 +178,7 @@ func happyRunnerWith(statusRes, preImagesRes ssh.Result) *fakeRunner {
 		expect(lsCmd, result(0, "web\n", "")).
 		expect(catCmd, result(0, "IMG_TAG=1.2.3\n", "")).
 		expectOnce(statusPsCmd, statusRes).  // status probe (all containers)
+		expect(usedVarsCmd, usedVarsResult). // status: compose-variable scan
 		expectOnce(imagesCmd, preImagesRes). // pre-rewrite set
 		expect(snapCmd, result(0, "", "")).
 		expect(grepCmd, result(0, "", "")).
@@ -187,11 +197,12 @@ func happyRunnerWith(statusRes, preImagesRes ssh.Result) *fakeRunner {
 // fullHappyOrder is the exact command sequence of the no-drift happy path.
 var fullHappyOrder = []string{
 	probeCmd,    // core.ComposeFile
-	catCmd,      // core.ReadConfiguredTag
+	catCmd,      // core.ReadConfiguredVars (the requested variable)
 	lsCmd,       // core.StackStatuses discovery
 	probeCmd,    // discovery compose-file probe
-	catCmd,      // status: read .env
 	statusPsCmd, // status: all containers (drift advisory)
+	usedVarsCmd, // status: compose ${VAR} scan
+	catCmd,      // status: read .env (referenced ∪ IMG_TAG)
 	imagesCmd,   // pre-rewrite expected images
 	snapCmd,     // rollback sidecar snapshot
 	grepCmd,     // IMG_TAG presence check
@@ -403,15 +414,15 @@ func TestUpgradeSetConfiguredTagFailureRestores(t *testing.T) {
 		t.Errorf("Detail %q missing the sidecar-kept note", res.Detail)
 	}
 	// No pull/deploy/cleanup after a failed edit: the restore is the last
-	// command (11 total: probe, cat, ls, probe, cat, ps, images, snap,
-	// grep, sed, restore).
+	// command (12 total: probe, cat, ls, probe, ps, used-vars, cat, images,
+	// snap, grep, sed, restore).
 	wantTail := []string{sedCmd, restoreCmd}
 	gotTail := f.ran[len(f.ran)-2:]
 	if !reflect.DeepEqual(gotTail, wantTail) {
 		t.Errorf("command tail = %v, want %v", gotTail, wantTail)
 	}
-	if len(f.ran) != 11 {
-		t.Errorf("ran %d commands, want 11 (flow stops after the restore)", len(f.ran))
+	if len(f.ran) != 12 {
+		t.Errorf("ran %d commands, want 12 (flow stops after the restore)", len(f.ran))
 	}
 }
 
@@ -442,8 +453,8 @@ func TestUpgradeSidecarSnapshotFailureAbortsBeforeEdit(t *testing.T) {
 	if !reflect.DeepEqual(gotTail, wantTail) {
 		t.Errorf("command tail = %v, want %v", gotTail, wantTail)
 	}
-	if len(f.ran) != 8 {
-		t.Errorf("ran %d commands, want 8", len(f.ran))
+	if len(f.ran) != 9 {
+		t.Errorf("ran %d commands, want 9", len(f.ran))
 	}
 }
 
@@ -602,6 +613,7 @@ func TestUpgradeAppendPath(t *testing.T) {
 		expect(lsCmd, result(0, "web\n", "")).
 		expect(catCmd, result(0, "IMG_TAG = 1.2.3\n", "")).
 		expectOnce(statusPsCmd, result(0, psJSONRunning("nginx:1.2.3", "postgres:16"), "")). // running stack: State must say so
+		expect(usedVarsCmd, usedVarsResult).
 		expectOnce(imagesCmd, result(0, "nginx:1.2.3\npostgres:16\n", "")).
 		expect(snapCmd, result(0, "", "")).
 		expect(grepCmd, result(1, "", "")). // no ^IMG_TAG= line → append
@@ -617,8 +629,8 @@ func TestUpgradeAppendPath(t *testing.T) {
 	}
 	// The printf (append), not the sed, rewrote the tag: same sequence as
 	// the happy path with sedCmd swapped for printfCmd.
-	wantOrder := append(append([]string{}, fullHappyOrder[:9]...), printfCmd)
-	wantOrder = append(wantOrder, fullHappyOrder[10:]...)
+	wantOrder := append(append([]string{}, fullHappyOrder[:10]...), printfCmd)
+	wantOrder = append(wantOrder, fullHappyOrder[11:]...)
 	if !reflect.DeepEqual(f.ran, wantOrder) {
 		t.Errorf("append path command sequence mismatch:\n got %v\nwant %v", f.ran, wantOrder)
 	}

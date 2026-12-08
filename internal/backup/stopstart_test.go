@@ -33,6 +33,10 @@ const (
 	cmdPs   = "cd 'containers/web' && docker compose -f 'compose.yml' ps --format json"
 	cmdStop = "cd 'containers/web' && docker compose -f 'compose.yml' stop"
 	cmdUp   = "cd 'containers/web' && docker compose -f 'compose.yml' up -d"
+	// cmdUsedVars is the compose-variable scan of the per-var status
+	// (ADR-0003 amendment): exactly the command core.UsedVars issues for
+	// web's compose.yml, which interpolates ${IMG_TAG}.
+	cmdUsedVars = `grep -oE '\$\{[A-Za-z_][A-Za-z0-9_]*\}' 'containers/web/compose.yml'`
 )
 
 // stopStartCfg is testCfg with the stop-start mode selected.
@@ -63,8 +67,9 @@ func stopStartBase(env, psOut string) *fakeRunner {
 		expect(cmdProbeCompose, result(0, "compose.yml\n", "")).
 		expect(cmdLSStacks, result(0, "web\n", "")).
 		expect(cmdProbeCompose, result(0, "compose.yml\n", "")). // re-probed by the status discovery
-		expect(cmdCatEnv, result(0, env, "")).
-		expect(cmdStatusPs, result(0, psOut, ""))
+		expect(cmdStatusPs, result(0, psOut, "")).
+		expect(cmdUsedVars, result(0, "${IMG_TAG}\n", "")).
+		expect(cmdCatEnv, result(0, env, ""))
 }
 
 // wantStopStartSeq is the full happy-path command sequence: compose-file
@@ -75,8 +80,9 @@ func wantStopStartSeq() []string {
 		cmdProbeCompose,
 		cmdLSStacks,
 		cmdProbeCompose,
-		cmdCatEnv,
 		cmdStatusPs,
+		cmdUsedVars,
+		cmdCatEnv,
 		cmdStop,
 		cmdUname,
 		cmdMkdir,
@@ -188,7 +194,7 @@ func TestRunStopStartStopFailureAbortsBeforeTar(t *testing.T) {
 	}
 
 	// The log must end at the stop: no hostname, no mkdir, no tar, no cat.
-	wantSeq := []string{cmdProbeCompose, cmdLSStacks, cmdProbeCompose, cmdCatEnv, cmdStatusPs, cmdStop}
+	wantSeq := []string{cmdProbeCompose, cmdLSStacks, cmdProbeCompose, cmdStatusPs, cmdUsedVars, cmdCatEnv, cmdStop}
 	if len(f.ran) != len(wantSeq) {
 		t.Fatalf("ran %v, want exactly %v", f.ran, wantSeq)
 	}

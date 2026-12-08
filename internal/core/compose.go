@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"regexp"
+	"sort"
 	"strings"
 
 	"github.com/epiclabs-cc/ctmgr/internal/ssh"
@@ -93,6 +95,89 @@ func ProjectImages(ctx context.Context, r ssh.Runner, stackDir, composeFile stri
 		states = append(states, o.containerState())
 	}
 	return states, nil
+}
+
+// UsedVars asks the remote host which variables the stack's compose file
+// interpolates: one `grep -oE '\$\{[A-Za-z_][A-Za-z0-9_]*\}' <composefile>`
+// over the quoted file path (no cd, no compose invocation — the compose file
+// is plain text). The result is the status layer's "referenced variables"
+// set: intersected with what .env defines, it is what drift is computed
+// over (ADR-0003, amended: drift is per tracked variable, so a service
+// pinned to a literal image — no ${VAR} at all — is never flagged).
+//
+// Untrusted output, strictly gated: every token grep emits is stripped of
+// its ${...} wrapper and must fully match ^[A-Za-z0-9_]+$ (the same
+// variable-name contract the .env editor enforces); anything else is
+// DISCARDED, never returned, so remote output can never become anything but
+// a compared-and-displayed name. Duplicates are removed and the result is
+// sorted (deterministic order for the callers' iteration).
+//
+// Failure modes mirror the other compose probes: a transport error,
+// truncation, or a non-zero exit (other than grep's own "no matches")
+// is an error — the caller decides the fallback. Exit code 1 (or any exit
+// with empty output) means the file references no variables: zero vars, not
+// an error. Exit code 2 (grep's "error", e.g. a missing file) and up is a
+// real error surfacing with the remote's stderr.
+func UsedVars(ctx context.Context, r ssh.Runner, stackDir, composeFile string) ([]string, error) {
+	res, err := r.Run(ctx, usedVarsCommand(stackDir, composeFile))
+	if err != nil {
+		return nil, fmt.Errorf("scan compose variables in %s: %w", stackDir, err)
+	}
+	if res.Truncated {
+		return nil, truncatedErr("compose-variable scan in " + stackDir)
+	}
+	switch res.ExitCode {
+	case 0, 1: // 0: matches printed; 1: no matches (both mean "parse stdout")
+		return extractUsedVars(res.Stdout), nil
+	default:
+		return nil, fmt.Errorf("grep the compose variables in %s failed with exit code %d (stderr: %s)",
+			stackDir, res.ExitCode, strings.TrimSpace(res.Stderr))
+	}
+}
+
+// usedVarGrepPattern is the ERE UsedVars greps the compose file with: exactly
+// the ${NAME} references a compose interpolation can carry, NAME starting
+// with a letter or underscore. Single-quoted into the remote command, the
+// pattern's $, {, } and backslashes arrive inert.
+const usedVarGrepPattern = `\$\{[A-Za-z_][A-Za-z0-9_]*\}`
+
+// usedVarsCommand builds the exact remote command UsedVars runs. It is a
+// plain grep over the quoted compose-file path: the file is text, no compose
+// invocation is needed, and the stack directory does not have to be cd'd
+// into (unlike the docker compose probes, which resolve -f against the
+// process working directory).
+func usedVarsCommand(stackDir, composeFile string) string {
+	return "grep -oE " + ssh.QuotePOSIX(usedVarGrepPattern) + " " + ssh.QuotePOSIX(stackDir+"/"+composeFile)
+}
+
+// usedVarExtractRe finds ${NAME} tokens in the (untrusted) grep output.
+var usedVarExtractRe = regexp.MustCompile(`\$\{[A-Za-z_][A-Za-z0-9_]*\}`)
+
+// usedVarTokenRe is the charset gate every extracted token must fully match
+// before it is returned: the same ^[A-Za-z0-9_]+$ contract the .env editor
+// enforces on variable names. Defense in depth on top of the grep pattern —
+// the tokens are remote output, and the gate is what keeps a doctored
+// compose file from smuggling anything past the parser.
+var usedVarTokenRe = regexp.MustCompile(`^[A-Za-z0-9_]+$`)
+
+// extractUsedVars parses grep -oE output (untrusted input) into the sorted,
+// deduplicated variable names: every ${NAME} match is stripped of its
+// wrapper, re-validated against usedVarTokenRe, and DISCARDED when it does
+// not fully match (a hostile or malformed token never reaches a caller).
+// Empty output yields an empty (nil) list.
+func extractUsedVars(out string) []string {
+	var vars []string
+	seen := map[string]bool{}
+	for _, m := range usedVarExtractRe.FindAllString(out, -1) {
+		name := strings.TrimSuffix(strings.TrimPrefix(m, "${"), "}")
+		if seen[name] || !usedVarTokenRe.MatchString(name) {
+			continue // duplicate, or a token the gate rejects: discarded
+		}
+		seen[name] = true
+		vars = append(vars, name)
+	}
+	sort.Strings(vars)
+	return vars
 }
 
 // ContainerState is one container of the compose project as `ps -a` reports

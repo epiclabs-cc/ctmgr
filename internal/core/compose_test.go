@@ -356,3 +356,142 @@ func TestImageRepoTagUnit(t *testing.T) {
 		})
 	}
 }
+
+// usedVarsGrepKey is the exact remote command UsedVars must issue for
+// (dir, file): a plain grep -oE over the quoted compose-file path, NO cd and
+// NO docker compose invocation — the file is plain text.
+func usedVarsGrepKey(dir, file string) string {
+	return usedVarsCommand(dir, file)
+}
+
+func TestUsedVarsExactCommand(t *testing.T) {
+	f := newFakeRunner().expect(
+		"grep -oE "+ssh.QuotePOSIX(`\$\{[A-Za-z_][A-Za-z0-9_]*\}`)+" "+
+			ssh.QuotePOSIX("containers/web/compose.yml"),
+		result(0, "${IMG_TAG}\n", ""))
+
+	vars, err := UsedVars(context.Background(), f, "containers/web", "compose.yml")
+	if err != nil {
+		t.Fatalf("UsedVars = %v, want nil", err)
+	}
+	if len(vars) != 1 || vars[0] != "IMG_TAG" {
+		t.Errorf("vars = %v, want [IMG_TAG]", vars)
+	}
+	// The command must be byte-for-byte the contract (no cd, no compose).
+	if f.ran[0] != usedVarsGrepKey("containers/web", "compose.yml") {
+		t.Errorf("ran = %v, want exactly %q", f.ran, usedVarsGrepKey("containers/web", "compose.yml"))
+	}
+}
+
+func TestUsedVarsExtractsDedupesSorts(t *testing.T) {
+	// Untrusted grep output in arbitrary order with duplicates: the result
+	// is sorted and deduplicated.
+	f := newFakeRunner().expect(usedVarsCommand("containers/web", "compose.yml"),
+		result(0, "${DB_TAG}\n${IMG_TAG}\n${DB_TAG}\n${A_1}\n", ""))
+
+	vars, err := UsedVars(context.Background(), f, "containers/web", "compose.yml")
+	if err != nil {
+		t.Fatalf("UsedVars = %v, want nil", err)
+	}
+	want := []string{"A_1", "DB_TAG", "IMG_TAG"}
+	if len(vars) != len(want) {
+		t.Fatalf("vars = %v, want %v", vars, want)
+	}
+	for i, w := range want {
+		if vars[i] != w {
+			t.Errorf("vars[%d] = %q, want %q (sorted, deduped)", i, vars[i], w)
+		}
+	}
+}
+
+func TestUsedVarsHostileTokensDiscarded(t *testing.T) {
+	// Doctored remote output (or a hostile compose file echoed through a
+	// tampered grep) must never yield anything but a validated name: every
+	// token is re-gated against ^[A-Za-z0-9_]+$ and discarded otherwise.
+	outputs := map[string]string{
+		"path injection": "${../x}",
+		"dash":           "${A-B}",
+		"brace junk":     "${A B} ${} ${IMG_TAG",
+		"empty name":     "${}",
+		"shell metas":    "${$(rm -rf /)} ${A;B}",
+	}
+	for name, out := range outputs {
+		f := newFakeRunner().expect(usedVarsCommand("containers/web", "compose.yml"),
+			result(0, out+"\n", ""))
+		vars, err := UsedVars(context.Background(), f, "containers/web", "compose.yml")
+		if err != nil {
+			t.Errorf("%s: UsedVars = %v, want nil", name, err)
+			continue
+		}
+		if len(vars) != 0 {
+			t.Errorf("%s: vars = %v, want nothing (every hostile token discarded)", name, vars)
+		}
+	}
+}
+
+func TestUsedVarsEmptyOutputIsNil(t *testing.T) {
+	// Exit 0 with no output, and exit 1 (grep's "no matches") both mean "the
+	// compose file references no variables": nil, not an error.
+	for _, tt := range []struct {
+		name string
+		res  func(*fakeRunner) *fakeRunner
+	}{
+		{"exit 0, empty stdout", func(f *fakeRunner) *fakeRunner {
+			return f.expect(usedVarsCommand("containers/web", "compose.yml"), result(0, "", ""))
+		}},
+		{"exit 1, no matches", func(f *fakeRunner) *fakeRunner {
+			return f.expect(usedVarsCommand("containers/web", "compose.yml"), result(1, "", ""))
+		}},
+	} {
+		f := tt.res(newFakeRunner())
+		vars, err := UsedVars(context.Background(), f, "containers/web", "compose.yml")
+		if err != nil {
+			t.Errorf("%s: err = %v, want nil", tt.name, err)
+		}
+		if vars != nil {
+			t.Errorf("%s: vars = %v, want nil", tt.name, vars)
+		}
+	}
+}
+
+func TestUsedVarsExitTwoIsError(t *testing.T) {
+	// Exit 2 is grep's own error (e.g. a missing compose file): a real error
+	// carrying the remote stderr, so the caller can fall back.
+	f := newFakeRunner().expect(usedVarsCommand("containers/web", "compose.yml"),
+		result(2, "", "grep: containers/web/compose.yml: No such file or directory"))
+
+	vars, err := UsedVars(context.Background(), f, "containers/web", "compose.yml")
+	if err == nil {
+		t.Fatalf("UsedVars = (%v, nil), want an error", vars)
+	}
+	if !strings.Contains(err.Error(), "exit code 2") ||
+		!strings.Contains(err.Error(), "No such file or directory") {
+		t.Errorf("err = %v, want the exit code and the remote stderr", err)
+	}
+	if vars != nil {
+		t.Errorf("vars = %v, want nil on error", vars)
+	}
+}
+
+func TestUsedVarsTruncated(t *testing.T) {
+	f := newFakeRunner().expect(usedVarsCommand("containers/web", "compose.yml"),
+		ssh.Result{ExitCode: 0, Stdout: "${IMG", Truncated: true})
+
+	vars, err := UsedVars(context.Background(), f, "containers/web", "compose.yml")
+	if err == nil {
+		t.Fatalf("UsedVars = (%v, nil), want the truncation error", vars)
+	}
+	if !strings.Contains(err.Error(), "truncated") {
+		t.Errorf("err = %v, want a truncation error", err)
+	}
+}
+
+func TestUsedVarsTransportError(t *testing.T) {
+	f := newFakeRunner().expectErr(usedVarsCommand("containers/web", "compose.yml"),
+		errors.New("connection reset"))
+
+	_, err := UsedVars(context.Background(), f, "containers/web", "compose.yml")
+	if err == nil || !strings.Contains(err.Error(), "connection reset") {
+		t.Errorf("err = %v, want the transport error wrapped", err)
+	}
+}
