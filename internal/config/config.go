@@ -105,7 +105,7 @@ func (c *Config) normalizeServe() error {
 // the backup fields (unset fields are defaulted, not validated).
 func validateServeFields(s ServeConfig) error {
 	if s.Listen != "" {
-		if err := validateListen(s.Listen); err != nil {
+		if err := ValidateListen(s.Listen); err != nil {
 			return &FieldError{Field: "serve.listen", Err: fmt.Errorf("serve.listen: %w", err)}
 		}
 	}
@@ -117,12 +117,12 @@ func validateServeFields(s ServeConfig) error {
 	return nil
 }
 
-// validateListen checks a listen address: "host:port" with a non-empty host
+// ValidateListen checks a listen address: "host:port" with a non-empty host
 // and a port 1–65535. Whitespace and user@host forms are rejected (same
 // reasoning as the SSH address validator). Binding every interface is an
 // explicit choice: write "0.0.0.0:8080" (or an IPv6 "[::]:8080") rather
 // than an empty host, so nothing is exposed by a typo or an omission.
-func validateListen(listen string) error {
+func ValidateListen(listen string) error {
 	if strings.Contains(listen, "@") {
 		return fmt.Errorf("%q contains \"@\"; a listen address is host:port, e.g. %q or %q", listen, DefaultServeListen, "0.0.0.0:8080")
 	}
