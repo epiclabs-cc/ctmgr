@@ -75,8 +75,12 @@ $ sudo rc-service ctmgr start     # OpenRC
 Now open the dashboard at `http://127.0.0.1:8080` and sign in with the
 admin account. The default bind is **localhost only** — a bare install
 exposes nothing externally. To reach the dashboard from your workstation,
-put a TLS-terminating reverse proxy (nginx/Caddy) in front of it; ctmgr
-itself never speaks TLS. See
+either name the hosts that may reach the daemon
+(`serve.listen: 0.0.0.0:8080` + `serve.allowed_hosts` entries in the
+config — a wildcard bind is fail-closed on the Host guard, so loopback
+Hosts plus `allowed_hosts` are all that is ever answered) or put a
+TLS-terminating reverse proxy (nginx/Caddy) in front of it; ctmgr itself
+never speaks TLS. See
 [deployment.md §13](deployment.md#13-the-daemon-serve-schedules-dashboard-and-relwatch).
 
 ## 4. Connect your first host
@@ -243,6 +247,13 @@ the manual fallback — is in
 - **Keeping ctmgr itself current** — `ctmgr self-update` (dry-run first:
   `ctmgr self-update --check`); see
   [deployment.md §12](deployment.md#12-updating-ctmgr-itself).
+- **Reaching the dashboard from another machine** — bind wider
+  (`serve.listen: 0.0.0.0:8080`) and name the hosts or subnets that may
+  reach the daemon in `serve.allowed_hosts` (host names, or CIDR prefixes
+  like `192.168.1.0/24` for direct browse-by-IP access). See
+  [deployment.md §13](deployment.md#13-the-daemon-serve-schedules-dashboard-and-relwatch)
+  and [ADR-0013](adr/0013-phase-2-serve.md) (wildcard listens fail closed
+  on the Host guard, so unlisted Hosts get an actionable 421).
 - **When something breaks** — the
   [troubleshooting table](deployment.md#9-troubleshooting-quick-reference)
   covers the common messages (unknown host keys, passphrase-protected

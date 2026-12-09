@@ -44,6 +44,16 @@ localhost is a reverse-proxy decision — ctmgr itself never speaks TLS.`,
 	},
 }
 
+// wildcardListen reports whether a listen address binds every interface
+// (the Host-guard wildcard posture; see server.IsWildcardListenHost).
+func wildcardListen(listen string) bool {
+	host, _, err := net.SplitHostPort(listen)
+	if err != nil {
+		return false
+	}
+	return server.IsWildcardListenHost(host)
+}
+
 // runServe loads the config (strict — serve needs the hosts it will
 // serve), opens the store, enforces the bootstrap rule (zero users →
 // actionable error, via server.New), and runs the HTTP server until ctx is
@@ -99,7 +109,22 @@ func runServe(ctx context.Context, flagPath, listenOverride, version string, out
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- httpSrv.Serve(ln) }()
 
-	if _, err := fmt.Fprintf(out, "ctmgr serve: listening on %s (JSON API under /api/v1; press Ctrl-C to stop)\n", ln.Addr()); err != nil {
+	if _, err := fmt.Fprintf(out, "ctmgr serve: listening on %s (JSON API under /api/v1; press Ctrl-C to stop)", ln.Addr()); err != nil {
+		_ = httpSrv.Close()
+		return err
+	}
+	// v0.3.1: a wildcard bind ("0.0.0.0", "[::]", "*") exposes the daemon
+	// on every interface, and the Host guard derives NO allowed host from
+	// a wildcard (fail closed). With no allowed_hosts configured the
+	// operator would see every non-loopback Host answered 421 with no
+	// clue — say the fix out loud, on the banner, at start.
+	if wildcardListen(listen) && len(cfg.Serve.AllowedHosts) == 0 {
+		if _, err := fmt.Fprintf(out, " (non-loopback access requires serve.allowed_hosts entries)"); err != nil {
+			_ = httpSrv.Close()
+			return err
+		}
+	}
+	if _, err := fmt.Fprintln(out); err != nil {
 		_ = httpSrv.Close()
 		return err
 	}

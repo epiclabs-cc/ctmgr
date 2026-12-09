@@ -10,6 +10,7 @@ import (
 	"io"
 	"maps"
 	"net"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -75,13 +76,17 @@ type ServeConfig struct {
 	Listen string `yaml:"listen,omitempty"`
 	// AllowedHosts is the optional Host-header allowlist beyond the
 	// defaults (the loopback names and the configured listen host — see
-	// server.allowedHost). Each entry is a host name, optionally with a
-	// ":port" (charset [A-Za-z0-9._:-]+ — no scheme, no path). Empty list =
-	// the default set. When the daemon is deliberately exposed via a
-	// reverse proxy, the proxy must FORWARD the original Host header, or
-	// the operator must add the proxied host name here — otherwise every
-	// request whose Host does not match is answered 421 (the DNS-rebinding
-	// guard, review H1).
+	// server.allowedHost). Each entry is a host name (optionally with a
+	// ":port", charset [A-Za-z0-9._:-]+ — no scheme, no path) or a CIDR
+	// prefix ("192.168.1.0/24", v4 or v6). A CIDR entry matches
+	// IP-literal Host headers only — the direct, browse-by-IP posture; a
+	// domain Host needs the domain itself as an entry (the guard does no
+	// DNS resolution: that is the DNS-rebinding defense, review H1).
+	// Empty list = the default set. When the daemon is deliberately
+	// exposed via a reverse proxy, the proxy must FORWARD the original
+	// Host header, or the operator must add the proxied host name here —
+	// otherwise every request whose Host does not match is answered 421
+	// (the DNS-rebinding guard, review H1).
 	AllowedHosts []string `yaml:"allowed_hosts,omitempty"`
 	// RelWatch is the optional RelWatch read-integration (ADR-0013); nil
 	// means "no RelWatch integration".
@@ -133,22 +138,33 @@ func validateServeFields(s ServeConfig) error {
 	return nil
 }
 
-// allowedHostRe is the charset an allowed_hosts entry may use: host names
-// (letters, digits, dot, underscore, dash) plus an optional ":port". A
-// scheme ("http://…") and a path ("example.com/foo") are therefore both
-// outside the charset — an allowlist entry is a HOST, never a URL.
+// allowedHostRe is the charset a non-CIDR allowed_hosts entry may use:
+// host names (letters, digits, dot, underscore, dash) plus an optional
+// ":port". A scheme ("http://…") and a path ("example.com/foo") are
+// therefore both outside the charset — an allowlist entry is a HOST (or a
+// CIDR prefix, which carries its own "/" and is validated by netip), never
+// a URL.
 var allowedHostRe = regexp.MustCompile(`^[A-Za-z0-9._:-]+$`)
 
-// ValidateAllowedHost checks one serve.allowed_hosts entry: non-empty, host
-// charset only ([A-Za-z0-9._:-]+ — which already excludes the "/" of a
-// scheme or path). Exported so the load error is actionable at the single
-// home for the rule.
+// ValidateAllowedHost checks one serve.allowed_hosts entry: non-empty, and
+// either a CIDR prefix ("192.168.1.0/24" — an entry containing "/" is
+// validated by netip.ParsePrefix, which accepts v4 and v6 and rejects
+// prefix bits exceeding the address bits, e.g. "10.0.0.0/33") or a host
+// name with the charset [A-Za-z0-9._:-]+ and no "/" (which already excludes
+// the "/" of a scheme or path). Exported so the load error is actionable at
+// the single home for the rule.
 func ValidateAllowedHost(entry string) error {
 	if entry == "" {
 		return errors.New("an allowed_hosts entry is empty; name a host, e.g. \"dash.example.com\" (or remove the entry — an empty list keeps the loopback default)")
 	}
+	if strings.Contains(entry, "/") {
+		if _, err := netip.ParsePrefix(entry); err != nil {
+			return fmt.Errorf("allowed_hosts entry %q is not a valid host or CIDR; write a CIDR prefix like \"192.168.1.0/24\" (or a bare host name like \"dash.example.com\")", entry)
+		}
+		return nil
+	}
 	if !allowedHostRe.MatchString(entry) {
-		return fmt.Errorf("allowed_hosts entry %q is not a bare host name; entries may contain only letters, digits, dot, underscore, dash, and an optional \":port\" — no scheme (\"https://\") and no path (\"/\")", entry)
+		return fmt.Errorf("allowed_hosts entry %q is not a valid host or CIDR; entries may contain only letters, digits, dot, underscore, dash, and an optional \":port\" — no scheme (\"https://\") and no path (\"/\")", entry)
 	}
 	return nil
 }

@@ -32,6 +32,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/netip"
 	"path"
 	"strings"
 	"time"
@@ -217,7 +218,12 @@ func (s *Server) Handler() http.Handler {
 		// including the public login paths — with 421 before anything else
 		// runs.
 		if !s.allowedHost(r.Host) {
-			writeError(w, http.StatusMisdirectedRequest, "not found")
+			// v0.3.1: the body is actionable, not opaque — but it never
+			// echoes the Host value (the rejected name is attacker
+			// controlled and must not land in a response the operator's
+			// browser renders).
+			writeError(w, http.StatusMisdirectedRequest,
+				"host header not allowed — add the address to serve.allowed_hosts or access via localhost")
 			return
 		}
 		p := r.URL.Path
@@ -271,14 +277,39 @@ var loopbackHosts = map[string]bool{
 //
 //   - the loopback names: 127.0.0.1, ::1, localhost, and the empty Host
 //     (some HTTP/2 edge cases carry no :authority);
-//   - the host component of serve.listen, when it is NON-loopback (a
-//     deliberate wider bind — "0.0.0.0:8080" or a LAN IP — accepts clients
-//     addressing the daemon by that address; loopback listen hosts are
-//     already covered by the first rule).
+//   - the host component of serve.listen, when it is NON-loopback AND
+//     non-wildcard (a deliberate wider bind — "192.168.1.10:8080" or a
+//     named LAN interface — accepts clients addressing the daemon by that
+//     address; loopback listen hosts are already covered by the first
+//     rule).
 //
-// Beyond the default set, each serve.allowed_hosts entry matches the
-// request's host component (or the full host:port, when the entry carries a
-// port). This is the reverse-proxy posture (review H1): a proxy that does
+// A WILDCARD listen ("0.0.0.0:8080", "[::]:8080", "*:8080", or a bare
+// ":port") derives NOTHING for the allowlist (v0.3.1, the owner-reported
+// 421-everywhere bug): "0.0.0.0" names every interface, no request's Host
+// can ever equal it, and the pre-fix allowlist rejected every real Host
+// header with 421. The rule is fail closed by construction: a wildcard
+// bind exposes the daemon to every interface, so the operator must name
+// the hosts that may reach it via serve.allowed_hosts — with no
+// allowed_hosts entries, a wildcard listen serves loopback-Host clients
+// only (deliberate, not a bug).
+//
+// Beyond the default set, each serve.allowed_hosts entry is matched
+// against the request's host component (or the full host:port, when the
+// entry carries a port):
+//
+//   - A DOMAIN entry ("dash.example.com", bare IP "10.0.0.5") matches by
+//     case-insensitive string comparison — DNS names are case-insensitive.
+//   - A CIDR entry ("192.168.1.0/24") matches IP-literal Host headers
+//     ONLY: when the request's Host component parses as an IP address
+//     (netip.ParseAddr), it is compared against every CIDR entry via
+//     prefix.Contains — the direct, browse-by-IP posture. A domain Host
+//     can never match a CIDR entry: the guard does NO DNS resolution
+//     (resolving the Host name and checking it against the prefixes
+//     would be exactly the DNS-rebinding hole — a rebinding page always
+//     presents its own domain, so the guard matches the Host string,
+//     review H1).
+//
+// This is the reverse-proxy posture (review H1): a proxy that does
 // NOT forward the original Host must have its own host name listed in
 // allowed_hosts, and a proxy that forwards the original Host requires the
 // operator to list the public host name — otherwise every proxied request
@@ -293,18 +324,43 @@ func (s *Server) allowedHost(hostPort string) bool {
 	if loopbackHosts[h] {
 		return true
 	}
-	// The configured listen host (proxy posture): a non-loopback bind is
-	// an explicit exposure decision, so clients addressing the daemon by
-	// that name are expected.
+	// The configured listen host (proxy posture): a non-loopback,
+	// non-wildcard bind is an explicit exposure decision, so clients
+	// addressing the daemon by that name are expected. A wildcard listen
+	// derives nothing: its host component names every interface, so no
+	// Host header can legitimately match it.
 	if listenHost, _, err := net.SplitHostPort(s.cfg.Serve.Listen); err == nil && listenHost != "" {
-		if strings.ToLower(listenHost) == h {
+		if !IsWildcardListenHost(listenHost) && strings.ToLower(listenHost) == h {
 			return true
 		}
 	}
+	// CIDR entries only ever match an IP-literal Host: parse the request's
+	// host component once (a domain Host fails to parse and skips every
+	// CIDR entry below).
+	reqIP, parseErr := netip.ParseAddr(h)
+	reqIsIP := parseErr == nil
 	for _, entry := range s.cfg.Serve.AllowedHosts {
-		// An entry may name a bare host ("dash.example.com") or a
+		// A CIDR entry ("192.168.1.0/24"): config validation guarantees
+		// netip.ParsePrefix succeeds, but a programmatically-built config
+		// may not have been validated — skip a malformed entry rather
+		// than open the door (fail closed).
+		if strings.Contains(entry, "/") {
+			if !reqIsIP {
+				continue // a domain Host can never match a CIDR entry
+			}
+			prefix, err := netip.ParsePrefix(entry)
+			if err != nil {
+				continue
+			}
+			if prefix.Contains(reqIP) {
+				return true
+			}
+			continue
+		}
+		// A domain entry may name a bare host ("dash.example.com") or a
 		// host:port ("dash.example.com:8443"); both match the request's
-		// host component.
+		// host component (a bare-IP entry is an exact string match, which
+		// already works — and only ever matches an IP-literal Host).
 		entryHost, _, entryErr := net.SplitHostPort(entry)
 		if entryErr != nil {
 			entryHost = entry
@@ -312,6 +368,21 @@ func (s *Server) allowedHost(hostPort string) bool {
 		if strings.EqualFold(entryHost, h) {
 			return true
 		}
+	}
+	return false
+}
+
+// IsWildcardListenHost reports whether a listen address's host component is
+// a wildcard bind: one that accepts on EVERY interface ("0.0.0.0", "[::]",
+// "*", or the empty host — the last is rejected by config.ValidateListen,
+// but kept here so the guard's posture does not depend on validation).
+// Such a host can never appear in a legitimate request's Host header, so
+// allowedHost must not derive an allowed host from it, and the serve
+// banner must not advertise it as an address clients can use.
+func IsWildcardListenHost(host string) bool {
+	switch strings.ToLower(host) {
+	case "", "*", "0.0.0.0", "::":
+		return true
 	}
 	return false
 }

@@ -187,8 +187,10 @@ serve:
 
 // TestLoadServeAllowedHosts pins the serve.allowed_hosts field (review H1's
 // Host-header allowlist): entries are bare hosts — optionally with a
-// ":port" — charset [A-Za-z0-9._:-]+ only, so a scheme or a path can never
-// sneak in. Valid entries load and are stored on the normalized config.
+// ":port" — or CIDR prefixes, mixed freely in one list. Host entries carry
+// charset [A-Za-z0-9._:-]+ only, so a scheme or a path can never sneak in;
+// a "/" entry is validated as a CIDR prefix. Valid entries load and are
+// stored verbatim on the normalized config.
 func TestLoadServeAllowedHosts(t *testing.T) {
 	path := writeServeConfig(t, `
 serve:
@@ -197,15 +199,17 @@ serve:
     - dash.example.com:8443
     - 10.0.0.5
     - proxied_host:9443
+    - 192.168.1.0/24
+    - 2001:db8::/32
 `)
 	s, err := LoadServe(path)
 	if err != nil {
 		t.Fatalf("LoadServe: %v", err)
 	}
-	if len(s.AllowedHosts) != 4 {
-		t.Fatalf("AllowedHosts = %v, want the 4 configured entries", s.AllowedHosts)
+	if len(s.AllowedHosts) != 6 {
+		t.Fatalf("AllowedHosts = %v, want the 6 configured entries", s.AllowedHosts)
 	}
-	want := []string{"dash.example.com", "dash.example.com:8443", "10.0.0.5", "proxied_host:9443"}
+	want := []string{"dash.example.com", "dash.example.com:8443", "10.0.0.5", "proxied_host:9443", "192.168.1.0/24", "2001:db8::/32"}
 	for i, w := range want {
 		if s.AllowedHosts[i] != w {
 			t.Errorf("AllowedHosts[%d] = %q, want %q", i, s.AllowedHosts[i], w)
@@ -216,7 +220,8 @@ serve:
 // TestLoadServeAllowedHostsRejected pins the charset rule: an empty entry,
 // a scheme ("https://…"), and a path ("example.com/foo") are all outside
 // [A-Za-z0-9._:-]+ and rejected with a FieldError tagged
-// serve.allowed_hosts — an allowlist entry is a HOST, never a URL.
+// serve.allowed_hosts — an allowlist entry is a HOST (or a CIDR prefix),
+// never a URL.
 func TestLoadServeAllowedHostsRejected(t *testing.T) {
 	for _, entry := range []string{
 		"",                  // empty entry: name a host or remove it
@@ -247,5 +252,47 @@ func TestLoadServeAllowedHostsRejected(t *testing.T) {
 	}
 	if err := ValidateAllowedHost("dash.example.com:8443"); err != nil {
 		t.Errorf("ValidateAllowedHost(valid entry): %v", err)
+	}
+}
+
+// TestValidateAllowedHostCIDR pins the v0.3.1 CIDR rule (the owner's "can I
+// use CIDR notation for allowed_hosts?"): an entry containing "/" is
+// validated by netip.ParsePrefix — v4 and v6 prefixes pass, a prefix length
+// exceeding the address bits ("10.0.0.0/33") is rejected, and "/"-containing
+// garbage that is neither host nor prefix is rejected. Every error names the
+// entry and says "not a valid host or CIDR".
+func TestValidateAllowedHostCIDR(t *testing.T) {
+	for _, entry := range []string{
+		"192.168.1.0/24", // v4 prefix
+		"10.0.0.0/8",     // short v4 prefix
+		"0.0.0.0/0",      // the whole v4 space (deliberate, validated form)
+		"2001:db8::/32",  // v6 prefix
+		"::1/128",        // single v6 address as a prefix
+		"10.0.0.5/24",    // host bits set — netip accepts, Contains masks
+	} {
+		if err := ValidateAllowedHost(entry); err != nil {
+			t.Errorf("ValidateAllowedHost(%q): %v, want nil (valid CIDR)", entry, err)
+		}
+	}
+	for _, entry := range []string{
+		"10.0.0.0/33",      // prefix bits exceed the v4 address bits
+		"::1/129",          // prefix bits exceed the v6 address bits
+		"10.0.0.0/",        // no bits after the slash
+		"10.0.0.0/24x",     // garbage bits
+		"/24",              // no address
+		"not a cidr/",      // whitespace + trailing slash
+		"10.0.0.0/24:8080", // a CIDR entry takes no port
+	} {
+		err := ValidateAllowedHost(entry)
+		if err == nil {
+			t.Errorf("ValidateAllowedHost(%q): want an error, got none", entry)
+			continue
+		}
+		if !strings.Contains(err.Error(), "not a valid host or CIDR") {
+			t.Errorf("ValidateAllowedHost(%q) error %v: want it to say \"not a valid host or CIDR\"", entry, err)
+		}
+		if !strings.Contains(err.Error(), entry) {
+			t.Errorf("ValidateAllowedHost(%q) error %v: want it to name the entry", entry, err)
+		}
 	}
 }

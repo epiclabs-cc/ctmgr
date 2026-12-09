@@ -135,3 +135,52 @@ long-running process.
 - Phasing: the foundation lands first (store package, schema, user CLI,
   config `serve:` block), then handlers, then scheduling, then RelWatch.
   Each pass keeps the CLI gate green and the CLI behavior unchanged.
+
+## Amendment — 2026-12-09: wildcard listens fail closed on the Host guard (v0.3.1)
+
+The "Listening" decision above predates the Host-header allowlist the
+v0.3.0 security review added (CWE-346/350, DNS rebinding): every request
+whose Host header names nothing the daemon answers is refused with 421
+before anything else runs. That guard derived one extra allowed host from
+the configuration: the host component of `serve.listen`, when non-loopback
+— a deliberate wider bind was treated as an exposure decision, so clients
+addressing the daemon by that address were expected.
+
+That derivation is meaningless for a WILDCARD bind ("0.0.0.0:8080",
+"[::]:8080", "*:8080"): its host component names every interface, no real
+request's Host can ever equal it, and the owner-reported consequence was
+that browsing to `<host-ip>:8080` was answered 421 `{"error":"not found"}`
+on every name. The amendment (v0.3.1):
+
+- **Wildcard listens derive NO allowed host — fail closed.** With a
+  wildcard bind the allowlist is the loopback names plus
+  `serve.allowed_hosts` entries, nothing else. This is the correct
+  posture by construction: a wildcard bind exposes the daemon to every
+  interface, so the operator must deliberately name the hosts that may
+  reach it. A wildcard listen with no `allowed_hosts` entries serves
+  loopback-Host clients only — deliberate, not a bug — and the serve
+  banner says so (`(non-loopback access requires serve.allowed_hosts
+  entries)`) when it starts that way.
+- **The guard's 421 body is actionable, and never echoes the Host
+  value.** Rejected requests get
+  `host header not allowed — add the address to serve.allowed_hosts or
+  access via localhost` (JSON `{"error": …}`). The rejected name is
+  attacker controlled and must not appear in a response the operator's
+  browser renders; the old body (`"not found"`) gave the operator of the
+  legitimate-but-unlisted Host no path forward.
+- **Non-loopback, non-wildcard listens keep the pre-amendment behavior**:
+  a named LAN IP or interface bind still allows clients to address the
+  daemon by that address, unchanged.
+- **`serve.allowed_hosts` entries may be CIDR prefixes** ("192.168.1.0/24",
+  IPv4 or IPv6) alongside host names: a CIDR entry matches IP-literal Host
+  headers only, via prefix containment — it admits the direct,
+  browse-by-IP posture and opens nothing for domain Hosts. The guard
+  remains rebinding-safe by construction: it matches the Host STRING (an
+  IP literal is checked against the prefixes; a domain Host is only ever
+  string-compared) and performs no DNS resolution, and a rebind attack
+  always presents the attacker's own domain — which no CIDR entry can
+  match and which the operator must list explicitly to allow.
+
+Deployment guidance: see the daemon section (§13) of the deployment guide
+— the recipe for non-loopback dashboard access is either
+`serve.allowed_hosts` entries or the reverse-proxy pattern.

@@ -1053,11 +1053,50 @@ ctmgr serve: listening on 127.0.0.1:8080 (JSON API under /api/v1; press Ctrl-C t
 - **Listening:** `127.0.0.1:8080` by default — loopback, so a bare install
   exposes nothing. Override in the config (`serve.listen`) or per run
   (`ctmgr serve --listen "0.0.0.0:8080"`; IPv6 literals need brackets).
+- **Getting to the dashboard from another machine (non-loopback):** either
+  recipe works — name the hosts that may reach the daemon, or put a proxy
+  in front of it:
+  1. **`serve.allowed_hosts` entries** — bind a wider interface
+     (`serve.listen: 0.0.0.0:8080` binds every interface) and list the
+     names a browser may use in `serve.allowed_hosts`:
+
+     ```yaml
+     serve:
+       listen: 0.0.0.0:8080
+       allowed_hosts:
+         - 192.168.1.10      # the control host's LAN IP
+         - ctmgr.lan.example.com
+         - 192.168.1.0/24    # CIDR: every IP-literal Host in the subnet
+     ```
+
+     Entries are host names (optionally with `:port`) or **CIDR prefixes**
+     (`192.168.1.0/24`, IPv4 or IPv6 — a `/`-entry is validated as a
+     prefix at load time). A CIDR entry matches IP-literal Host headers
+     ONLY: it admits browsing the dashboard directly by IP address —
+     `http://192.168.1.55:8080` passes anywhere in the subnet. A domain
+     Host never matches a CIDR entry; domain-based access needs the
+     domain itself as an entry, because the guard does no DNS resolution
+     — that is the DNS-rebinding defense.
+     A wildcard bind is fail-closed on the Host guard
+     ([ADR-0013 amended](adr/0013-phase-2-serve.md)): the daemon derives
+     no allowed host from `0.0.0.0` (it names every interface, so no Host
+     header can ever match it) — with no `allowed_hosts` entries, a
+     wildcard listen answers only loopback Hosts and every other browser
+     gets `421 {"error":"host header not allowed — add the address to
+     serve.allowed_hosts or access via localhost"}`. The serve banner
+     prints the same hint when it starts that way. A NON-wildcard LAN
+     bind (`serve.listen: 192.168.1.10:8080`) also lets clients address
+     the daemon by that listen address.
+  2. **The reverse-proxy pattern** — keep the loopback bind and expose
+     the proxy's host name instead (next bullet).
 - **TLS is the reverse proxy's job.** ctmgr never speaks TLS: expose the
   dashboard beyond localhost by putting a TLS-terminating proxy (nginx,
   Caddy) in front of it. The ADR-0013 rule stands: default to loopback,
   and only widen the bind (`--listen 0.0.0.0:…`) when a proxy (or an
-  equally trusted network) is in front of it.
+  equally trusted network) is in front of it — and name the reachable
+  hosts in `serve.allowed_hosts` (the proxy's own name, or the public
+  host name when the proxy forwards the original Host; otherwise every
+  proxied request is answered 421).
 - **Shutdown:** Ctrl-C / SIGTERM stops accepting, lets in-flight requests
   finish (bounded at 10 s), and winds down an in-flight scheduled backup
   cleanly.

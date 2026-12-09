@@ -60,6 +60,119 @@ serve:
 	return cfgPath, dbPath
 }
 
+// serveBannerScenario writes a config whose serve.listen is `listen`, with
+// an optional `allowedHostsYaml` fragment under serve:, seeds one admin
+// (the bootstrap rule), runs the REAL runServe on a background context,
+// and returns its startup output once the listening line has appeared.
+func serveBannerScenario(t *testing.T, listen, allowedHostsYaml string) string {
+	t.Helper()
+	dir := t.TempDir()
+	dbPath := dir + "/ctmgr.db"
+	body := `
+host:
+  address: 127.0.0.1:1
+  user: ctmgr
+  key: @KEY@
+  known_hosts: @KH@
+serve:
+  db: ` + dbPath + `
+  listen: ` + listen + `
+` + allowedHostsYaml
+	cfgPath := writeHostsConfigBody(t, body)
+
+	seed, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatalf("seed store.Open: %v", err)
+	}
+	if _, err := seed.CreateUser(context.Background(), "admin", "password123", true); err != nil {
+		t.Fatalf("seed CreateUser: %v", err)
+	}
+	if err := seed.Close(); err != nil {
+		t.Fatalf("seed Close: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	var out syncWriter
+	done := make(chan error, 1)
+	go func() { done <- runServe(ctx, cfgPath, "", "test", &out) }()
+
+	// Wait for the listening line (the banner hint, if any, is written
+	// right after it in the same goroutine; the actual ln.Addr may be the
+	// [::] spelling even for a 0.0.0.0 bind, so match the prefix only).
+	deadline := time.Now().Add(10 * time.Second)
+	for !strings.Contains(out.String(), "listening on ") {
+		if time.Now().After(deadline) {
+			t.Fatalf("no listening line for %s after 10s; serve output:\n%s", listen, out.String())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	time.Sleep(50 * time.Millisecond) // let the hint land with the line
+
+	// Shut the daemon down cleanly so the port and DB are released.
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("runServe after cancel = %v, want nil", err)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatalf("runServe did not return within 15s; serve output:\n%s", out.String())
+	}
+	return out.String()
+}
+
+// TestServeBannerWildcardHint pins the v0.3.1 banner: a wildcard listen
+// with NO allowed_hosts entries appends the actionable hint to the
+// listening line — otherwise the operator sees every non-loopback Host
+// answered 421 with no clue. The hint disappears the moment allowed_hosts
+// names a host, and a NON-wildcard listen never carries it.
+func TestServeBannerWildcardHint(t *testing.T) {
+	// Reserve a free TCP port (ValidateListen requires a real port).
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("reserve port: %v", err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+
+	for _, tc := range []struct {
+		name, listen, allowedHostsYaml, want, notWant string
+	}{
+		{
+			name:             "wildcard, no allowed_hosts → hint",
+			listen:           fmt.Sprintf("0.0.0.0:%d", port),
+			allowedHostsYaml: "",
+			want:             " (non-loopback access requires serve.allowed_hosts entries)",
+			notWant:          "",
+		},
+		{
+			name:             "wildcard, allowed_hosts configured → no hint",
+			listen:           fmt.Sprintf("0.0.0.0:%d", port),
+			allowedHostsYaml: "  allowed_hosts:\n    - dash.example.com\n",
+			want:             "",
+			notWant:          "serve.allowed_hosts entries",
+		},
+		{
+			name:             "loopback listen → no hint",
+			listen:           fmt.Sprintf("127.0.0.1:%d", port),
+			allowedHostsYaml: "",
+			want:             "",
+			notWant:          "serve.allowed_hosts entries",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out := serveBannerScenario(t, tc.listen, tc.allowedHostsYaml)
+			if tc.want != "" && !strings.Contains(out, tc.want) {
+				t.Errorf("serve output = %q, want it to contain %q", out, tc.want)
+			}
+			if tc.notWant != "" && strings.Contains(out, tc.notWant) {
+				t.Errorf("serve output = %q, want it to NOT contain %q", out, tc.notWant)
+			}
+		})
+	}
+}
+
 func TestServeSmokeRunOnNextStartFiresAndRecordsError(t *testing.T) {
 	cfgPath, dbPath := writeServeConfig(t)
 
