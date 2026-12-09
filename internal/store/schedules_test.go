@@ -75,7 +75,7 @@ func TestScheduleCRUDLifecycle(t *testing.T) {
 	}
 
 	// List: ascending by id, both rows, other host untouched rows too.
-	if _, err := s.CreateSchedule(ctx, "ct02", ptrString("api"), "@daily", false); err != nil {
+	if _, err := s.CreateSchedule(ctx, "ct02", ptrString("api"), "0 3 * * *", false); err != nil {
 		t.Fatalf("CreateSchedule(ct02): %v", err)
 	}
 	list, err := s.ListSchedules(ctx)

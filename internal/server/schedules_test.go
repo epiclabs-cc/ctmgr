@@ -333,3 +333,252 @@ func TestScheduleMutationsRequireAuth(t *testing.T) {
 		t.Errorf("list = %d items, want 0 (nothing leaked past the auth failures)", len(list.Items))
 	}
 }
+
+// TestScheduleCreateRejectsTightCron pins the review-M3 write-time floor:
+// @-descriptors are a second grammar whose interval rules (including
+// sub-minute @every) the 5-minute check cannot verify, and a fire-time walk
+// rejects any 5-field expression whose consecutive fires can be closer than
+// 5 minutes ("* * * * *" fires every minute). Every rejection is 400 with
+// actionable text, and none of them touches the store.
+func TestScheduleCreateRejectsTightCron(t *testing.T) {
+	ts := newTestServer(t, testConfig(t))
+	token := loginToken(t, ts)
+
+	cases := map[string]struct {
+		body    string
+		wantSub string
+	}{
+		"@every 1s": {
+			`{"host":"default","cron":"@every 1s"}`,
+			"@-descriptors",
+		},
+		"@daily": {
+			`{"host":"default","cron":"@daily"}`,
+			"@-descriptors",
+		},
+		"every minute": {
+			`{"host":"default","cron":"* * * * *"}`,
+			"minimum interval",
+		},
+		"*/1 minutes": {
+			`{"host":"default","cron":"*/1 * * * *"}`,
+			"minimum interval",
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			w := ts.do(t, http.MethodPost, "/api/v1/schedules", bearerHeader(token), tc.body)
+			if w.Code != http.StatusBadRequest {
+				t.Fatalf("POST = %d, want 400 (body %q)", w.Code, w.Body.String())
+			}
+			var resp struct {
+				Error string `json:"error"`
+			}
+			decodeInto(t, w, &resp)
+			if !strings.Contains(resp.Error, tc.wantSub) {
+				t.Errorf("error = %q, want it to contain %q (actionable text)", resp.Error, tc.wantSub)
+			}
+		})
+	}
+
+	// Every rejection happened before the store was touched.
+	w := ts.do(t, http.MethodGet, "/api/v1/schedules", bearerHeader(token), "")
+	var list struct {
+		Items []map[string]any `json:"items"`
+	}
+	decodeInto(t, w, &list)
+	if len(list.Items) != 0 {
+		t.Errorf("store has %d schedules after rejected creates, want 0", len(list.Items))
+	}
+}
+
+// TestScheduleCreateAcceptsSparseCron pins the acceptance side of the
+// review-M3 floor: a fixed daily slot and an every-4-hours step both clear
+// the 5-minute gap with room to spare.
+func TestScheduleCreateAcceptsSparseCron(t *testing.T) {
+	for _, cronExpr := range []string{"0 3 * * *", "0 */4 * * *"} {
+		t.Run(cronExpr, func(t *testing.T) {
+			ts := newTestServer(t, testConfig(t))
+			token := loginToken(t, ts)
+
+			w := ts.do(t, http.MethodPost, "/api/v1/schedules", bearerHeader(token),
+				`{"host":"default","cron":"`+cronExpr+`"}`)
+			if w.Code != http.StatusCreated {
+				t.Fatalf("POST (cron %q) = %d, want 201 (body %q)", cronExpr, w.Code, w.Body.String())
+			}
+			var created map[string]any
+			decodeInto(t, w, &created)
+			if created["cron"] != cronExpr {
+				t.Errorf("cron = %v, want %q", created["cron"], cronExpr)
+			}
+		})
+	}
+}
+
+// TestScheduleCreateUnknownHost400 pins the review-M3 host-membership rule:
+// a schedule naming a host the daemon's config does not define is a 400
+// that NAMES the configured hosts, so the operator can fix it without
+// opening the config file.
+func TestScheduleCreateUnknownHost400(t *testing.T) {
+	ts := newTestServer(t, testConfig(t))
+	token := loginToken(t, ts)
+
+	// "unknown" passes the host-name charset — the membership check is what
+	// rejects it.
+	w := ts.do(t, http.MethodPost, "/api/v1/schedules", bearerHeader(token),
+		`{"host":"unknown","cron":"0 3 * * *"}`)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("POST (unknown host) = %d, want 400 (body %q)", w.Code, w.Body.String())
+	}
+	var resp struct {
+		Error string `json:"error"`
+	}
+	decodeInto(t, w, &resp)
+	if !strings.Contains(resp.Error, `unknown host "unknown"`) {
+		t.Errorf("error = %q, want the unknown-host text", resp.Error)
+	}
+	if !strings.Contains(resp.Error, "default") {
+		t.Errorf("error = %q, want it to name the configured hosts (default)", resp.Error)
+	}
+}
+
+// TestScheduleCreateRejectsBadStack pins the stack-name allowlist on the
+// API surface: only ^[A-Za-z0-9._-]+$ minus "." and ".." — the same names
+// internal/config, internal/backup, and internal/upgrade would reject
+// downstream — and a 400 that says so before the store is touched.
+func TestScheduleCreateRejectsBadStack(t *testing.T) {
+	ts := newTestServer(t, testConfig(t))
+	token := loginToken(t, ts)
+
+	cases := map[string]struct {
+		stack   string
+		wantSub string
+	}{
+		"dot":    {".", "reserved"},
+		"dotdot": {"..", "reserved"},
+		"slash":  {"../x", "not a valid stack name"},
+		"deep":   {"no/such", "not a valid stack name"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			w := ts.do(t, http.MethodPost, "/api/v1/schedules", bearerHeader(token),
+				`{"host":"default","stack":"`+tc.stack+`","cron":"0 3 * * *"}`)
+			if w.Code != http.StatusBadRequest {
+				t.Fatalf("POST (stack %q) = %d, want 400 (body %q)", tc.stack, w.Code, w.Body.String())
+			}
+			var resp struct {
+				Error string `json:"error"`
+			}
+			decodeInto(t, w, &resp)
+			if !strings.Contains(resp.Error, tc.wantSub) {
+				t.Errorf("error = %q, want it to contain %q", resp.Error, tc.wantSub)
+			}
+		})
+	}
+}
+
+// TestSchedulePatchValidatesHostAndStack pins PATCH parity (review M3): an
+// update body that sends host or stack is validated with the same rules as
+// create — 400 with the same actionable texts — even though the update path
+// never rewrites those columns; a later extension must not inherit silently
+// ignored garbage. A valid body that carries them (or omits them) still
+// patches the mutable fields normally.
+func TestSchedulePatchValidatesHostAndStack(t *testing.T) {
+	ts := newTestServer(t, testConfig(t))
+	token := loginToken(t, ts)
+
+	if w := ts.do(t, http.MethodPost, "/api/v1/schedules", bearerHeader(token),
+		`{"host":"default","stack":"web","cron":"0 3 * * *"}`); w.Code != http.StatusCreated {
+		t.Fatalf("POST = %d, want 201 (body %q)", w.Code, w.Body.String())
+	}
+
+	cases := map[string]struct {
+		body    string
+		wantSub string
+	}{
+		"unknown host": {
+			`{"host":"ghost"}`,
+			`unknown host "ghost"`,
+		},
+		"bad host charset": {
+			`{"host":"../x"}`,
+			"invalid host name",
+		},
+		"empty stack": {
+			`{"stack":""}`,
+			`"stack" is empty`,
+		},
+		"dot stack": {
+			`{"stack":"."}`,
+			"reserved",
+		},
+		"slash stack": {
+			`{"stack":"no/such"}`,
+			"not a valid stack name",
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			w := ts.do(t, http.MethodPatch, "/api/v1/schedules/1", bearerHeader(token), tc.body)
+			if w.Code != http.StatusBadRequest {
+				t.Fatalf("PATCH (%s) = %d, want 400 (body %q)", name, w.Code, w.Body.String())
+			}
+			var resp struct {
+				Error string `json:"error"`
+			}
+			decodeInto(t, w, &resp)
+			if !strings.Contains(resp.Error, tc.wantSub) {
+				t.Errorf("error = %q, want it to contain %q", resp.Error, tc.wantSub)
+			}
+		})
+	}
+
+	// A host/stack body that PASSES validation is accepted (and ignored —
+	// host and stack are fixed for a schedule's lifetime).
+	w := ts.do(t, http.MethodPatch, "/api/v1/schedules/1", bearerHeader(token),
+		`{"host":"default","stack":"web","cron":"0 5 * * *"}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("valid PATCH = %d, want 200 (body %q)", w.Code, w.Body.String())
+	}
+	var patched map[string]any
+	decodeInto(t, w, &patched)
+	if patched["cron"] != "0 5 * * *" {
+		t.Errorf("cron after PATCH = %v, want 0 5 * * *", patched["cron"])
+	}
+	if patched["host"] != "default" || patched["stack"] != "web" {
+		t.Errorf("host/stack after PATCH = %v/%v, want the stored row unchanged", patched["host"], patched["stack"])
+	}
+}
+
+// TestScheduleCreateOversizedBody400 pins the review-L4 body cap: a
+// schedule body is a handful of short strings, so anything beyond 64 KiB is
+// refused before a byte is decoded — the error says the JSON body, not the
+// field validation, is what failed.
+func TestScheduleCreateOversizedBody400(t *testing.T) {
+	ts := newTestServer(t, testConfig(t))
+	token := loginToken(t, ts)
+
+	// A syntactically fine 100 KiB body whose size is the only defect.
+	big := `{"host":"default","cron":"0 3 * * *","padding":"` + strings.Repeat("a", 100<<10) + `"}`
+	w := ts.do(t, http.MethodPost, "/api/v1/schedules", bearerHeader(token), big)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("POST (100 KiB body) = %d, want 400 (body %q)", w.Code, w.Body.String())
+	}
+	var resp struct {
+		Error string `json:"error"`
+	}
+	decodeInto(t, w, &resp)
+	if !strings.Contains(resp.Error, "invalid JSON body") || !strings.Contains(resp.Error, "too large") {
+		t.Errorf("error = %q, want a body-too-large JSON error", resp.Error)
+	}
+
+	// The oversized body never reached the store.
+	w = ts.do(t, http.MethodGet, "/api/v1/schedules", bearerHeader(token), "")
+	var list struct {
+		Items []map[string]any `json:"items"`
+	}
+	decodeInto(t, w, &list)
+	if len(list.Items) != 0 {
+		t.Errorf("store has %d schedules after the oversized create, want 0", len(list.Items))
+	}
+}

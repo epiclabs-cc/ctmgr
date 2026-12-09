@@ -329,7 +329,7 @@ func TestSetScheduleLastRunRoundTrip(t *testing.T) {
 	s := openTemp(t)
 	ctx := context.Background()
 
-	id, err := s.CreateSchedule(ctx, "ct01", ptrString("web"), "* * * * *", false)
+	id, err := s.CreateSchedule(ctx, "ct01", ptrString("web"), "*/5 * * * *", false)
 	if err != nil {
 		t.Fatalf("CreateSchedule: %v", err)
 	}

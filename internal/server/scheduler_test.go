@@ -194,10 +194,11 @@ func TestSchedulerDueInvalidCronNeverDue(t *testing.T) {
 
 func TestSchedulerTickFiresDueAndStampsLastRun(t *testing.T) {
 	h := newSchedulerHarness(t, testConfig(t))
-	sc := h.mustSchedule(t, "default", ptr("web"), "* * * * *", false)
+	sc := h.mustSchedule(t, "default", ptr("web"), "*/5 * * * *", false)
 
-	// start 10:00, now 10:01:30: the first slot after start has passed.
-	h.clk.Add(90 * time.Second)
+	// start 10:00, now 10:05:30: the first 5-minute slot after start has
+	// passed.
+	h.clk.Add(5*time.Minute + 30*time.Second)
 	ctx := context.Background()
 	h.s.tick(ctx, false)
 
@@ -230,7 +231,7 @@ func TestSchedulerTickFiresDueAndStampsLastRun(t *testing.T) {
 	}
 
 	// A slot later, it fires again.
-	h.clk.Add(time.Minute)
+	h.clk.Add(5 * time.Minute)
 	h.s.tick(ctx, false)
 	if got := len(h.stack.calls); got != 2 {
 		t.Errorf("calls after the next slot = %d, want 2", got)
@@ -335,15 +336,15 @@ func TestSchedulerStartupFlagFiresThenClears(t *testing.T) {
 
 func TestSchedulerDisabledNeverFires(t *testing.T) {
 	h := newSchedulerHarness(t, testConfig(t))
-	id, err := h.st.CreateSchedule(context.Background(), "default", ptr("web"), "* * * * *", false)
+	id, err := h.st.CreateSchedule(context.Background(), "default", ptr("web"), "*/5 * * * *", false)
 	if err != nil {
 		t.Fatalf("CreateSchedule: %v", err)
 	}
-	if err := h.st.UpdateSchedule(context.Background(), id, "* * * * *", false, false); err != nil {
+	if err := h.st.UpdateSchedule(context.Background(), id, "*/5 * * * *", false, false); err != nil {
 		t.Fatalf("disable: %v", err)
 	}
 
-	h.clk.Add(90 * time.Second)
+	h.clk.Add(5*time.Minute + 30*time.Second)
 	h.s.tick(context.Background(), false)
 	if got := len(h.stack.calls); got != 0 {
 		t.Errorf("a disabled schedule fired: calls = %v", h.stack.calls)
@@ -356,8 +357,8 @@ func TestSchedulerDisabledNeverFires(t *testing.T) {
 
 func TestSchedulerSingleFlightSkipsAndRefires(t *testing.T) {
 	h := newSchedulerHarness(t, testConfig(t))
-	sc := h.mustSchedule(t, "default", ptr("web"), "* * * * *", false)
-	h.clk.Add(90 * time.Second)
+	sc := h.mustSchedule(t, "default", ptr("web"), "*/5 * * * *", false)
+	h.clk.Add(5*time.Minute + 30*time.Second)
 	ctx := context.Background()
 
 	// Another backup is running daemon-wide: the firing is SKIPPED without
@@ -391,8 +392,8 @@ func TestSchedulerHostWideRecordsPerStack(t *testing.T) {
 	// A host-wide (NULL stack) schedule discovers every stack and records
 	// one row per stack; the run's results keep their own stack names.
 	h := newSchedulerHarness(t, testConfig(t), "web", "api", "draft")
-	h.mustSchedule(t, "default", nil, "* * * * *", false)
-	h.clk.Add(90 * time.Second)
+	h.mustSchedule(t, "default", nil, "*/5 * * * *", false)
+	h.clk.Add(5*time.Minute + 30*time.Second)
 	ctx := context.Background()
 
 	h.s.tick(ctx, false)
@@ -422,11 +423,11 @@ func TestSchedulerSSHDownRecordsErrorAndStamps(t *testing.T) {
 	// deliberately — a STAMPED last_run, so an hourly schedule retries at
 	// its next cron slot instead of hammering a dead host every tick.
 	h := newSchedulerHarness(t, testConfig(t))
-	sc := h.mustSchedule(t, "default", nil, "* * * * *", false)
+	sc := h.mustSchedule(t, "default", nil, "*/5 * * * *", false)
 	h.s.newRunner = func(context.Context, config.HostConfig) (runnerCloser, error) {
 		return nil, fmt.Errorf("dial tcp 127.0.0.1:1: connect: connection refused")
 	}
-	h.clk.Add(90 * time.Second)
+	h.clk.Add(5*time.Minute + 30*time.Second)
 	ctx := context.Background()
 
 	h.s.tick(ctx, false)
@@ -461,8 +462,8 @@ func TestSchedulerUnknownHostRecordsErrorAndStamps(t *testing.T) {
 	// failed run and stamped (an operator must fix the row; logging alone
 	// would bury it).
 	h := newSchedulerHarness(t, testConfig(t))
-	sc := h.mustSchedule(t, "ghost", ptr("web"), "* * * * *", false)
-	h.clk.Add(90 * time.Second)
+	sc := h.mustSchedule(t, "ghost", ptr("web"), "*/5 * * * *", false)
+	h.clk.Add(5*time.Minute + 30*time.Second)
 	ctx := context.Background()
 
 	h.s.tick(ctx, false)

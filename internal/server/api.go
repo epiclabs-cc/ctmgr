@@ -7,6 +7,7 @@ import (
 	"io"
 	"maps"
 	"net/http"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -336,18 +337,57 @@ type scheduleInput struct {
 	Enabled        *bool   `json:"enabled"`
 }
 
+// scheduleBodyMaxBytes is the request-body cap for the schedule endpoints
+// (review L4): a schedule body is a handful of short strings — anything
+// beyond 64 KiB is abuse (a memory-exhaustion attempt through json.Decode's
+// unbounded read), so it is refused before a byte is decoded.
+const scheduleBodyMaxBytes = 64 << 10
+
 // decodeScheduleInput decodes one request body, mapping malformed JSON to
-// the client-facing 400. r.Body is closed by the mux machinery's implicit
-// handling; a JSON envelope that is not an object ("null", a bare number)
-// decodes into the zero struct and is rejected by the field validation
-// below.
+// the client-facing 400. The body is wrapped in an http.MaxBytesReader
+// (review L4) so an oversized body is refused before decoding, not streamed
+// into memory. r.Body is closed by the mux machinery's implicit handling; a
+// JSON envelope that is not an object ("null", a bare number) decodes into
+// the zero struct and is rejected by the field validation below.
 func decodeScheduleInput(w http.ResponseWriter, r *http.Request) (scheduleInput, bool) {
 	var in scheduleInput
+	r.Body = http.MaxBytesReader(w, r.Body, scheduleBodyMaxBytes)
 	if err := json.NewDecoder(r.Body).Decode(&in); err != nil && !errors.Is(err, io.EOF) {
 		writeError(w, http.StatusBadRequest, fmt.Sprintf("invalid JSON body: %v", err))
 		return in, false
 	}
 	return in, true
+}
+
+// apiStackNameRe mirrors the unexported stack-name allowlists —
+// config.stackKeyRe (internal/config), backup.stackNameRe
+// (internal/backup), upgrade.stackNameRe (internal/upgrade): the same
+// ^[A-Za-z0-9._-]+$ charset, because a schedule's stack becomes those
+// packages' input and they would reject it anyway. The regex is
+// deliberately replicated here with this comment as the cross-reference:
+// the other regexes are unexported by design, and exporting one would drag
+// an internal-package import across a layer boundary for one pattern.
+var apiStackNameRe = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
+
+// validateScheduleStack checks a schedule body's non-empty "stack" field:
+// the stack-name charset ^[A-Za-z0-9._-]+ and never "." or ".." — the two
+// path-only names the charset alone does not exclude (both are all dots).
+func validateScheduleStack(stack string) error {
+	if stack == "." || stack == ".." {
+		return fmt.Errorf("stack %q is not a valid stack name: \".\" and \"..\" are reserved", stack)
+	}
+	if !apiStackNameRe.MatchString(stack) {
+		return fmt.Errorf("stack %q is not a valid stack name: names may contain only letters, digits, dot, underscore, dash (^[A-Za-z0-9._-]+$)", stack)
+	}
+	return nil
+}
+
+// unknownHostMessage builds the 400 text for a schedule naming a host the
+// daemon's config does not define: the sorted configured names, so the
+// operator can pick one without opening the config file.
+func (s *Server) unknownHostMessage(host string) string {
+	return fmt.Sprintf("unknown host %q: the daemon's configured hosts are %s (pick one of those, or add the host to the config and restart the daemon)",
+		host, strings.Join(slices.Sorted(maps.Keys(s.cfg.Hosts)), ", "))
 }
 
 // handleScheduleCreate creates one schedule (POST /api/v1/schedules).
@@ -370,14 +410,27 @@ func (s *Server) handleScheduleCreate(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	// The host must be one the daemon actually serves (review M3): a
+	// schedule for an unconfigured host would sit enabled in the store and
+	// only surface as a failed-run row at fire time.
+	if _, known := s.cfg.Hosts[*in.Host]; !known {
+		writeError(w, http.StatusBadRequest, s.unknownHostMessage(*in.Host))
+		return
+	}
 	if in.Stack != nil && *in.Stack == "" {
 		writeError(w, http.StatusBadRequest,
 			`"stack" is empty; omit "stack" (or send null) for a host-wide schedule, or name a stack`)
 		return
 	}
+	if in.Stack != nil && *in.Stack != "" {
+		if err := validateScheduleStack(*in.Stack); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
 	if in.Cron == nil || *in.Cron == "" {
 		writeError(w, http.StatusBadRequest,
-			`create schedule requires a "cron" field: a standard 5-field cron expression, e.g. "0 3 * * *" (03:00 every day)`)
+			`create schedule requires a "cron" field: a standard 5-field cron expression with a minimum interval of 5 minutes, e.g. "0 3 * * *" (03:00 every day) or "*/5 * * * *" (every 5 minutes)`)
 		return
 	}
 	if err := store.ValidateCronExpr(*in.Cron); err != nil {
@@ -421,6 +474,33 @@ func (s *Server) handleScheduleUpdate(w http.ResponseWriter, r *http.Request) {
 	in, ok := decodeScheduleInput(w, r)
 	if !ok {
 		return
+	}
+	// PATCH parity with create (review M3): the update path rewrites cron,
+	// run_on_next_start, and enabled only — host and stack are fixed for a
+	// schedule's lifetime — but a body that SENDS them must still be
+	// validated with the same rules, so a bad value is a client-facing 400
+	// rather than silently ignored garbage that a later extension might
+	// persist.
+	if in.Host != nil {
+		if err := config.ValidateHostName(*in.Host); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if _, known := s.cfg.Hosts[*in.Host]; !known {
+			writeError(w, http.StatusBadRequest, s.unknownHostMessage(*in.Host))
+			return
+		}
+	}
+	if in.Stack != nil && *in.Stack == "" {
+		writeError(w, http.StatusBadRequest,
+			`"stack" is empty; omit "stack" (or send null) for a host-wide schedule, or name a stack`)
+		return
+	}
+	if in.Stack != nil && *in.Stack != "" {
+		if err := validateScheduleStack(*in.Stack); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
 	}
 	cron := existing.Cron
 	if in.Cron != nil {

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/robfig/cron/v3"
@@ -20,13 +21,68 @@ var ErrScheduleNotFound = errors.New("schedule not found")
 // (host, stack-or-null) pair already exists. Detect it with errors.Is.
 var ErrScheduleDuplicate = errors.New("schedule already exists")
 
+// cronMinFireGap is the minimum spacing between two consecutive fires
+// (review M3): a backup schedule is a heavyweight, SSH-backed operation —
+// one that runs at most every 5 minutes. A schedule whose fires can be
+// closer (every minute, a two-minute cluster) is rejected at write time
+// instead of hammering the host and defeating the scheduler's
+// single-flight guard.
+const cronMinFireGap = 5 * time.Minute
+
+// cronFireWalkSteps is how many consecutive fires the minimum-gap walk
+// inspects. Ten is enough to catch any recurring sub-5-minute cluster (a
+// tight pair like "5,6 3 * * *" recurs daily, well within ten fires) while
+// staying trivially cheap — and every legitimately sparse schedule's gaps
+// are minutes-to-years wide anyway.
+const cronFireWalkSteps = 10
+
+// cronWalkAnchor pins the fire-time walk's starting point: a FIXED instant,
+// so the same expression validates identically on every call — no
+// wall-clock boundary flakes from walking from time.Now() (a walk a second
+// apart could observe a different first fire and, for an expression whose
+// tight gap sits at a specific instant, disagree about validity).
+var cronWalkAnchor = time.Date(2024, 1, 1, 0, 0, 0, 0, time.Local)
+
 // validateCronExpr checks a schedule's cron expression against the standard
 // 5-field cron grammar (cron.ParseStandard: minute hour day-of-month month
-// day-of-week, with @descriptors). The error is actionable: it repeats the
-// expression, the parser's own complaint, and an example.
+// day-of-week) plus the review-M3 hardening — no @-descriptors, and a
+// minimum 5-minute spacing between consecutive fires — and returns an
+// actionable error. The error repeats the expression, the complaint, and an
+// example.
 func validateCronExpr(cronExpr string) error {
-	if _, err := cron.ParseStandard(cronExpr); err != nil {
+	// @-descriptors (@daily, @hourly, @every 1s …) are rejected outright:
+	// they are a second grammar with its own interval rules (including
+	// sub-minute @every), so the 5-minute floor could not be checked
+	// against them without duplicating descriptor parsing.
+	if strings.HasPrefix(strings.TrimSpace(cronExpr), "@") {
+		return fmt.Errorf("invalid cron expression %q: @-descriptors (@daily, @hourly, @every …) are not accepted; use a standard 5-field cron expression, e.g. \"0 3 * * *\" for 03:00 every day", cronExpr)
+	}
+	sched, err := cron.ParseStandard(cronExpr)
+	if err != nil {
 		return fmt.Errorf("invalid cron expression %q: %v (use the standard 5-field cron syntax, e.g. \"0 3 * * *\" for 03:00 every day)", cronExpr, err)
+	}
+	// Minimum-interval check as a FIRE-TIME WALK (review M3): ParseStandard
+	// alone cannot see that "* * * * *" fires every minute — the rule is
+	// about the GAPS between consecutive fires, so walk cronFireWalkSteps
+	// of them from the fixed anchor and require every gap ≥ cronMinFireGap.
+	// Deterministic (fixed anchor), cheap, and free of wall-clock boundary
+	// flakes — unlike a naive "next fire is ≥ 5 minutes from NOW" check,
+	// which would reject legitimate schedules near a fire time.
+	prev := cronWalkAnchor
+	for i := 0; i < cronFireWalkSteps; i++ {
+		next := sched.Next(prev)
+		// An expression that never fires (e.g. "0 0 30 2 *" — February
+		// 30th) makes robfig's Next give up and return the zero time after
+		// its bounded scan: reject it with its own actionable message —
+		// the scheduler would treat the zero time as "due immediately"
+		// every tick.
+		if next.IsZero() {
+			return fmt.Errorf("invalid cron expression %q: it never fires — no matching calendar time exists (e.g. February 30th); use a date that can occur", cronExpr)
+		}
+		if gap := next.Sub(prev); gap < cronMinFireGap {
+			return fmt.Errorf("invalid cron expression %q: two consecutive fires are only %v apart (%s → %s); the minimum interval is %v — use a wider schedule, e.g. \"*/5 * * * *\" for every 5 minutes", cronExpr, gap, prev.Format(time.RFC3339), next.Format(time.RFC3339), cronMinFireGap)
+		}
+		prev = next
 	}
 	return nil
 }

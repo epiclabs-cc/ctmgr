@@ -72,7 +72,7 @@ func TestServeSmokeRunOnNextStartFiresAndRecordsError(t *testing.T) {
 	if _, err := seed.CreateUser(context.Background(), "admin", "password123", true); err != nil {
 		t.Fatalf("seed CreateUser: %v", err)
 	}
-	if _, err := seed.CreateSchedule(context.Background(), "default", nil, "* * * * *", true); err != nil {
+	if _, err := seed.CreateSchedule(context.Background(), "default", nil, "*/5 * * * *", true); err != nil {
 		t.Fatalf("seed CreateSchedule: %v", err)
 	}
 	if err := seed.Close(); err != nil {
