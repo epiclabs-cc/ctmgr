@@ -292,6 +292,46 @@ func TestVerifyPasswordHashMalformed(t *testing.T) {
 	}
 }
 
+func TestDummyPasswordHash(t *testing.T) {
+	// The dummy hash (review L2) must be a WELL-FORMED PHC string with the
+	// standard parameter set — the same cost profile as a real verify — so
+	// the unknown-username login branch pays the same KDF work.
+	h1, err := DummyPasswordHash()
+	if err != nil {
+		t.Fatalf("DummyPasswordHash: %v", err)
+	}
+	const wantPrefix = "argon2id$v=19$m=65536,t=1,p=1$"
+	if !strings.HasPrefix(h1, wantPrefix) {
+		t.Fatalf("hash = %q, want the standard-parameter %q… prefix", h1, wantPrefix)
+	}
+	parts := strings.Split(h1, "$")
+	if len(parts) != 5 {
+		t.Fatalf("hash has %d $-parts, want the 5-part PHC form", len(parts))
+	}
+
+	// A submission can never match (the hashed password is random), and
+	// verifying does not error.
+	ok, err := VerifyPasswordHash(h1, "an-attacker-guess")
+	if err != nil {
+		t.Errorf("VerifyPasswordHash(dummy, guess) error = %v, want nil", err)
+	}
+	if ok {
+		t.Error("VerifyPasswordHash(dummy, guess) = true, want false")
+	}
+
+	// Two calls carry distinct salts (fresh randomness per call).
+	h2, err := DummyPasswordHash()
+	if err != nil {
+		t.Fatalf("DummyPasswordHash (second): %v", err)
+	}
+	if h1 == h2 {
+		t.Error("two DummyPasswordHash calls produced the identical string")
+	}
+	if parts[3] == strings.Split(h2, "$")[3] {
+		t.Errorf("two calls produced the same salt %q", parts[3])
+	}
+}
+
 func TestStoreAllTablesExist(t *testing.T) {
 	// The v1 schema's non-user tables must be creatable AND insertable —
 	// prove the columns are usable end-to-end, not just declared.

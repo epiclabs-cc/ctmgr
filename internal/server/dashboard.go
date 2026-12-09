@@ -277,13 +277,22 @@ func (s *Server) handleLoginSubmit(w http.ResponseWriter, r *http.Request) {
 
 	u, err := s.store.GetUserByUsername(r.Context(), username)
 	if err != nil {
+		// Unknown username — or an unreadable store, same answer either
+		// way. Pay the SAME argon2id cost a known user's verification pays,
+		// against the per-process dummy hash (review L2, CWE-208): the
+		// form must leak usernames no more through timing than through its
+		// (already generic) flash message.
+		if hash, derr := dummyPasswordHash(); derr == nil {
+			_, _ = s.verifyLogin(hash, password)
+		}
 		fail() // unknown username and wrong password are indistinguishable
 		return
 	}
-	ok, err := store.VerifyPasswordHash(u.PasswordHash, password)
+	ok, err := s.verifyLogin(u.PasswordHash, password)
 	if err != nil {
-		// A malformed stored hash is a data problem, not a login failure.
-		writeError(w, http.StatusInternalServerError, "server: verify password: "+err.Error())
+		// A malformed stored hash is a data problem, not a login failure —
+		// the detail goes to the daemon log, never to the form (review L3).
+		s.internalError(w, "dashboard login: verify password for user "+u.Username, err)
 		return
 	}
 	if !ok {
@@ -293,7 +302,7 @@ func (s *Server) handleLoginSubmit(w http.ResponseWriter, r *http.Request) {
 
 	token, sess, err := s.store.NewSession(r.Context(), u.ID, store.DefaultSessionTTL)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "server: create session: "+err.Error())
+		s.internalError(w, "dashboard login: create session for user "+u.Username, err)
 		return
 	}
 	http.SetCookie(w, sessionCookie(token, sess.ExpiresAt))
@@ -306,9 +315,10 @@ func (s *Server) handleLoginSubmit(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleLogoutPage(w http.ResponseWriter, r *http.Request) {
 	if token := cookieToken(r); token != "" {
 		// Idempotent like the JSON logout; the middleware already proved
-		// the session was valid for authenticated callers.
+		// the session was valid for authenticated callers. A data-layer
+		// failure is logged, never echoed (review L3).
 		if err := s.store.DeleteSession(r.Context(), token); err != nil {
-			writeError(w, http.StatusInternalServerError, "server: "+err.Error())
+			s.internalError(w, "dashboard logout: delete session", err)
 			return
 		}
 	}
@@ -472,7 +482,7 @@ func stateClass(st core.State) string {
 func (s *Server) handleHistoryBackupsPage(w http.ResponseWriter, r *http.Request) {
 	runs, err := s.store.ListBackupRuns(r.Context())
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "server: "+err.Error())
+		s.internalError(w, "dashboard: list backup runs", err)
 		return
 	}
 	data := historyData{page: page{Title: "Backup history", Authed: true}, Kind: "backups"}
@@ -495,7 +505,7 @@ func (s *Server) handleHistoryBackupsPage(w http.ResponseWriter, r *http.Request
 func (s *Server) handleHistoryUpgradesPage(w http.ResponseWriter, r *http.Request) {
 	runs, err := s.store.ListUpgradeRuns(r.Context())
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "server: "+err.Error())
+		s.internalError(w, "dashboard: list upgrade runs", err)
 		return
 	}
 	data := historyData{page: page{Title: "Upgrade history", Authed: true}, Kind: "upgrades"}
@@ -519,7 +529,7 @@ func (s *Server) handleHistoryUpgradesPage(w http.ResponseWriter, r *http.Reques
 func (s *Server) handleSchedulesPage(w http.ResponseWriter, r *http.Request) {
 	schedules, err := s.store.ListSchedules(r.Context())
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "server: "+err.Error())
+		s.internalError(w, "dashboard: list schedules", err)
 		return
 	}
 	data := schedulesData{page: page{Title: "Schedules", Authed: true}}

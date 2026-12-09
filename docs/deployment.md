@@ -1078,12 +1078,16 @@ The dashboard is deliberately VISIBILITY-ONLY
 ([ADR-0013](adr/0013-phase-2-serve.md)): there are no upgrade or rollback
 buttons and no browser-triggered stack writes. State-changing flows keep
 requiring the CLI — and therefore a shell on the control host. Schedule
-forms follow when the write-dashboard era arrives; today schedules are
-CLI-managed (below).
+management stays CLI-or-API too (below): a signed-in admin can create,
+patch, and remove schedules through the JSON API, but the dashboard's own
+schedule page remains the read-only list, and a non-admin session gets 403
+from every schedule write.
 
 ### Backup schedules
 
-Schedules are rows in the daemon's database, managed from the CLI:
+Schedules are rows in the daemon's database, managed from the CLI — or,
+for a signed-in admin session, through the API's schedule endpoints (the
+dashboard itself stays read-only):
 
 ```console
 $ ctmgr schedule set --host default --cron "0 3 * * *"          # host-wide: every stack on the host
@@ -1161,8 +1165,13 @@ Routes (all under `/api/v1`): `POST /login`, `POST /logout`,
 `GET /status` (version, uptime, host/user counts, RelWatch configured),
 `GET /hosts`, `GET /hosts/{host}/stacks`,
 `GET /hosts/{host}/stacks/{stack}/status`, `GET /history/backups`,
-`GET /history/upgrades`, and schedule CRUD (`GET/POST /schedules`,
-`PATCH/DELETE /schedules/{id}` — the one API write surface, matching the
-CLI's schedule management). Stack reads dial the container host
-server-side, per request, lazily: nothing dials until a route is hit, and
-an unreachable host becomes an actionable JSON error, never a bare 500.
+`GET /history/upgrades`, and schedule CRUD (`GET /schedules`,
+`POST /schedules`, `PATCH/DELETE /schedules/{id}` — the one API write
+surface, matching the CLI's schedule management). Every route requires a
+valid session; the schedule WRITES additionally require an ADMIN session —
+a signed-in non-admin (a plain dashboard user) may list schedules but gets
+403 from `POST`/`PATCH`/`DELETE` — so a token leak from a read-only
+account cannot rewrite who gets backed up when. Stack reads dial the
+container host server-side, per request, lazily: nothing dials until a
+route is hit, and an unreachable host becomes an actionable JSON error,
+never a bare 500.

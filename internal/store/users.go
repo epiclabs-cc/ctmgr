@@ -92,6 +92,21 @@ func encodeArgon2Hash(password string, salt []byte, memory, timeCost uint32, thr
 		memory, timeCost, threads, b64.EncodeToString(salt), b64.EncodeToString(key))
 }
 
+// DummyPasswordHash returns a fresh argon2id hash of a cryptographically
+// random, never-disclosed password. The daemon's login handlers verify an
+// UNKNOWN username's submission against one of these (v0.3.0 review L2,
+// CWE-208): paying the same ~64 MiB KDF cost on both login branches keeps
+// response timing from confirming which usernames exist. The password is
+// random so the hash can never accidentally accept a submission, and the
+// parameters are the standard argon2id set (same cost as a real verify).
+func DummyPasswordHash() (string, error) {
+	pw := make([]byte, 32)
+	if _, err := rand.Read(pw); err != nil {
+		return "", fmt.Errorf("store: generate dummy password: %w", err)
+	}
+	return hashPassword(string(pw))
+}
+
 // VerifyPasswordHash reports whether password matches hash (an argon2id
 // PHC string as produced by CreateUser). The comparison is constant-time.
 func VerifyPasswordHash(hash, password string) (bool, error) {

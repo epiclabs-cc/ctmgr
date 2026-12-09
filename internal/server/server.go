@@ -83,6 +83,13 @@ type Server struct {
 	// SetLogf when they assert the degrade line.
 	logf func(format string, args ...any)
 
+	// verifyPassword is the password-verify seam (v0.3.0 review L2): nil
+	// in production (store.VerifyPasswordHash); tests inject a counting
+	// fake to pin that the UNKNOWN-username login path runs the verifier
+	// against the dummy hash — timing parity is asserted by invocation,
+	// not by wall-clock measurement.
+	verifyPassword func(hash, password string) (bool, error)
+
 	// startedAt seeds the status endpoint's uptime.
 	startedAt time.Time
 }
@@ -144,7 +151,9 @@ func (s *Server) routes() {
 	// API. Schedule CRUD (POST/PATCH/DELETE) rides the same middleware as
 	// the read endpoints: Handler() authenticates everything not listed in
 	// isPublicPath, so the schedule mutations are session-gated with no
-	// extra wiring.
+	// extra wiring — and the handlers add the admin gate themselves
+	// (requireAdmin, v0.3.0 review L7): reads are open to every session,
+	// writes are admin-only.
 	s.mux.HandleFunc("POST /api/v1/login", s.handleLogin)
 	s.mux.HandleFunc("POST /api/v1/logout", s.handleLogout)
 	s.mux.HandleFunc("GET /api/v1/status", s.handleStatus)
@@ -357,6 +366,16 @@ type errResponse struct {
 
 func writeError(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, errResponse{Error: msg})
+}
+
+// internalError is the 500 body discipline (v0.3.0 review L3, CWE-209):
+// the store/argon2/driver failure's DETAIL goes to the daemon log (via the
+// logf seam), and the response carries only the generic pointer — error
+// strings from the data layer can name database paths and file fragments,
+// and a public or authenticated JSON surface must never echo them.
+func (s *Server) internalError(w http.ResponseWriter, what string, err error) {
+	s.logf("%s: %v", what, err)
+	writeError(w, http.StatusInternalServerError, "internal error; see the daemon log")
 }
 
 // itemsResponse is the envelope for list endpoints.

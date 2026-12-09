@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"net/http"
 	"strings"
 	"testing"
@@ -331,6 +332,76 @@ func TestScheduleMutationsRequireAuth(t *testing.T) {
 	decodeInto(t, w, &list)
 	if len(list.Items) != 0 {
 		t.Errorf("list = %d items, want 0 (nothing leaked past the auth failures)", len(list.Items))
+	}
+}
+
+// TestScheduleMutationsRequireAdmin pins the L7 admin gate: schedule
+// READS stay open to every authenticated session, but POST/PATCH/DELETE
+// are admin-only — a non-admin session gets 403 (checked BEFORE body
+// decoding) with the fixed message, while the same mutations still work
+// for the seeded admin.
+func TestScheduleMutationsRequireAdmin(t *testing.T) {
+	ts := newTestServer(t, testConfig(t))
+	if _, err := ts.st.CreateUser(context.Background(), "viewer", "password123", false); err != nil {
+		t.Fatalf("CreateUser(viewer): %v", err)
+	}
+	viewerCode, viewerToken, _ := ts.login(t, "viewer", "password123")
+	if viewerCode != http.StatusOK {
+		t.Fatalf("viewer login = %d, want 200", viewerCode)
+	}
+	adminToken := loginToken(t, ts)
+
+	// The viewer can READ the list (schedule visibility is for everyone).
+	w := ts.do(t, http.MethodGet, "/api/v1/schedules", bearerHeader(viewerToken), "")
+	if w.Code != http.StatusOK {
+		t.Errorf("viewer GET /api/v1/schedules = %d, want 200 (body %q)", w.Code, w.Body.String())
+	}
+
+	// ...but every mutation is 403 with the fixed message.
+	for _, tc := range []struct {
+		name, method, target, body string
+	}{
+		{"create", http.MethodPost, "/api/v1/schedules", `{"host":"default","cron":"0 3 * * *"}`},
+		{"patch", http.MethodPatch, "/api/v1/schedules/1", `{"cron":"0 5 * * *"}`},
+		{"delete", http.MethodDelete, "/api/v1/schedules/1", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := ts.do(t, tc.method, tc.target, bearerHeader(viewerToken), tc.body)
+			if w.Code != http.StatusForbidden {
+				t.Errorf("viewer %s %s = %d, want 403 (body %q)", tc.method, tc.target, w.Code, w.Body.String())
+			}
+			var resp errResponse
+			decodeInto(t, w, &resp)
+			if resp.Error != "admin required for schedule management" {
+				t.Errorf("403 error = %q, want the fixed admin-gate message", resp.Error)
+			}
+		})
+	}
+
+	// Nothing leaked past the gate: the viewer's rejections touched no row.
+	w = ts.do(t, http.MethodGet, "/api/v1/schedules", bearerHeader(adminToken), "")
+	var list struct {
+		Items []map[string]any `json:"items"`
+	}
+	decodeInto(t, w, &list)
+	if len(list.Items) != 0 {
+		t.Errorf("list = %d items after the viewer's rejections, want 0", len(list.Items))
+	}
+
+	// The admin's mutations still work end to end.
+	w = ts.do(t, http.MethodPost, "/api/v1/schedules", bearerHeader(adminToken),
+		`{"host":"default","cron":"0 3 * * *"}`)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("admin POST = %d, want 201 (body %q)", w.Code, w.Body.String())
+	}
+	w = ts.do(t, http.MethodPatch, "/api/v1/schedules/1", bearerHeader(adminToken),
+		`{"cron":"0 5 * * *"}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("admin PATCH = %d, want 200 (body %q)", w.Code, w.Body.String())
+	}
+	w = ts.do(t, http.MethodDelete, "/api/v1/schedules/1", bearerHeader(adminToken), "")
+	if w.Code != http.StatusNoContent {
+		t.Fatalf("admin DELETE = %d, want 204 (body %q)", w.Code, w.Body.String())
 	}
 }
 

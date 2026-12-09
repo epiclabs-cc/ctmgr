@@ -98,6 +98,53 @@ func TestSessionFromTokenExpiredSwept(t *testing.T) {
 	}
 }
 
+func TestSessionFromTokenCarriesIsAdmin(t *testing.T) {
+	// The users JOIN must carry the owner's admin flag onto the resolved
+	// session (the admin gate, review L7, reads sess.IsAdmin — it must
+	// never need a second user lookup).
+	s := openTemp(t)
+	ctx := context.Background()
+	admin, err := s.CreateUser(ctx, "admin", "longenough", true)
+	if err != nil {
+		t.Fatalf("CreateUser(admin): %v", err)
+	}
+	viewer, err := s.CreateUser(ctx, "viewer", "longenough", false)
+	if err != nil {
+		t.Fatalf("CreateUser(viewer): %v", err)
+	}
+
+	tokA, _, err := s.NewSession(ctx, admin.ID, time.Hour)
+	if err != nil {
+		t.Fatalf("NewSession(admin): %v", err)
+	}
+	tokV, _, err := s.NewSession(ctx, viewer.ID, time.Hour)
+	if err != nil {
+		t.Fatalf("NewSession(viewer): %v", err)
+	}
+
+	sessA, err := s.SessionFromToken(ctx, tokA)
+	if err != nil {
+		t.Fatalf("SessionFromToken(admin): %v", err)
+	}
+	if !sessA.IsAdmin {
+		t.Errorf("admin's session IsAdmin = false, want true")
+	}
+	if sessA.UserID != admin.ID {
+		t.Errorf("session UserID = %d, want %d", sessA.UserID, admin.ID)
+	}
+
+	sessV, err := s.SessionFromToken(ctx, tokV)
+	if err != nil {
+		t.Fatalf("SessionFromToken(viewer): %v", err)
+	}
+	if sessV.IsAdmin {
+		t.Errorf("viewer's session IsAdmin = true, want false")
+	}
+	if sessV.UserID != viewer.ID {
+		t.Errorf("session UserID = %d, want %d", sessV.UserID, viewer.ID)
+	}
+}
+
 func TestDeleteSession(t *testing.T) {
 	s := openTemp(t)
 	ctx := context.Background()

@@ -35,7 +35,7 @@ type statusResponse struct {
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	users, err := s.store.CountUsers(r.Context())
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "server: "+err.Error())
+		s.internalError(w, "status: count users", err)
 		return
 	}
 	uptime := time.Since(s.startedAt)
@@ -225,7 +225,7 @@ type backupRunJSON struct {
 func (s *Server) handleHistoryBackups(w http.ResponseWriter, r *http.Request) {
 	runs, err := s.store.ListBackupRuns(r.Context())
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "server: "+err.Error())
+		s.internalError(w, "history: list backup runs", err)
 		return
 	}
 	items := make([]backupRunJSON, 0, len(runs))
@@ -263,7 +263,7 @@ type upgradeRunJSON struct {
 func (s *Server) handleHistoryUpgrades(w http.ResponseWriter, r *http.Request) {
 	runs, err := s.store.ListUpgradeRuns(r.Context())
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "server: "+err.Error())
+		s.internalError(w, "history: list upgrade runs", err)
 		return
 	}
 	items := make([]upgradeRunJSON, 0, len(runs))
@@ -313,7 +313,7 @@ func toScheduleJSON(sc *store.Schedule) scheduleJSON {
 func (s *Server) handleSchedules(w http.ResponseWriter, r *http.Request) {
 	schedules, err := s.store.ListSchedules(r.Context())
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "server: "+err.Error())
+		s.internalError(w, "schedules: list", err)
 		return
 	}
 	items := make([]scheduleJSON, 0, len(schedules))
@@ -397,6 +397,9 @@ func (s *Server) unknownHostMessage(host string) string {
 // mistake. A duplicate (host, stack-or-null) pair is 409 with the store's
 // actionable fix text.
 func (s *Server) handleScheduleCreate(w http.ResponseWriter, r *http.Request) {
+	if !s.requireAdmin(w, r) {
+		return
+	}
 	in, ok := decodeScheduleInput(w, r)
 	if !ok {
 		return
@@ -446,12 +449,12 @@ func (s *Server) handleScheduleCreate(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusConflict, err.Error())
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "server: "+err.Error())
+		s.internalError(w, "schedules: create", err)
 		return
 	}
 	sc, err := s.store.GetSchedule(r.Context(), id)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "server: "+err.Error())
+		s.internalError(w, "schedules: get after create", err)
 		return
 	}
 	writeJSON(w, http.StatusCreated, toScheduleJSON(sc))
@@ -462,13 +465,16 @@ func (s *Server) handleScheduleCreate(w http.ResponseWriter, r *http.Request) {
 // replace it. An unknown (or non-numeric) id is 404 via
 // store.ErrScheduleNotFound.
 func (s *Server) handleScheduleUpdate(w http.ResponseWriter, r *http.Request) {
+	if !s.requireAdmin(w, r) {
+		return
+	}
 	id, ok := schedulePathID(w, r)
 	if !ok {
 		return
 	}
 	existing, err := s.store.GetSchedule(r.Context(), id)
 	if err != nil {
-		scheduleStoreError(w, err)
+		s.scheduleStoreError(w, err)
 		return
 	}
 	in, ok := decodeScheduleInput(w, r)
@@ -519,12 +525,12 @@ func (s *Server) handleScheduleUpdate(w http.ResponseWriter, r *http.Request) {
 		enabled = *in.Enabled
 	}
 	if err := s.store.UpdateSchedule(r.Context(), id, cron, runNext, enabled); err != nil {
-		scheduleStoreError(w, err)
+		s.scheduleStoreError(w, err)
 		return
 	}
 	updated, err := s.store.GetSchedule(r.Context(), id)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "server: "+err.Error())
+		s.internalError(w, "schedules: get after update", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, toScheduleJSON(updated))
@@ -533,12 +539,15 @@ func (s *Server) handleScheduleUpdate(w http.ResponseWriter, r *http.Request) {
 // handleScheduleDelete removes one schedule (DELETE /api/v1/schedules/{id}).
 // 204 with no body on success; an unknown (or non-numeric) id is 404.
 func (s *Server) handleScheduleDelete(w http.ResponseWriter, r *http.Request) {
+	if !s.requireAdmin(w, r) {
+		return
+	}
 	id, ok := schedulePathID(w, r)
 	if !ok {
 		return
 	}
 	if err := s.store.RemoveSchedule(r.Context(), id); err != nil {
-		scheduleStoreError(w, err)
+		s.scheduleStoreError(w, err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -556,14 +565,15 @@ func schedulePathID(w http.ResponseWriter, r *http.Request) (int64, bool) {
 }
 
 // scheduleStoreError maps one store schedule error to its client-facing
-// status: not-found → 404, duplicate → 409, anything else → 500.
-func scheduleStoreError(w http.ResponseWriter, err error) {
+// status: not-found → 404, duplicate → 409, anything else → the generic
+// 500 with the detail logged (internalError, review L3).
+func (s *Server) scheduleStoreError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, store.ErrScheduleNotFound):
 		writeError(w, http.StatusNotFound, err.Error())
 	case errors.Is(err, store.ErrScheduleDuplicate):
 		writeError(w, http.StatusConflict, err.Error())
 	default:
-		writeError(w, http.StatusInternalServerError, "server: "+err.Error())
+		s.internalError(w, "schedules: store", err)
 	}
 }

@@ -31,9 +31,13 @@ var (
 // Session is one authenticated browser/API session (ADR-0013). ID is the
 // SHA-256 of the raw session token — the raw token is NEVER stored; it is
 // shown once at creation and kept by the client (cookie or bearer header).
+// IsAdmin is the owning user's admin flag, joined at resolution time so
+// admin-gated handlers (schedule management, v0.3.0 review L7) never need
+// a second user lookup per request.
 type Session struct {
 	ID        string
 	UserID    int64
+	IsAdmin   bool
 	ExpiresAt time.Time
 	CreatedAt time.Time
 }
@@ -84,10 +88,15 @@ func (s *Store) NewSession(ctx context.Context, userID int64, ttl time.Duration)
 // SessionFromToken resolves a raw session token to its session row. An
 // unknown token is ErrSessionNotFound; a known-but-expired one is
 // ErrSessionExpired (and the dead row is deleted, best effort, so expired
-// tokens stop matching immediately on every later lookup).
+// tokens stop matching immediately on every later lookup). The users join
+// carries the owner's admin flag onto the resolved session; a user deleted
+// between session creation and resolution cascades the sessions row away
+// (the schema's ON DELETE CASCADE), so the join never resolves an orphan.
 func (s *Store) SessionFromToken(ctx context.Context, token string) (*Session, error) {
 	row := s.db.QueryRowContext(ctx,
-		`SELECT id, user_id, expires_at, created_at FROM sessions WHERE id = ?`,
+		`SELECT s.id, s.user_id, s.expires_at, s.created_at, u.is_admin
+		 FROM sessions s JOIN users u ON u.id = s.user_id
+		 WHERE s.id = ?`,
 		HashToken(token))
 	sess, err := scanSession(row)
 	if err != nil {
@@ -115,14 +124,16 @@ func scanSession(row interface{ Scan(...any) error }) (*Session, error) {
 		sess      Session
 		expiresAt string
 		createdAt string
+		isAdmin   int
 	)
-	err := row.Scan(&sess.ID, &sess.UserID, &expiresAt, &createdAt)
+	err := row.Scan(&sess.ID, &sess.UserID, &expiresAt, &createdAt, &isAdmin)
 	if err != nil {
 		if err == sql.ErrNoRows {
 			return nil, fmt.Errorf("store: %w", ErrSessionNotFound)
 		}
 		return nil, fmt.Errorf("store: scan session: %w", err)
 	}
+	sess.IsAdmin = isAdmin == 1
 	if sess.ExpiresAt, err = time.Parse(time.RFC3339, expiresAt); err != nil {
 		return nil, fmt.Errorf("store: scan session: bad expires_at %q: %w", expiresAt, err)
 	}
